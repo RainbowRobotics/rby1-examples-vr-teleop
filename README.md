@@ -92,7 +92,7 @@ Click `Window > TextMeshPro > Import TMP Essential Resources` to install **TextM
 Install the required packages:
 
 ```bash
-pip install rby1-sdk==0.7.0 pyzmq>=26.4.0,<27.0.0 scipy>=1.15.3,<2.0.0
+pip install "rby1-sdk>=0.7.0" "pyzmq>=26.4.0,<27.0.0" "scipy>=1.15.3,<2.0.0"
 ```
 
 ### 3.2 Example Run Command

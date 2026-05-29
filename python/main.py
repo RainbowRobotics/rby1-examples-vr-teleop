@@ -295,6 +295,7 @@ def main(args: argparse.Namespace):
         gripper = Gripper()
         if not gripper.initialize(verbose=True):
             exit(1)
+        time.sleep(0.3)
         gripper.homing()
         gripper.start()
         gripper.set_normalized_target(np.array([0.0, 0.0]))
