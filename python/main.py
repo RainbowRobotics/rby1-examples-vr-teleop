@@ -6,7 +6,7 @@ import threading
 from dataclasses import dataclass
 import rby1_sdk as rby
 import socket
-from typing import Union
+from typing import ClassVar, Union
 import json
 import numpy as np
 from scipy.spatial.transform import Rotation as R, Slerp
@@ -29,9 +29,9 @@ T_conv = np.array([
 @dataclass(frozen=True)
 class Settings:
     dt: float = 0.1
-    hand_offset: float = np.array([0.0, 0.0, 0.0])
+    hand_offset: ClassVar[np.ndarray] = np.array([0.0, 0.0, 0.0])
 
-    T_hand_offset = np.identity(4)
+    T_hand_offset: ClassVar[np.ndarray] = np.identity(4)
     T_hand_offset[0:3, 3] = hand_offset
 
     vr_control_local_port: int = 5005
