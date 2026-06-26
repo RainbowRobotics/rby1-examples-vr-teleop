@@ -37,10 +37,10 @@ class Settings:
     vr_control_local_port: int = 5005
     vr_control_meta_quest_port: int = 6000
 
-    mobile_linear_acceleration_gain: float = 0.15
-    mobile_angular_acceleration_gain: float = 0.15
+    mobile_linear_acceleration_gain: float = 0.3
+    mobile_angular_acceleration_gain: float = 0.7
     mobile_linear_damping_gain: float = 0.3
-    mobile_angular_damping_gain: float = 0.3
+    mobile_angular_damping_gain: float = 0.5
 
 
 class SystemContext:
@@ -129,12 +129,32 @@ def setup_meta_quest_udp_communication(local_ip: str, local_port: int, meta_ques
             while True:
                 data, addr = server_sock.recvfrom(4096)
                 udp_msg = data.decode('utf-8')
+                # logging.info("Received UDP message from Meta Quest.")
                 try:
+                    
+                    head_T = None
+                    right_T = None
+                    left_T = None
+                    if SystemContext.vr_state.controller_state is not None:
+                        if "hands" in SystemContext.vr_state.controller_state and "right" in SystemContext.vr_state.controller_state["hands"]:
+                            right_T = SystemContext.vr_state.controller_state["hands"]["right"]
+                        if "hands" in SystemContext.vr_state.controller_state and "left" in SystemContext.vr_state.controller_state["hands"]:
+                            left_T = SystemContext.vr_state.controller_state["hands"]["left"]
+                        if "head" in SystemContext.vr_state.controller_state:
+                            head_T = SystemContext.vr_state.controller_state["head"]
+
                     SystemContext.vr_state.controller_state = json.loads(udp_msg)
                     if "left" in SystemContext.vr_state.controller_state["hands"]:
                         buttons = SystemContext.vr_state.controller_state["hands"]["left"]["buttons"]
                         primary_button = buttons["primaryButton"]
                         secondary_button = buttons["secondaryButton"]
+                        
+                        if left_T is not None:
+                            for i in range(3):
+                                SystemContext.vr_state.controller_state["hands"]["left"]["position"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["hands"]["left"]["position"][i] += 0.3 * left_T["position"][i]
+                                SystemContext.vr_state.controller_state["hands"]["left"]["rotation"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["hands"]["left"]["rotation"][i] += 0.3 * left_T["rotation"][i]
 
                         SystemContext.vr_state.event_left_a_pressed |= primary_button
                         SystemContext.vr_state.event_left_b_pressed |= secondary_button
@@ -148,9 +168,24 @@ def setup_meta_quest_udp_communication(local_ip: str, local_port: int, meta_ques
                         buttons = SystemContext.vr_state.controller_state["hands"]["right"]["buttons"]
                         primary_button = buttons["primaryButton"]
                         secondary_button = buttons["secondaryButton"]
+                        
+                        if right_T is not None:
+                            for i in range(3):
+                                SystemContext.vr_state.controller_state["hands"]["right"]["position"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["hands"]["right"]["position"][i] += 0.3 * right_T["position"][i]
+                                SystemContext.vr_state.controller_state["hands"]["right"]["rotation"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["hands"]["right"]["rotation"][i] += 0.3 * right_T["rotation"][i]
 
                         SystemContext.vr_state.event_right_a_pressed |= primary_button
                         SystemContext.vr_state.event_right_b_pressed |= secondary_button
+                        
+                    if "head" in SystemContext.vr_state.controller_state:
+                        if head_T is not None:
+                            for i in range(3):
+                                SystemContext.vr_state.controller_state["head"]["position"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["head"]["position"][i] += 0.3 * head_T["position"][i]
+                                SystemContext.vr_state.controller_state["head"]["rotation"][i] *= 0.7
+                                SystemContext.vr_state.controller_state["head"]["rotation"][i] += 0.3 * head_T["rotation"][i]
 
                 except json.JSONDecodeError as e:
                     logging.warning(f"Failed to decode JSON: {e} (from {addr}) - received data: {message[:100]}")
@@ -166,17 +201,17 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], no_head: bool
             robot.cancel_control()
         if robot.wait_for_control_ready(1000):
             ready_pose = np.deg2rad(
-                [0.0, 45.0, -90.0, 45.0, 0.0, 0.0] +
-                [0.0, -15.0, 0.0, -120.0, 0.0, 70.0, 0.0] +
-                [0.0, 15.0, 0.0, -120.0, 0.0, 70.0, 0.0])
+                [0.0, 45.0, -80.0, 45.0, 0.0, 0.0] +
+                [0.0, -15.0, 0.0, -120.0, 0.0, 30.0, 0.0] +
+                [0.0, 15.0, 0.0, -120.0, 0.0, 30.0, 0.0])
             cbc = (
                 rby.ComponentBasedCommandBuilder()
                 .set_body_command(
                     rby.JointImpedanceControlCommandBuilder()
                     .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
                     .set_position(ready_pose)
-                    .set_stiffness([400.] * 6 + [60] * 7 + [60] * 7)
-                    .set_torque_limit([500] * 6 + [30] * 7 + [30] * 7)
+                    .set_stiffness([500.] * 6 + [60] * 7 + [60] * 7)
+                    .set_torque_limit([600] * 6 + [30] * 7 + [30] * 7)
                     .set_minimum_time(2)
                 )
             )
@@ -249,7 +284,7 @@ def main(args: argparse.Namespace):
     robot = connect_rby1(args.rby1, args.rby1_model, args.no_head)
     model = robot.model()
     setup_meta_quest_udp_communication(args.local_ip, Settings.vr_control_local_port, args.meta_quest_ip,
-                                       Settings.vr_control_meta_quest_port, lambda: robot.power_off(".*"))
+                                       Settings.vr_control_meta_quest_port, lambda: robot.power_off("48v"))
 
     gripper = None
     if not args.no_gripper:
@@ -282,6 +317,8 @@ def main(args: argparse.Namespace):
         now = time.monotonic()
         if now < next_time:
             time.sleep(next_time - now)
+        else:
+            next_time = now + Settings.dt
         next_time += Settings.dt
 
         if "hands" in SystemContext.vr_state.controller_state:
@@ -316,7 +353,7 @@ def main(args: argparse.Namespace):
             SystemContext.vr_state.is_initialized = False
             continue
 
-        logging.info(f"{SystemContext.vr_state.center_of_mass = }")
+        # logging.info(f"{SystemContext.vr_state.center_of_mass = }")
 
         dyn_state.set_q(SystemContext.vr_state.joint_positions.copy())
         dyn_robot.compute_forward_kinematics(dyn_state)
@@ -333,7 +370,7 @@ def main(args: argparse.Namespace):
         trans_13 = dyn_robot.compute_transformation(dyn_state, 1, 3)
         center = (trans_12[:3, 3] + trans_13[:3, 3]) / 2
         yaw = np.atan2(center[1], center[0])
-        pitch = np.atan2(-center[2], center[0]) - np.deg2rad(10)
+        pitch = np.atan2(-center[2], center[0]) + np.deg2rad(20)
         yaw = np.clip(yaw, -np.deg2rad(29), np.deg2rad(29))
         pitch = np.clip(pitch, -np.deg2rad(19), np.deg2rad(89))
 
@@ -354,7 +391,7 @@ def main(args: argparse.Namespace):
             if "right" in SystemContext.vr_state.controller_state["hands"]:
                 right_controller = SystemContext.vr_state.controller_state["hands"]["right"]
                 thumbstick_axis = right_controller["buttons"]["thumbstickAxis"]
-                acc = np.array([thumbstick_axis[1], thumbstick_axis[0]])
+                acc = np.array([thumbstick_axis[1], -thumbstick_axis[0]])
                 SystemContext.vr_state.mobile_linear_velocity += Settings.mobile_linear_acceleration_gain * acc
                 # SystemContext.vr_state.mobile_angular_velocity += Settings.mobile_angular_acceleration_gain * \
                 #                                                   thumbstick_axis[0]
@@ -379,7 +416,7 @@ def main(args: argparse.Namespace):
                 # SystemContext.vr_state.mobile_linear_velocity += Settings.mobile_linear_acceleration_gain * \
                 #                                                  thumbstick_axis[1]
                 SystemContext.vr_state.mobile_angular_velocity += Settings.mobile_angular_acceleration_gain * \
-                                                                  thumbstick_axis[0]
+                                                                  -thumbstick_axis[0]
                 SystemContext.vr_state.left_controller_current_pose = T_conv.T @ pose_to_se3(
                     left_controller["position"],
                     left_controller["rotation"]) @ T_conv
@@ -421,12 +458,12 @@ def main(args: argparse.Namespace):
                     diff = np.linalg.inv(
                         SystemContext.vr_state.right_controller_start_pose) @ SystemContext.vr_state.right_controller_current_pose
 
+                    # trigger 가 눌린 순간의 EE 6 링크 orientation 의 역행렬(=전치)을 써서
+                    # controller-body 단위 diff 를 base(world) frame 으로 올바르게 회전
                     T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
+                    T_global2start[:3, :3] = SystemContext.vr_state.right_ee_start_pose[:3, :3].T
                     diff_global = T_global2start @ diff @ T_global2start.T
 
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.right_ee_start_pose[:3, :3]
                     right_T = SystemContext.vr_state.right_ee_start_pose @ diff_global
                     SystemContext.vr_state.right_hand_locked_pose = right_T
                 else:
@@ -437,21 +474,27 @@ def main(args: argparse.Namespace):
                         SystemContext.vr_state.left_controller_start_pose) @ SystemContext.vr_state.left_controller_current_pose
 
                     T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
+                    T_global2start[:3, :3] = SystemContext.vr_state.left_ee_start_pose[:3, :3].T
                     diff_global = T_global2start @ diff @ T_global2start.T
 
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.left_ee_start_pose[:3, :3]
                     left_T = SystemContext.vr_state.left_ee_start_pose @ diff_global
                     SystemContext.vr_state.left_hand_locked_pose = left_T
                 else:
                     left_T = SystemContext.vr_state.left_hand_locked_pose
 
                 if SystemContext.vr_state.is_torso_following:
-                    print('a')
                     diff = np.linalg.inv(
                         SystemContext.vr_state.head_controller_start_pose) @ SystemContext.vr_state.head_controller_current_pose
-                    print(SystemContext.vr_state.head_controller_start_pose)
+                    
+                    # yaw = np.atan2(diff[1, 0], diff[0, 0])
+                    # pitch = np.atan2(-diff[2, 0], diff[0, 0])
+                    
+                    diff[0, 3] = 0
+                    diff[1, 3] = 0
+                    # diff[:3, :3] = np.eye(3)
+                    
+                    # yaw = np.clip(yaw, -np.deg2rad(29), np.deg2rad(29))
+                    # pitch = np.clip(pitch, -np.deg2rad(19), np.deg2rad(89))
 
                     T = np.identity(4)
                     T[:3, :3] = SystemContext.vr_state.torso_start_pose[:3, :3]
@@ -488,48 +531,53 @@ def main(args: argparse.Namespace):
                     torso_builder = (
                         rby.CartesianImpedanceControlCommandBuilder()
                         .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([400.] * 6)
-                        .set_joint_torque_limit([500] * 6)
-                        .add_joint_limit("torso_1", -0.523598776, 1.3)
+                        .set_minimum_time(Settings.dt * 1.02)
+                        .set_joint_stiffness([500.] * 6)
+                        .set_joint_torque_limit([600] * 6)
+                        .add_joint_limit("torso_1", -0.523598776, 1.6)
                         .add_joint_limit("torso_2", -2.617993878, -0.2)
                         .set_stop_joint_position_tracking_error(0)
                         .set_stop_orientation_tracking_error(0)
                         .set_stop_joint_position_tracking_error(0)
+                        .set_joint_damping_ratio(0.7)
                         .set_reset_reference(torso_reset)
                     )
                     right_builder = (
                         rby.CartesianImpedanceControlCommandBuilder()
                         .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([80, 80, 80, 80, 80, 80, 40])
-                        .set_joint_torque_limit([30] * 7)
+                        .set_minimum_time(Settings.dt * 1.02)
+                        .set_joint_stiffness([80, 80, 80, 60, 60, 60, 60])
+                        .set_joint_torque_limit([40, 40, 40, 30, 30, 30, 30])
                         .add_joint_limit("right_arm_3", -2.6, -0.5)
-                        .add_joint_limit("right_arm_5", 0.2, 1.9)
+                        # .add_joint_limit("right_arm_5", 0.2, 1.9)
+                        .set_nullspace_joint_target(np.deg2rad([0.0, -15.0, 0.0, -120.0, 0.0, 40.0, 0.0]), np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) * 2, 0.2, 0.3)
                         .set_stop_joint_position_tracking_error(0)
                         .set_stop_orientation_tracking_error(0)
                         .set_stop_joint_position_tracking_error(0)
+                        .set_joint_damping_ratio(0.85)
                         .set_reset_reference(right_reset)
                     )
                     left_builder = (
                         rby.CartesianImpedanceControlCommandBuilder()
                         .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                        .set_minimum_time(Settings.dt * 1.01)
-                        .set_joint_stiffness([80, 80, 80, 80, 80, 80, 40])
-                        .set_joint_torque_limit([30] * 7)
+                        .set_minimum_time(Settings.dt * 1.02)
+                        .set_joint_stiffness([80, 80, 80, 60, 60, 60, 60])
+                        .set_joint_torque_limit([40, 40, 40, 30, 30, 30, 30])
                         .add_joint_limit("left_arm_3", -2.6, -0.5)
-                        .add_joint_limit("left_arm_5", 0.2, 1.9)
+                        # .add_joint_limit("left_arm_5", 0.2, 1.9)
+                        .set_nullspace_joint_target(np.deg2rad([0.0, 15.0, 0.0, -120.0, 0.0, 40.0, 0.0]), np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) * 2, 0.2, 0.3)
                         .set_stop_joint_position_tracking_error(0)
                         .set_stop_orientation_tracking_error(0)
                         .set_stop_joint_position_tracking_error(0)
+                        .set_joint_damping_ratio(0.85)
                         .set_reset_reference(left_reset)
                     )
-                    torso_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 10, np.pi * 20)
+                    torso_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 20, np.pi * 40)
                     right_builder.add_target("base", "link_right_arm_6",
                                              right_T @ np.linalg.inv(Settings.T_hand_offset),
-                                             2, np.pi * 2, 20, np.pi * 80)
+                                             2, np.pi * 2, 100, np.pi * 80)
                     left_builder.add_target("base", "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
-                                            2, np.pi * 2, 20, np.pi * 80)
+                                            2, np.pi * 2, 100, np.pi * 80)
 
                     ctrl_builder = (
                         rby.BodyComponentBasedCommandBuilder()
@@ -554,8 +602,8 @@ def main(args: argparse.Namespace):
                         .set_mobility_command(
                             rby.SE2VelocityCommandBuilder()
                             .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_velocity(-SystemContext.vr_state.mobile_linear_velocity,
-                                          -SystemContext.vr_state.mobile_angular_velocity)
+                            .set_velocity(SystemContext.vr_state.mobile_linear_velocity,
+                                          SystemContext.vr_state.mobile_angular_velocity)
                             .set_minimum_time(Settings.dt * 1.01)
                         )
                         .set_body_command(
@@ -595,8 +643,8 @@ if __name__ == "__main__":
         help="gRPC address of the RB-Y1 robot (default: 192.168.30.1:50051)"
     )
     parser.add_argument(
-        "--rby1_model", default="a", type=str,
-        help="Model type of the RB-Y1 robot (default: a)"
+        "--rby1_model", default="m", type=str,
+        help="Model type of the RB-Y1 robot (default: m)"
     )
     parser.add_argument(
         "--no_head", action="store_true", 

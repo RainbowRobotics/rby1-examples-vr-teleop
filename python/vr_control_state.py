@@ -2,6 +2,7 @@ import pickle
 from dataclasses import dataclass, field
 from typing import Optional
 import numpy as np
+from scipy.spatial.transform import Rotation as R
 
 
 @dataclass(slots=True)
@@ -53,3 +54,11 @@ class VRControlState:
     event_right_b_pressed: bool = False
     event_left_a_pressed: bool = False
     event_left_b_pressed: bool = False
+
+    # Coordinate frame alignment (captured from controller orientation at grip press)
+    right_T_global2start: np.ndarray = field(default_factory=lambda: R.from_euler('y', 90, degrees=True).as_matrix())
+    left_T_global2start: np.ndarray = field(default_factory=lambda: R.from_euler('y', 90, degrees=True).as_matrix())
+
+    # Torso5 -> hand transform locked while Y button is held
+    right_T_torso2hand_locked: np.ndarray = field(default_factory=lambda: np.identity(4))
+    left_T_torso2hand_locked: np.ndarray = field(default_factory=lambda: np.identity(4))
