@@ -458,12 +458,12 @@ def main(args: argparse.Namespace):
                     diff = np.linalg.inv(
                         SystemContext.vr_state.right_controller_start_pose) @ SystemContext.vr_state.right_controller_current_pose
 
+                    # trigger 가 눌린 순간의 EE 6 링크 orientation 의 역행렬(=전치)을 써서
+                    # controller-body 단위 diff 를 base(world) frame 으로 올바르게 회전
                     T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
+                    T_global2start[:3, :3] = SystemContext.vr_state.right_ee_start_pose[:3, :3].T
                     diff_global = T_global2start @ diff @ T_global2start.T
 
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.right_ee_start_pose[:3, :3]
                     right_T = SystemContext.vr_state.right_ee_start_pose @ diff_global
                     SystemContext.vr_state.right_hand_locked_pose = right_T
                 else:
@@ -474,11 +474,9 @@ def main(args: argparse.Namespace):
                         SystemContext.vr_state.left_controller_start_pose) @ SystemContext.vr_state.left_controller_current_pose
 
                     T_global2start = np.identity(4)
-                    T_global2start[:3, :3] = R.from_euler('y', 90, degrees=True).as_matrix()
+                    T_global2start[:3, :3] = SystemContext.vr_state.left_ee_start_pose[:3, :3].T
                     diff_global = T_global2start @ diff @ T_global2start.T
 
-                    T = np.identity(4)
-                    T[:3, :3] = SystemContext.vr_state.left_ee_start_pose[:3, :3]
                     left_T = SystemContext.vr_state.left_ee_start_pose @ diff_global
                     SystemContext.vr_state.left_hand_locked_pose = left_T
                 else:
@@ -645,8 +643,8 @@ if __name__ == "__main__":
         help="gRPC address of the RB-Y1 robot (default: 192.168.30.1:50051)"
     )
     parser.add_argument(
-        "--rby1_model", default="a", type=str,
-        help="Model type of the RB-Y1 robot (default: a)"
+        "--rby1_model", default="m", type=str,
+        help="Model type of the RB-Y1 robot (default: m)"
     )
     parser.add_argument(
         "--no_head", action="store_true", 
