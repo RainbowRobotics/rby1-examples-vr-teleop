@@ -77,6 +77,7 @@ class SentCommand:
     head: list | None
     targets: dict
     resets: dict
+    joint_limits: dict
 
     @classmethod
     def parse(cls, builder):
@@ -87,15 +88,17 @@ class SentCommand:
         body = component.child("set_body_command")
         parts = [body.child(n) for n in ("set_torso_command", "set_right_arm_command", "set_left_arm_command")]
         parts = [p for p in parts if p is not None] or [body]
-        targets, resets = {}, {}
+        targets, resets, joint_limits = {}, {}, {}
         for part in parts:
             for name, args in part.calls:
                 if name == "add_target":
                     targets[args[1]] = np.array(args[2])
                     resets[args[1]] = part.child("set_reset_reference")
+                elif name == "add_joint_limit":
+                    joint_limits[args[0]] = args[1:]
         hold = lambda b: b.child("set_command_header").child("set_control_hold_time")
         return cls(time.monotonic(), np.array(linear), float(angular), hold(mobility), hold(parts[0]),
-                   head.child("set_position") if head else None, targets, resets)
+                   head.child("set_position") if head else None, targets, resets, joint_limits)
 
 
 class FakeDynamics:
@@ -103,10 +106,16 @@ class FakeDynamics:
         self.robot = robot
 
     def make_state(self, links, joint_names):
-        return types.SimpleNamespace(links=links, set_q=lambda q: None)
+        return types.SimpleNamespace(links=links, joint_names=joint_names, set_q=lambda q: None)
 
     def compute_forward_kinematics(self, state):
         pass
+
+    def get_limit_q_lower(self, state):
+        return np.full(len(state.joint_names), -self.robot.joint_range)
+
+    def get_limit_q_upper(self, state):
+        return np.full(len(state.joint_names), self.robot.joint_range)
 
     def compute_transformation(self, state, reference, target):
         poses = self.robot.poses
@@ -160,6 +169,7 @@ class FakeRobot:
         self.power_off_s = 0.05
         self.send_delay_s = 0.0
         self.stream_error = False
+        self.joint_range = 10.0
         self.power_off_error = False
         self.sent, self.log = [], []
 

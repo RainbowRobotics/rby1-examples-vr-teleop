@@ -28,6 +28,9 @@ T_conv = np.array([
     [0, 0, 0, 1],
 ])
 
+# rby1-sdk 0.10.1 corrected the range from -150 deg. Robots with an older core still report the old one.
+TORSO_2_LOWER_LIMIT = np.deg2rad(-140)
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -325,6 +328,13 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     dyn_state = dyn_robot.make_state(["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6"],
                                      SystemContext.robot_model.robot_joint_names)
     base_link_idx, link_torso_5_idx, link_right_arm_6_idx, link_left_arm_6_idx = 0, 1, 2, 3
+    model_limits = dict(zip(SystemContext.robot_model.robot_joint_names,
+                            zip(dyn_robot.get_limit_q_lower(dyn_state), dyn_robot.get_limit_q_upper(dyn_state))))
+
+    def joint_limit(name: str, lower: float, upper: float):
+        # A limit in a command replaces the robot's own, so a wider one would drive the joint past it.
+        model_lower, model_upper = model_limits[name]
+        return name, max(lower, float(model_lower)), min(upper, float(model_upper))
 
     next_time = time.monotonic()
     stream = None
@@ -554,12 +564,12 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_minimum_time(Settings.dt * 1.01)
                         .set_joint_stiffness([400.] * 6 + [60] * 7 + [60] * 7)
                         .set_joint_torque_limit([500] * 6 + [30] * 7 + [30] * 7)
-                        .add_joint_limit("right_arm_3", -2.6, -0.5)
-                        .add_joint_limit("right_arm_5", 0.2, 1.9)
-                        .add_joint_limit("left_arm_3", -2.6, -0.5)
-                        .add_joint_limit("left_arm_5", 0.2, 1.9)
-                        .add_joint_limit("torso_1", -0.523598776, 1.3)
-                        .add_joint_limit("torso_2", -2.617993878, -0.2)
+                        .add_joint_limit(*joint_limit("right_arm_3", -2.6, -0.5))
+                        .add_joint_limit(*joint_limit("right_arm_5", 0.2, 1.9))
+                        .add_joint_limit(*joint_limit("left_arm_3", -2.6, -0.5))
+                        .add_joint_limit(*joint_limit("left_arm_5", 0.2, 1.9))
+                        .add_joint_limit(*joint_limit("torso_1", -0.523598776, 1.3))
+                        .add_joint_limit(*joint_limit("torso_2", TORSO_2_LOWER_LIMIT, -0.2))
                         .set_stop_joint_position_tracking_error(0)
                         .set_stop_orientation_tracking_error(0)
                         .set_stop_joint_position_tracking_error(0)
@@ -578,8 +588,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_minimum_time(Settings.dt * 1.02)
                         .set_joint_stiffness([500.] * 6)
                         .set_joint_torque_limit([600] * 6)
-                        .add_joint_limit("torso_1", -0.523598776, 1.6)
-                        .add_joint_limit("torso_2", -2.617993878, -0.2)
+                        .add_joint_limit(*joint_limit("torso_1", -0.523598776, 1.6))
+                        .add_joint_limit(*joint_limit("torso_2", TORSO_2_LOWER_LIMIT, -0.2))
                         .set_stop_joint_position_tracking_error(0)
                         .set_stop_orientation_tracking_error(0)
                         .set_stop_joint_position_tracking_error(0)
@@ -592,7 +602,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_minimum_time(Settings.dt * 1.02)
                         .set_joint_stiffness([80, 80, 80, 60, 60, 60, 60])
                         .set_joint_torque_limit([40, 40, 40, 30, 30, 30, 30])
-                        .add_joint_limit("right_arm_3", -2.6, -0.5)
+                        .add_joint_limit(*joint_limit("right_arm_3", -2.6, -0.5))
                         # .add_joint_limit("right_arm_5", 0.2, 1.9)
                         .set_nullspace_joint_target(np.deg2rad([0.0, -15.0, 0.0, -120.0, 0.0, 40.0, 0.0]), np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) * 2, 0.2, 0.3)
                         .set_stop_joint_position_tracking_error(0)
@@ -607,7 +617,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_minimum_time(Settings.dt * 1.02)
                         .set_joint_stiffness([80, 80, 80, 60, 60, 60, 60])
                         .set_joint_torque_limit([40, 40, 40, 30, 30, 30, 30])
-                        .add_joint_limit("left_arm_3", -2.6, -0.5)
+                        .add_joint_limit(*joint_limit("left_arm_3", -2.6, -0.5))
                         # .add_joint_limit("left_arm_5", 0.2, 1.9)
                         .set_nullspace_joint_target(np.deg2rad([0.0, 15.0, 0.0, -120.0, 0.0, 40.0, 0.0]), np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) * 2, 0.2, 0.3)
                         .set_stop_joint_position_tracking_error(0)

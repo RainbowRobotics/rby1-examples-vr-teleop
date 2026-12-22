@@ -2,7 +2,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from fake_robot import LEFT_ARM, RIGHT_ARM, TORSO, FakeHeadset, hand, pose, teleop, use_fake_gripper
+from fake_robot import LEFT_ARM, RIGHT_ARM, TORSO, FakeHeadset, FakeRobot, hand, pose, teleop, use_fake_gripper
 
 
 def test_a_dry_run_only_reads_the_robot(session, monkeypatch):
@@ -69,6 +69,21 @@ def test_a_torso_outside_the_range_does_not_jump_back(session):
     start = np.eye(4)
     start[:3, 3] = 0.4, -0.3, 1.0
     np.testing.assert_allclose(teleop.torso_target_in_all_directions(np.eye(4), np.eye(4), start), start)
+
+
+@pytest.mark.parametrize("whole_body", [False, True])
+@pytest.mark.parametrize("robot_range, torso_1_upper, torso_2_lower", [
+    (10.0, None, np.deg2rad(-140)),  # a robot that still reports a wider range than torso_2 has
+    (1.0, 1.0, -1.0),
+])
+def test_commands_keep_the_joints_inside_the_range_of_the_robot(session, whole_body, robot_range, torso_1_upper,
+                                                                torso_2_lower):
+    robot = FakeRobot()
+    robot.joint_range = robot_range
+    s = session(robot=robot, whole_body=whole_body)
+    s.begin()
+    assert s.last.joint_limits["torso_2"] == pytest.approx((torso_2_lower, -0.2))
+    assert s.last.joint_limits["torso_1"][1] == pytest.approx(torso_1_upper or (1.3 if whole_body else 1.6))
 
 
 def test_base_speed_is_the_full_stick_speed(session):
