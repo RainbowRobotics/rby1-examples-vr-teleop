@@ -47,7 +47,8 @@ class Settings:
     # Speed at which the gains above settle with the stick fully deflected (m/s, rad/s).
     mobile_full_speed: float = 0.7
     webxr_base_speed: float = 0.3
-    mobile_control_hold_time: float = 1.0
+    # Shorter than the arms': the base must not travel on if this program hangs.
+    mobile_control_hold_time: float = 0.5
 
 
 class SystemContext:
@@ -171,8 +172,11 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
             .set_minimum_time(2)
         )
     motion = robot.send_command(rby.RobotCommandBuilder().set_command(cbc))
-    motion.get()
-    return True
+    while not motion.wait_for(20):
+        if vr_input.must_stop():
+            motion.cancel()
+            return False
+    return not vr_input.must_stop()
 
 
 def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool,
@@ -295,6 +299,7 @@ def run(args: argparse.Namespace, vr_input: VRInput):
     torso_reset = False
     right_reset = False
     left_reset = False
+    last_command_time = 0.0
     while True:
         now = time.monotonic()
         if now < next_time:
@@ -363,13 +368,20 @@ def run(args: argparse.Namespace, vr_input: VRInput):
         pitch = np.clip(pitch, -np.deg2rad(19), np.deg2rad(89))
 
         # Tracking
+        if stream is not None and now - last_command_time > Settings.mobile_control_hold_time:
+            # The base part of the stream has expired while the arms still follow.
+            logging.warning("The control loop was late. Restarting the command stream.")
+            stream.cancel()
+            stream = None
         if stream is None:
             if robot.wait_for_control_ready(0):
                 stream = robot.create_command_stream()
+                last_command_time = time.monotonic()
                 SystemContext.vr_state.mobile_linear_velocity = np.array([0.0, 0.0])
                 SystemContext.vr_state.mobile_angular_velocity = 0.
                 SystemContext.vr_state.is_right_following = False
                 SystemContext.vr_state.is_left_following = False
+                SystemContext.vr_state.is_torso_following = False
                 SystemContext.vr_state.base_start_pose = SystemContext.vr_state.base_pose
                 SystemContext.vr_state.torso_locked_pose = SystemContext.vr_state.torso_current_pose
                 SystemContext.vr_state.right_hand_locked_pose = SystemContext.vr_state.right_ee_current_pose
@@ -579,6 +591,7 @@ def run(args: argparse.Namespace, vr_input: VRInput):
                 right_reset = False
                 left_reset = False
 
+                last_command_time = time.monotonic()
                 stream.send_command(
                     rby.RobotCommandBuilder().set_command(
                         rby.ComponentBasedCommandBuilder()

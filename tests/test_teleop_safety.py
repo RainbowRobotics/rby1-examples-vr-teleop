@@ -6,7 +6,7 @@ import random
 import numpy as np
 import pytest
 
-from fake_robot import RIGHT_ARM, hand, pose, use_fake_gripper
+from fake_robot import RIGHT_ARM, TORSO, hand, pose, translation, use_fake_gripper
 
 def test_link_loss_stops_the_base_within_0_3_s(session):
     s = session()
@@ -176,6 +176,51 @@ def test_fast_hand_motion_is_followed(session):
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.5, 0, 0), atol=1e-3)
 
 
+def test_b_cancels_the_ready_pose(session):
+    s = session()
+    s.robot.ready_s = 1.5
+    s.headset.show(hand(primary=True), hand())
+    s.wait(0.3)
+    s.headset.show(hand(secondary=True), hand())
+    s.wait(0.2)
+    assert s.robot.events("ready.cancel")
+    s.headset.show(hand(), hand())
+    s.wait(1.8)
+    assert not s.robot.sent
+
+
+def test_link_loss_cancels_the_ready_pose(session):
+    s = session()
+    s.robot.ready_s = 1.5
+    s.headset.show(hand(primary=True), hand())
+    s.wait(0.3)
+    s.headset.streaming = False
+    s.wait(0.4)
+    assert s.robot.events("ready.cancel")
+    s.headset.show(hand(), hand())
+    s.headset.streaming = True
+    s.wait(1.8)
+    assert not s.robot.sent
+
+
+def test_the_torso_starts_from_its_measured_pose_after_a_restart(session):
+    s = session()
+    head = pose(0, 1.6, 0)
+    s.begin(head)
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), head)
+    s.wait(0.3)
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.35, 0))
+    s.wait(0.4)
+    s.headset.show(hand(grip=1.0, secondary=True), hand(grip=1.0), pose(0, 1.35, 0))
+    s.wait(0.3)
+    count = len(s.robot.sent)
+    s.headset.show(hand(primary=True), hand(), pose(0, 1.35, 0))
+    s.wait(0.2)
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.35, 0))
+    s.wait(1.0)
+    np.testing.assert_allclose(s.robot.sent[count].targets[TORSO], translation(0, 0, 1.1), atol=1e-3)
+
+
 def test_losing_one_controller_does_not_open_a_gripper(session, monkeypatch):
     gripper = use_fake_gripper(monkeypatch)
     s = session(no_gripper=False)
@@ -185,3 +230,19 @@ def test_losing_one_controller_does_not_open_a_gripper(session, monkeypatch):
     for _ in range(10):
         s.wait(0.05)
         np.testing.assert_allclose(gripper.closed_fraction(), (1.0, 1.0), atol=1e-6)
+
+
+def test_the_base_command_expires_before_the_arms(session):
+    s = session()
+    s.begin()
+    assert (s.last.base_hold, s.last.body_hold) == (0.5, 1.0)
+
+
+def test_a_late_control_loop_restarts_the_stream(session):
+    s = session()
+    s.begin()
+    s.robot.send_delay_s = 0.7
+    s.wait(0.8)
+    s.robot.send_delay_s = 0.0
+    s.wait(0.8)
+    assert len(s.robot.events("stream.create")) >= 2 and not s.failures
