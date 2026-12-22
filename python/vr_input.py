@@ -10,6 +10,7 @@ robot, and "tracked": false on a hand whose pose is only the last known one.
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
   * after an interruption a control counts only once it has been seen released;
+    for a grip, a controller that was not tracked is an interruption too;
   * the stop button (right B) always counts;
   * a release between two reads is remembered, so an arm restarts from where it is.
 """
@@ -280,7 +281,8 @@ class VRInput:
             pressed = not self._is_blocked(side, "primary", buttons["primaryButton"]) and buttons["primaryButton"]
             if pressed and not self._pressed.get(side):
                 if side == "right":
-                    self._start_pressed_at = now
+                    # A and B lie under the same thumb: a held stop button wins.
+                    self._start_pressed_at = None if stop else now
                 else:
                     power_off = True
             self._pressed[side] = pressed
@@ -292,6 +294,7 @@ class VRInput:
             pose, buttons, tracked = hands.get(side, (None, None, False))
             if pose is None or not tracked:
                 self._release(side)
+                self._held_since_interruption.add((side, "grip"))
             elif self._jumps[side].jumped(*pose, timestamp):
                 logging.warning(f"The {side} controller pose jumped. Squeeze the grip again to continue.")
                 self._release(side)

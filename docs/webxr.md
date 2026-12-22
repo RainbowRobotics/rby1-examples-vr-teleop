@@ -28,7 +28,7 @@ Open the address in the headset, press **Start VR**, and look at the terminal. A
 
 Then squeeze a grip, move the hand about 30 cm forward and release. The headset shows how the arm would have moved, as `[forward, left, up]`. The arm moves relative to how the controller is held when you squeeze, so a tilted controller gives a tilted motion.
 
-Take the headset off, or open its menu: `input paused` must appear.
+Take the headset off, or open its menu: `input paused` must appear. `input paused: no input` while you wear it means that the network stalled.
 
 `--log FILE` writes every frame as one JSON line, for a closer look.
 
@@ -37,7 +37,7 @@ Take the headset off, or open its menu: `input paused` must appear.
 Add one thing at a time, with the emergency stop in your hand:
 
 1. `--dry_run`: the robot is read, but not powered. Check the panel in the headset.
-2. `--disable left_arm,torso,base`: only the right arm moves.
+2. `--disable left_arm,torso,base`: only the right arm follows. **A still moves torso, both arms and head to the ready pose**, so keep the whole range clear at every step.
 3. `--disable torso,base`: both arms.
 4. Everything. `--base_speed` limits the mobile base.
 
@@ -47,7 +47,7 @@ Add one thing at a time, with the emergency stop in your hand:
 | --- | --- | --- |
 | Right B | control stream ends | stops |
 | Headset off or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
-| Controller not tracked | that arm holds its pose; both follow again only after a new squeeze | stick still works |
+| Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
 
@@ -55,7 +55,7 @@ None of this replaces the emergency stop.
 
 ## Security
 
-- The page uses HTTPS with a certificate that is created once per PC in `~/.rby1_webxr`. Browsers do not know it, hence the warning. Use `webxr_bridge.py --cert FILE --key FILE` for your own.
+- The page uses HTTPS with a certificate that is created once per PC in `~/.rby1_webxr`. Browsers do not know it, hence the warning. To use your own, replace `cert.pem` and `key.pem` there.
 - A new 6-digit PIN is made at each start. After 5 wrong PINs, logins are blocked for one minute.
 - One operator at a time. Another one can connect once the first page is closed.
 
@@ -84,8 +84,9 @@ pip install --no-index --find-links wheels -r python/requirements.txt
 | "Another operator is connected" | Close the other page. |
 | "Robot program is not running" | `webxr_bridge.py` was started alone. Use `main.py --webxr`. |
 | "could not start: ... address already in use" | Another copy is running, or choose another `--webxr_port`. |
+| "MOTOR POWER IS NOT CUT" | The hold was interrupted. Release X and hold it again. |
 | An arm does not follow | Release the grip once, keep the controller in the headset's view and squeeze again. |
 
 ## Use the bridge with your own program
 
-`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object is shown in the headset. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
+`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`. Without a state it shows teleoperation. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.

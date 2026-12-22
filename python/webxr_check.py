@@ -46,7 +46,8 @@ class HeadsetCheck:
 
     def event(self, reason):
         self._print(f"input paused: {reason}")
-        self._last_arrival = None
+        if reason != "no input":  # a stalled network belongs into the gaps, a pause does not
+            self._last_arrival = None
         self._slides.clear()
 
     def add(self, frame, now, age):

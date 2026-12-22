@@ -195,7 +195,9 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRI
         else:
             logging.warning("Ready pose cancelled. Press the right A button to try again.")
             SystemContext.vr_state.is_stopped = True
-        vr_input.read()  # buttons pressed during the motion were meant for it
+        # Buttons pressed during the motion were meant for it, but a stop is never dropped.
+        if vr_input.read().stop_pressed:
+            SystemContext.vr_state.is_stopped = True
         return True
 
     return False
@@ -315,6 +317,11 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             next_time = now + Settings.dt
         next_time += Settings.dt
 
+        if bridge is not None and bridge.poll() is not None:
+            if stream is not None:
+                stream.cancel()
+            sys.exit("The WebXR bridge stopped. See its message above.")
+
         operator = vr_input.read()
         SystemContext.vr_state.controller_state = operator.state
         SystemContext.vr_state.is_right_following &= "right" not in operator.released
@@ -336,6 +343,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             if stream is not None:
                 stream.cancel()
                 stream = None
+            continue  # `operator` is as old as the ready pose was long
 
         vr_input.set_status(
             state="teleoperation" if SystemContext.vr_state.is_initialized and not SystemContext.vr_state.is_stopped

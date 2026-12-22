@@ -70,18 +70,15 @@ def test_buttons_and_stick():
     np.testing.assert_allclose(drift["hands"]["right"]["buttons"]["thumbstickAxis"], [0, 0])
 
 
-def test_grip_waits_until_tracking_has_settled():
+def test_tracking_counts_once_it_has_settled():
     converter = PacketConverter()
 
-    def grip(now, tracked):
+    def convert(now, tracked):
         return converter.convert(frame(right=hand(pressed=(GRIP,), tracked=tracked)), now)["hands"]["right"]
 
-    assert grip(0.0, True)["buttons"]["grip"] == 0
-    assert grip(0.2, True)["buttons"]["grip"] == 1
-    lost = grip(0.3, False)
-    assert lost["buttons"]["grip"] == 0 and lost["tracked"] is False
-    assert grip(0.4, True)["buttons"]["grip"] == 0
-    assert grip(0.6, True)["buttons"]["grip"] == 1
+    states = [convert(now, tracked) for now, tracked in ((0.0, True), (0.2, True), (0.3, False), (0.4, True), (0.6, True))]
+    assert [state["tracked"] for state in states] == [False, True, False, False, True]
+    assert all(state["buttons"]["grip"] == 1 for state in states), "a faked release would open the release gate"
 
 
 def test_stop_button_works_without_tracking():
@@ -100,8 +97,10 @@ def test_power_off_needs_one_uninterrupted_second():
         return converter.convert(frame(left=left), now)["hands"]["left"]["buttons"]["primaryButton"]
 
     assert not power_off(0.0) and not power_off(5.0), "held since before the connection"
+    assert converter.power_off_progress == 0
     power_off(5.1, pressed=False)
     assert not power_off(5.2) and not power_off(6.1)
+    assert converter.power_off_progress == pytest.approx(0.9)
     converter.pause()
     assert not power_off(6.3) and not power_off(9.0), "interrupted"
     power_off(9.1, pressed=False)
@@ -128,6 +127,16 @@ def test_frame_age_needs_no_common_clock():
     assert delay <= age <= 3 * delay
     stalled = {**frame(time=sent - offset), "tick": None}
     assert clock.age(stalled, sent + 0.5) > 0.4
+
+
+def test_check_mode_counts_a_stalled_network_as_a_gap():
+    lines = []
+    check = HeadsetCheck(lines.append)
+    for now in (0.0, 0.1, 1.1, 5.2):
+        if now == 1.1:
+            check.event("no input")
+        check.add(frame(time=now), now, 0.01)
+    assert "max 4100" in lines[-1] and "p50 1000" in lines[-1]
 
 
 def test_check_mode_reports_the_slide_direction():

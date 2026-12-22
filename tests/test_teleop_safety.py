@@ -246,3 +246,46 @@ def test_a_late_control_loop_restarts_the_stream(session):
     s.robot.send_delay_s = 0.0
     s.wait(0.8)
     assert len(s.robot.events("stream.create")) >= 2 and not s.failures
+
+
+@pytest.mark.parametrize("regrip", [False, True])
+def test_hand_motion_during_the_ready_pose_is_not_caught_up(session, regrip):
+    s = session()
+    s.robot.ready_s = 1.0
+    s.begin()
+    s.headset.show(hand(grip=1.0, stick=(0, 1), primary=True), hand())
+    s.wait(0.25)
+    s.headset.show(hand(grip=0.0 if regrip else 1.0), hand())
+    s.wait(0.2)
+    s.headset.move(hand(pose(0, 0, 0.4), grip=1.0), hand(), seconds=0.3)
+    count = len(s.robot.sent)
+    s.wait(1.0)
+    assert len(s.robot.events("ready.done")) == 2
+    for command in s.robot.sent[count:]:
+        np.testing.assert_allclose(command.targets[RIGHT_ARM][:3, 3], [0.4, -0.2, 0.9], atol=1e-6)
+        assert not command.base_linear.any()
+
+
+def test_a_does_nothing_while_b_is_held(session):
+    s = session()
+    s.begin()
+    s.headset.show(hand(secondary=True), hand())
+    s.wait(0.25)
+    s.headset.show(hand(secondary=True, primary=True), hand())
+    s.wait(0.4)
+    assert len(s.robot.events("ready.start")) == 1 and s.robot.events("stream.cancel")
+
+
+def test_an_untracked_controller_needs_a_new_squeeze(session):
+    s = session()
+    s.begin()
+    s.headset.show(hand(grip=1.0), hand())
+    s.wait(0.3)
+    s.headset.show(None, hand())
+    s.wait(0.3)
+    before = s.last
+    s.headset.show(hand(grip=1.0), hand())
+    s.wait(0.2)
+    s.headset.move(hand(pose(0, 0, 0.1), grip=1.0), hand())
+    s.wait(0.3)
+    np.testing.assert_allclose(s.moved(RIGHT_ARM, before), 0, atol=1e-9)

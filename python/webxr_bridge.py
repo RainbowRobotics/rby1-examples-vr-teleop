@@ -74,7 +74,8 @@ class Logins:
 class RobotLink(asyncio.DatagramProtocol):
     """The UDP side. main.py announces its address and state every half second."""
 
-    def __init__(self):
+    def __init__(self, muted=False):
+        self._muted = muted
         self.transport = None
         self._target = None
         self._status = None
@@ -96,7 +97,7 @@ class RobotLink(asyncio.DatagramProtocol):
         logging.debug(f"UDP error: {error}")  # main.py is not running (yet)
 
     def send(self, packet):
-        if self._target is not None:
+        if self._target is not None and not self._muted:
             self.transport.sendto(json.dumps(packet).encode(), self._target)
 
     @property
@@ -113,6 +114,7 @@ class Operator:
     def __init__(self, socket, token):
         self.socket, self.token = socket, token
         self.clock = FrameClock()
+        self.heard = None  # time of the last frame, on the page's clock
 
 
 class Bridge:
@@ -153,7 +155,7 @@ class Bridge:
         except (asyncio.TimeoutError, *MALFORMED_FRAME):
             token, refusal = None, "pin"
         current = self.operator
-        if token is not None and current is not None and current.token != token:
+        if token is not None and current is not None and not current.socket.closed and current.token != token:
             token, refusal = None, "busy"
         if token is None:
             await ws.send_json({"type": "refused", "reason": refusal})
@@ -182,6 +184,7 @@ class Bridge:
         if fresh:
             self._fresh_at = now
         self.robot.send(packet)
+        operator.heard = message["time"]
         if self.check:
             self.check.add(message, now, age)
         if self.frame_log:
@@ -209,7 +212,8 @@ class Bridge:
             try:
                 # A stalled connection must not stall this loop.
                 await asyncio.wait_for(operator.socket.send_json(
-                    {"type": "tick", "id": operator.clock.tick(now), "robot": status}), TICK_PERIOD_S)
+                    {"type": "tick", "id": operator.clock.tick(now), "robot": status, "heard": operator.heard,
+                     "power_off": self.converter.power_off_progress}), TICK_PERIOD_S)
             except (asyncio.TimeoutError, ConnectionError, RuntimeError):
                 pass
 
@@ -256,7 +260,8 @@ async def serve(args):
                          daemon=True).start()
 
     _, robot = await asyncio.get_running_loop().create_datagram_endpoint(
-        RobotLink, local_addr=("127.0.0.1", args.handshake_port))
+        # A headset check must not move a robot whose program happens to be started meanwhile.
+        lambda: RobotLink(muted=args.check), local_addr=("127.0.0.1", args.handshake_port))
     frame_log = open(args.log, "w") if args.log else None
     bridge = Bridge(robot, Logins(pin), HeadsetCheck() if args.check else None, frame_log)
 
@@ -273,6 +278,8 @@ async def serve(args):
     work = asyncio.ensure_future(bridge.run())
     try:
         await asyncio.wait([work, asyncio.ensure_future(stopped.wait())], return_when=asyncio.FIRST_COMPLETED)
+        if work.done():
+            work.result()  # raises what ended it
     finally:
         work.cancel()
         robot.send(bridge.converter.pause())
@@ -301,6 +308,9 @@ def parse_args(arguments=None):
 
 def main():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s")
+    if sys.platform == "win32" and sys.version_info < (3, 12):
+        # The default loop stops receiving UDP after one packet to a closed port.
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     try:
         asyncio.run(serve(parse_args()))
     except KeyboardInterrupt:

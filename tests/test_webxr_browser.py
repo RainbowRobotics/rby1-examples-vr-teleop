@@ -156,31 +156,72 @@ def test_operator_drives_the_robot(teleoperation):
                for scheme in ["wss" if url.startswith("wss") else "https"] if not url.startswith("data:"))
 
 
-@pytest.mark.parametrize("cause", ["headset menu", "browser closed", "tracking lost"])
-def test_robot_stops_following(teleoperation, cause):
+STALL = "const end = performance.now() + 600; while (performance.now() < end);"
+
+
+@pytest.mark.parametrize("interruption, recovery", [
+    ("device.updateVisibilityState('hidden')",
+     # The emulator lets go of every button here; a real hand does not.
+     "device.updateVisibilityState('visible'); device.controllers.right.updateButtonValue('squeeze', 1)"),
+    ("trackingLost = true", "trackingLost = false"),
+    (STALL, ""),
+], ids=["headset menu", "tracking lost", "network stall"])
+def test_nothing_moves_again_without_a_new_squeeze(teleoperation, interruption, recovery):
     running, headset = teleoperation
     begin(running, headset)
     headset.press("right", "squeeze")
+    assert "right arm" in headset.panel
+    headset.run(interruption, wait=0.6)
+    headset.run(recovery)
+    before = running.last
+    headset.slide("right", z=-0.1)
+    np.testing.assert_allclose(running.moved(RIGHT_ARM, before), 0, atol=1e-6)
+    assert "right arm" not in headset.panel
+
+    headset.press("right", "squeeze", 0)
+    headset.press("right", "squeeze")
+    headset.slide("right", z=0.1)
+    np.testing.assert_allclose(running.moved(RIGHT_ARM, before), [-0.1, 0, 0], atol=3e-3)
+
+
+@pytest.mark.parametrize("cause", ["headset menu", "browser closed"])
+def test_base_stops_when_the_operator_is_gone(teleoperation, cause):
+    running, headset = teleoperation
+    begin(running, headset)
     headset.run("device.controllers.right.updateAxes('thumbstick', 0, -1)", wait=1.0)
     assert running.last.base_linear[0] > 0.1
     if cause == "headset menu":
         headset.run("device.updateVisibilityState('hidden')", wait=0.6)
-    elif cause == "browser closed":
+    else:
         headset.context.close()
         running.wait(0.8)
-    else:
-        headset.run("trackingLost = true", wait=0.6)
-        before = running.last
-        headset.slide("right", z=-0.1)
-        np.testing.assert_allclose(running.moved(RIGHT_ARM, before), 0, atol=1e-6)
-        return  # the stick does not need tracking
     np.testing.assert_allclose(running.last.base_linear, 0, atol=1e-6)
-    if cause == "headset menu":  # everything still held: nothing may start on its own
-        before = running.last
-        headset.run("device.updateVisibilityState('visible')")
-        headset.slide("right", z=-0.1)
-        np.testing.assert_allclose(running.moved(RIGHT_ARM, before), 0, atol=1e-6)
-        np.testing.assert_allclose(running.last.base_linear, 0, atol=1e-6)
+
+
+def test_stop_pressed_during_an_outage_survives_the_reconnection(teleoperation):
+    running, headset = teleoperation
+    network = {"up": True, "sockets": []}
+
+    def relay(page_side):
+        server_side = page_side.connect_to_server()
+        network["sockets"].append((page_side, server_side))
+        page_side.on_message(lambda message: network["up"] and server_side.send(message))
+        server_side.on_message(lambda message: network["up"] and page_side.send(message))
+
+    headset.page.route_web_socket("**/ws", relay)
+    headset.page.reload()
+    begin(running, headset)
+    network["up"] = False
+    headset.run("", wait=1.2)
+    assert "Connecting" in headset.panel or "NO CONNECTION" in headset.panel
+    headset.press("right", "b-button")
+    headset.press("right", "b-button", 0)
+    assert not running.robot.events("stream.cancel")
+    for side in network["sockets"][-1]:
+        side.close()
+    network["up"] = True
+    headset.page.locator("#message", has_text="Ready").wait_for(timeout=8000)
+    assert running.robot.events("stream.cancel")
 
 
 def test_motor_power_needs_a_long_press(teleoperation):
@@ -190,8 +231,15 @@ def test_motor_power_needs_a_long_press(teleoperation):
     assert "KEEP HOLDING X" in headset.panel
     headset.press("left", "x-button", 0)
     assert not running.robot.events("power_off")
+
+    # An interrupted hold does not count, and the operator must not believe that it did.
+    headset.press("left", "x-button", wait=0.3)
+    headset.run(STALL, wait=1.5)
+    assert "NOT CUT" in headset.panel and not running.robot.events("power_off")
+    headset.press("left", "x-button", 0)
+
     headset.press("left", "x-button", wait=1.4)
-    assert len(running.robot.events("power_off 48v")) == 1
+    assert len(running.robot.events("power_off 48v")) == 1 and "REQUESTED" in headset.panel
 
 
 def test_check_mode_accepts_the_emulated_quest_3(chromium, iwer, tmp_path):

@@ -32,13 +32,16 @@
 <script type="module">
 // Raw data only: axes, poses and safety rules are the PC's business (webxr_packet.py).
 const [STOP, POWER_OFF] = [5, 4]; // B/Y and A/X of the "xr-standard" gamepad
-const PC_LOST_AFTER_MS = 1000, POWER_OFF_HOLD_MS = 1000;
+const PC_LOST_AFTER_MS = 1000, POWER_OFF_ANSWER_MS = 500;
 const RETRY_MS = [500, 1000, 2000, 4000, 6000];
 const element = (id) => document.getElementById(id);
 
+// Operator's safety buttons, as far as the PC has confirmed them.
+let powerOffSince = null, powerOffRequested = false, stopPressed = false, stopSentAt = null;
+
 // Connection ------------------------------------------------------------------
 
-const link = { socket: null, admitted: false, tick: null, robot: null, refusal: null, retries: 0 };
+const link = { socket: null, admitted: false, tick: null, robot: null, powerOff: 0, refusal: null, retries: 0 };
 
 function connect(pin) {
   const socket = new WebSocket(`wss://${location.host}/ws`);
@@ -49,6 +52,9 @@ function connect(pin) {
     if (message.type === "tick") {
       link.tick = [message.id, performance.now()];
       link.robot = message.robot;
+      link.powerOff = message.power_off;
+      powerOffRequested ||= powerOffSince !== null && message.power_off >= 1;
+      if (stopSentAt !== null && message.heard >= stopSentAt) [stopPressed, stopSentAt] = [false, null];
     } else if (message.type === "welcome") {
       sessionStorage.setItem("token", message.token);
       Object.assign(link, { admitted: true, retries: 0 });
@@ -100,20 +106,21 @@ const ROBOT_STATES = {
   ready_pose: ["Moving to the ready pose", "B: stop"],
   press_a: ["Ready", "A: move to the ready pose and start"],
 };
-let powerOffSince = null, stopPressed = false;
-
 const pcLost = () => !link.admitted || !link.tick || performance.now() - link.tick[1] > PC_LOST_AFTER_MS;
 
 function panelText() {
   if (link.refusal) return ["Not connected", "Leave VR: " + (REFUSALS[link.refusal] ?? link.refusal)];
   if (pcLost()) return ["NO CONNECTION TO THE PC", "The PC stops the robot. Reconnecting…"];
-  if (powerOffSince !== null) {
-    const held = Math.min(1, (performance.now() - powerOffSince) / POWER_OFF_HOLD_MS);
-    return [held < 1 ? "KEEP HOLDING X TO CUT MOTOR POWER" : "MOTOR POWER CUT REQUESTED", "█".repeat(Math.round(held * 20))];
-  }
   const robot = link.robot;
   if (!robot) return ["Robot program is not running", "Start main.py on the PC"];
   if (robot.state === "check") return ["HEADSET CHECK, no robot", robot.message];
+  if (powerOffSince !== null) {
+    if (powerOffRequested) return ["MOTOR POWER CUT REQUESTED"];
+    // The PC ignores a hold that was interrupted, or that began before the connection.
+    if (!link.powerOff && performance.now() - powerOffSince > POWER_OFF_ANSWER_MS)
+      return ["MOTOR POWER IS NOT CUT", "Release X, then hold it again"];
+    return ["KEEP HOLDING X TO CUT MOTOR POWER", "█".repeat(Math.round(link.powerOff * 20))];
+  }
   const lines = ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
     ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
     "B: stop"];
@@ -152,6 +159,7 @@ function pulse(strength, milliseconds) {
 
 async function startVR() {
   session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
+  problem = null; // of a second click while this one was pending
   session.addEventListener("end", () => { pause("VR ended"); session = null; showPage(); });
   session.addEventListener("visibilitychange", () => session?.visibilityState !== "visible" && pause("headset menu or taken off"));
   const gl = document.createElement("canvas").getContext("webgl", { xrCompatible: true });
@@ -162,7 +170,6 @@ async function startVR() {
   space.addEventListener("reset", () => pause("view reset"));
   const panel = createPanel(gl);
   let wasLost = pcLost();
-  stopPressed = false;
   showPage();
 
   session.requestAnimationFrame(function onFrame(_, frame) {
@@ -170,12 +177,15 @@ async function startVR() {
     if (frame.session.visibilityState === "visible") {
       const data = readFrame(frame, space);
       powerOffSince = data.hands.left?.buttons[POWER_OFF][0] ? powerOffSince ?? performance.now() : null;
+      powerOffRequested &&= powerOffSince !== null;
       stopPressed ||= data.hands.right?.buttons[STOP][0] ?? false;
-      // Frames that queue behind a stalled network would only arrive too late. A stop
-      // press waits for the next frame that can be sent.
+      // Frames that queue behind a stalled network would only arrive too late.
       if (link.admitted && link.socket.bufferedAmount === 0) {
-        if (stopPressed && data.hands.right) data.hands.right.buttons[STOP] = [true, 1];
-        if (data.hands.right) stopPressed = false;
+        // A stop press is repeated until the PC has heard it, also over a new connection.
+        if (stopPressed && data.hands.right) {
+          data.hands.right.buttons[STOP] = [true, 1];
+          stopSentAt ??= data.time;
+        }
         send(data);
       }
     }

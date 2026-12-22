@@ -51,7 +51,7 @@ More in [docs/webxr.md](docs/webxr.md): headset check, network and firewall, ins
 | Left stick, sideways | Turn the mobile base |
 | Left X | Cut the 48 V motor power. WebXR: hold for 1 second. Unity app: **a single press** |
 
-The head follows your head. An arm moves only while its grip is held and starts from where it is, so you can release, reposition your hand and grip again. After any interruption, release a control once before it works again.
+The robot's head looks at the midpoint between its hands; it does not follow the headset. An arm moves only while its grip is held and starts from where it is, so you can release, reposition your hand and grip again. After any interruption, release a control once before it works again.
 
 ## Options
 
@@ -68,7 +68,7 @@ The head follows your head. An arm moves only while its grip is held and starts 
 | `--no_head` | Do not power the head |
 | `--whole_body` | One optimisation for torso and arms together |
 | `--dry_run` | Read the robot, but never power or move it |
-| `--disable` | Parts that must not follow, for example `--disable torso,base` |
+| `--disable` | Parts that must not follow the controllers, for example `--disable torso,base`. The ready pose still moves torso, arms and head |
 | `--base_speed` | Base speed in m/s at full stick (default: 0.7, with `--webxr` 0.3; at most 0.7) |
 | `--standard_mode` | Keep the control manager's joint limit checks on |
 

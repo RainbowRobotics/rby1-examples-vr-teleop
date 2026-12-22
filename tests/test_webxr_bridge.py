@@ -163,3 +163,20 @@ def test_taken_port_is_reported(tmp_path):
             [sys.executable, str(PYTHON_DIR / "webxr_bridge.py"), "--host", "127.0.0.1", "--handshake_port", "0",
              "--port", str(taken.getsockname()[1])], capture_output=True, text=True, timeout=15, env={"HOME": str(tmp_path), "PATH": ""})
     assert result.returncode == 1 and "could not start" in result.stderr and "Traceback" not in result.stderr
+
+
+def test_check_mode_never_sends_to_a_robot_program(bridge):
+    server = bridge("--no_pin", "--check")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a")
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(PRIMARY,))}, 0.8))
+        received = await asyncio.to_thread(robot.packets, 0.6)
+        await task
+        assert page.robot["state"] == "check"
+        return received
+
+    assert with_http(scenario) == []

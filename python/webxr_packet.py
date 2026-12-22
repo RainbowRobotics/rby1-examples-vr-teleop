@@ -97,14 +97,16 @@ class PowerOffHold:
         self.interrupt()
 
     def interrupt(self):
-        self._released, self._since = False, None
+        self._released, self._since, self.progress = False, None, 0.0
 
     def update(self, pressed, now):
+        """Returns True once the hold is complete. `progress` runs from 0 to 1."""
         if not pressed:
             self._released, self._since = True, None
         elif self._released and self._since is None:
             self._since = now
-        return self._since is not None and now - self._since >= POWER_OFF_HOLD_S
+        self.progress = 0.0 if self._since is None else min(1.0, (now - self._since) / POWER_OFF_HOLD_S)
+        return self.progress >= 1.0
 
 
 class PacketConverter:
@@ -112,6 +114,10 @@ class PacketConverter:
         self._power_off = PowerOffHold()
         self._last_pose = {}
         self._tracked_since = {}
+
+    @property
+    def power_off_progress(self):
+        return self._power_off.progress
 
     def convert(self, frame, now):
         """Raises ValueError, TypeError, KeyError or IndexError for a malformed frame."""
@@ -140,7 +146,11 @@ class PacketConverter:
         return len(buttons) > SECONDARY and buttons[SECONDARY][0] is True
 
     def _convert_hand(self, side, hand, now):
-        """A controller out of the headset's view keeps its buttons and only loses its grip."""
+        """A controller out of the headset's view keeps its buttons; its pose does not count.
+
+        The grip keeps its real value: a zero sent in its place would look like a release,
+        and the arm would follow again without a new squeeze.
+        """
         tracked = hand["tracked"] is True and hand["grip"] is not None
         if tracked:
             self._last_pose[side] = to_unity_axes(controller_pose(parse_pose(hand["grip"])))
@@ -154,9 +164,9 @@ class PacketConverter:
         primary = pressed[PRIMARY]
         if side == "left":
             primary = self._power_off.update(primary, now)
-        return {**self._last_pose.get(side, NEUTRAL_POSE), "tracked": tracked, "buttons": {
+        return {**self._last_pose.get(side, NEUTRAL_POSE), "tracked": settled, "buttons": {
             "primaryButton": primary, "secondaryButton": pressed[SECONDARY],
-            "trigger": value[TRIGGER], "grip": value[GRIP] if settled else 0.0,
+            "trigger": value[TRIGGER], "grip": value[GRIP],
             "thumbstickButton": pressed[STICK_CLICK],
             # Forward is negative in WebXR and positive in Unity.
             "thumbstickAxis": [apply_deadband(hand["axes"][STICK_X]), -apply_deadband(hand["axes"][STICK_Y])]}}
