@@ -121,6 +121,7 @@ class FakeStream:
         if self.robot.stream_error:
             raise RuntimeError("This command stream is expired")
         self.robot.sent.append(SentCommand.parse(builder))
+        time.sleep(self.robot.send_delay_s)
 
     def cancel(self):
         self.robot.note("stream.cancel")
@@ -157,6 +158,7 @@ class FakeRobot:
         self.poses = dict(READY_POSES)
         self.ready_s = 0.4
         self.power_off_s = 0.05
+        self.send_delay_s = 0.0
         self.stream_error = False
         self.power_off_error = False
         self.sent, self.log = [], []
@@ -295,6 +297,21 @@ class FakeHeadset:
         self.packet = packet
 
 
+    def move(self, right=None, left=None, head=None, seconds=0.2):
+        """Like show(), but the devices travel there instead of teleporting."""
+        start = {**self.packet["hands"], "head": self.packet.get("head")}
+        frames = round(seconds * SEND_RATE_HZ)
+        for frame in range(1, frames + 1):
+            def between(name, goal):
+                if goal is None or start.get(name) is None:
+                    return goal
+                a, b = np.array(start[name]["position"]), np.array(goal["position"])
+                return {**goal, "position": (a + (b - a) * frame / frames).tolist()}
+
+            self.show(between("right", right), between("left", left), between("head", head))
+            time.sleep(1 / SEND_RATE_HZ)
+
+
 class Session:
     """One running main.py with its robot and headset."""
 
@@ -308,8 +325,8 @@ class Session:
         self._patch(monkeypatch)
         self.headset = FakeHeadset(self.port)
         self.headset.show(hand(), hand())
-        parser = getattr(teleop, "build_parser", None)
-        defaults = vars(parser().parse_args(["--local_ip", "127.0.0.1", "--meta_quest_ip", "127.0.0.1"])) if parser else {}
+        parse = getattr(teleop, "parse_args", None)
+        defaults = vars(parse(["--local_ip", "127.0.0.1", "--meta_quest_ip", "127.0.0.1"])) if parse else {}
         args = argparse.Namespace(**{
             **defaults, "server": f"tcp://127.0.0.1:{self.zmq_port}", "local_ip": "127.0.0.1",
             "meta_quest_ip": "127.0.0.1", "local_port": self.port, "rby1": "FAKE", "rby1_model": "m",

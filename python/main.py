@@ -1,17 +1,20 @@
 import argparse
 import logging
+import subprocess
+import sys
 import zmq
 import time
 import threading
 from dataclasses import dataclass
+from pathlib import Path
 import rby1_sdk as rby
-import socket
 from typing import ClassVar, Union
-import json
 import numpy as np
 from scipy.spatial.transform import Rotation as R, Slerp
+from dry_run import DryRunRobot
 from gripper import Gripper
 from vr_control_state import VRControlState
+from vr_input import VRInput
 import pickle
 
 logging.basicConfig(
@@ -41,6 +44,10 @@ class Settings:
     mobile_angular_acceleration_gain: float = 0.7
     mobile_linear_damping_gain: float = 0.3
     mobile_angular_damping_gain: float = 0.5
+    # Speed at which the gains above settle with the stick fully deflected (m/s, rad/s).
+    mobile_full_speed: float = 0.7
+    webxr_base_speed: float = 0.3
+    mobile_control_hold_time: float = 1.0
 
 
 class SystemContext:
@@ -61,9 +68,12 @@ def robot_state_callback(robot_state: rby.RobotState_A):
     SystemContext.vr_state.center_of_mass = robot_state.center_of_mass
 
 
-def connect_rby1(address: str, model: str = "a", no_head: bool = False):
+def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run: bool = False,
+                 standard_mode: bool = False):
     logging.info(f"Attempting to connect to RB-Y1... (Address: {address}, Model: {model})")
     robot = rby.create_robot(address, model)
+    if dry_run:
+        robot = DryRunRobot(robot)
 
     connected = robot.connect()
     if not connected:
@@ -100,10 +110,10 @@ def connect_rby1(address: str, model: str = "a", no_head: bool = False):
             logging.critical("Failed to reset Control Manager. Exiting program.")
             exit(1)
         logging.info("Control Manager reset successfully.")
-    if not robot.enable_control_manager(unlimited_mode_enabled=True):
+    if not robot.enable_control_manager(unlimited_mode_enabled=not standard_mode):
         logging.critical("Failed to enable Control Manager. Exiting program.")
         exit(1)
-    logging.info("Control Manager successfully enabled. (Unlimited Mode: enabled)")
+    logging.info(f"Control Manager successfully enabled. (Unlimited Mode: {'disabled' if standard_mode else 'enabled'})")
 
     SystemContext.robot_model = robot.model()
     robot.start_state_update(robot_state_callback, 1 / Settings.dt)
@@ -111,137 +121,80 @@ def connect_rby1(address: str, model: str = "a", no_head: bool = False):
     return robot
 
 
-def setup_meta_quest_udp_communication(local_ip: str, local_port: int, meta_quest_ip: str, meta_quest_port: int,
-                                       power_off=None):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        target_info = {
-            "ip": local_ip,
-            "port": local_port
-        }
-        message = json.dumps(target_info).encode('utf-8')
-        sock.sendto(message, (meta_quest_ip, meta_quest_port))
-        logging.info(f"Sent local PC info to Meta Quest: {target_info}")
+def start_webxr_bridge(args: argparse.Namespace) -> subprocess.Popen:
+    """Serves the WebXR page from its own process.
 
-    def udp_server():
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server_sock:
-            server_sock.bind((local_ip, local_port))
-            logging.info(f"UDP server running to receive Meta Quest Controller data... {local_ip}:{local_port}")
-            while True:
-                data, addr = server_sock.recvfrom(4096)
-                udp_msg = data.decode('utf-8')
-                # logging.info("Received UDP message from Meta Quest.")
-                try:
-                    
-                    head_T = None
-                    right_T = None
-                    left_T = None
-                    if SystemContext.vr_state.controller_state is not None:
-                        if "hands" in SystemContext.vr_state.controller_state and "right" in SystemContext.vr_state.controller_state["hands"]:
-                            right_T = SystemContext.vr_state.controller_state["hands"]["right"]
-                        if "hands" in SystemContext.vr_state.controller_state and "left" in SystemContext.vr_state.controller_state["hands"]:
-                            left_T = SystemContext.vr_state.controller_state["hands"]["left"]
-                        if "head" in SystemContext.vr_state.controller_state:
-                            head_T = SystemContext.vr_state.controller_state["head"]
-
-                    SystemContext.vr_state.controller_state = json.loads(udp_msg)
-                    if "left" in SystemContext.vr_state.controller_state["hands"]:
-                        buttons = SystemContext.vr_state.controller_state["hands"]["left"]["buttons"]
-                        primary_button = buttons["primaryButton"]
-                        secondary_button = buttons["secondaryButton"]
-                        
-                        if left_T is not None:
-                            for i in range(3):
-                                SystemContext.vr_state.controller_state["hands"]["left"]["position"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["hands"]["left"]["position"][i] += 0.3 * left_T["position"][i]
-                                SystemContext.vr_state.controller_state["hands"]["left"]["rotation"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["hands"]["left"]["rotation"][i] += 0.3 * left_T["rotation"][i]
-
-                        SystemContext.vr_state.event_left_a_pressed |= primary_button
-                        SystemContext.vr_state.event_left_b_pressed |= secondary_button
-
-                        if primary_button:
-                            if power_off is not None:
-                                logging.warning("Left X button pressed. Shutting down power.")
-                                power_off()
-
-                    if "right" in SystemContext.vr_state.controller_state["hands"]:
-                        buttons = SystemContext.vr_state.controller_state["hands"]["right"]["buttons"]
-                        primary_button = buttons["primaryButton"]
-                        secondary_button = buttons["secondaryButton"]
-                        
-                        if right_T is not None:
-                            for i in range(3):
-                                SystemContext.vr_state.controller_state["hands"]["right"]["position"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["hands"]["right"]["position"][i] += 0.3 * right_T["position"][i]
-                                SystemContext.vr_state.controller_state["hands"]["right"]["rotation"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["hands"]["right"]["rotation"][i] += 0.3 * right_T["rotation"][i]
-
-                        SystemContext.vr_state.event_right_a_pressed |= primary_button
-                        SystemContext.vr_state.event_right_b_pressed |= secondary_button
-                        
-                    if "head" in SystemContext.vr_state.controller_state:
-                        if head_T is not None:
-                            for i in range(3):
-                                SystemContext.vr_state.controller_state["head"]["position"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["head"]["position"][i] += 0.3 * head_T["position"][i]
-                                SystemContext.vr_state.controller_state["head"]["rotation"][i] *= 0.7
-                                SystemContext.vr_state.controller_state["head"]["rotation"][i] += 0.3 * head_T["rotation"][i]
-
-                except json.JSONDecodeError as e:
-                    logging.warning(f"Failed to decode JSON: {e} (from {addr}) - received data: {message[:100]}")
-
-    thread = threading.Thread(target=udp_server, daemon=True)
-    thread.start()
+    Some SDK calls hold the Python interpreter lock while they wait for the robot; in this
+    process they would freeze the web server, and with it the operator's stop button.
+    """
+    command = [sys.executable, str(Path(__file__).with_name("webxr_bridge.py")), "--exit_with_parent",
+               "--port", str(args.webxr_port)]
+    if args.no_pin:
+        command.append("--no_pin")
+    # The bridge stops when this pipe closes, however this program ends.
+    return subprocess.Popen(command, stdin=subprocess.PIPE)
 
 
-def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], no_head: bool):
-    if SystemContext.vr_state.event_right_a_pressed:
-        logging.info("Right A button pressed. Moving robot to ready pose.")
-        if robot.get_control_manager_state().control_state != rby.ControlManagerState.ControlState.Idle:
-            robot.cancel_control()
-        if robot.wait_for_control_ready(1000):
-            ready_pose = np.deg2rad(
-                [0.0, 45.0, -80.0, 45.0, 0.0, 0.0] +
-                [0.0, -15.0, 0.0, -120.0, 0.0, 30.0, 0.0] +
-                [0.0, 15.0, 0.0, -120.0, 0.0, 30.0, 0.0])
-            cbc = (
-                rby.ComponentBasedCommandBuilder()
-                .set_body_command(
-                    rby.JointImpedanceControlCommandBuilder()
-                    .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
-                    .set_position(ready_pose)
-                    .set_stiffness([500.] * 6 + [60] * 7 + [60] * 7)
-                    .set_torque_limit([600] * 6 + [30] * 7 + [30] * 7)
-                    .set_minimum_time(2)
-                )
-            )
-            if not no_head:
-                cbc.set_head_command(
-                    rby.JointPositionCommandBuilder()
-                    .set_position([0.] * len(SystemContext.robot_model.head_idx))
-                    .set_minimum_time(2)
-                )
-            robot.send_command(
-                rby.RobotCommandBuilder().set_command(
-                    cbc
-                )
-            ).get()
-        SystemContext.vr_state.is_initialized = True
-        SystemContext.vr_state.is_stopped = False
+def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool) -> bool:
+    """Returns False when the operator stopped the motion or the headset link was lost."""
+    if robot.get_control_manager_state().control_state != rby.ControlManagerState.ControlState.Idle:
+        robot.cancel_control()
+    # Short waits: a single long one would block the thread that receives the stop button.
+    for _ in range(20):
+        if vr_input.must_stop():
+            return False
+        if robot.wait_for_control_ready(50):
+            break
+    else:
+        logging.warning("The robot did not become ready. Skipping the ready pose.")
+        return True
 
-    elif SystemContext.vr_state.event_right_b_pressed:
+    ready_pose = np.deg2rad(
+        [0.0, 45.0, -80.0, 45.0, 0.0, 0.0] +
+        [0.0, -15.0, 0.0, -120.0, 0.0, 30.0, 0.0] +
+        [0.0, 15.0, 0.0, -120.0, 0.0, 30.0, 0.0])
+    cbc = (
+        rby.ComponentBasedCommandBuilder()
+        .set_body_command(
+            rby.JointImpedanceControlCommandBuilder()
+            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
+            .set_position(ready_pose)
+            .set_stiffness([500.] * 6 + [60] * 7 + [60] * 7)
+            .set_torque_limit([600] * 6 + [30] * 7 + [30] * 7)
+            .set_minimum_time(2)
+        )
+    )
+    if not no_head:
+        cbc.set_head_command(
+            rby.JointPositionCommandBuilder()
+            .set_position([0.] * len(SystemContext.robot_model.head_idx))
+            .set_minimum_time(2)
+        )
+    motion = robot.send_command(rby.RobotCommandBuilder().set_command(cbc))
+    motion.get()
+    return True
+
+
+def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool,
+                           start_pressed: bool, stop_pressed: bool):
+    if stop_pressed:
         logging.info("Right B button pressed. Stopping.")
         SystemContext.vr_state.is_stopped = True
+        return True
 
-    else:
-        return False
+    if start_pressed:
+        logging.info("Right A button pressed. Moving robot to ready pose.")
+        vr_input.set_status(state="ready_pose")
+        if move_to_ready_pose(robot, vr_input, no_head):
+            SystemContext.vr_state.is_initialized = True
+            SystemContext.vr_state.is_stopped = False
+        else:
+            logging.warning("Ready pose cancelled. Press the right A button to try again.")
+            SystemContext.vr_state.is_stopped = True
+        vr_input.read()  # buttons pressed during the motion were meant for it
+        return True
 
-    SystemContext.vr_state.event_right_a_pressed = False
-    SystemContext.vr_state.event_right_b_pressed = False
-    SystemContext.vr_state.event_left_a_pressed = False
-    SystemContext.vr_state.event_left_b_pressed = False
-
-    return True
+    return False
 
 
 def pose_to_se3(position, rotation_quat):
@@ -271,23 +224,49 @@ def publish_gv(sock: zmq.Socket):
 
 
 def main(args: argparse.Namespace):
+    bridge = None
+    vr_input = VRInput()
+    try:
+        if args.webxr:
+            bridge = start_webxr_bridge(args)
+        run(args, vr_input)
+    finally:
+        vr_input.close()
+        if bridge is not None:
+            bridge.stdin.close()
+            bridge.wait()
+
+
+def run(args: argparse.Namespace, vr_input: VRInput):
     logging.info("=== VR Control System Starting ===")
     logging.info(f"Server Address       : {args.server}")
-    logging.info(f"Local (UPC) IP       : {args.local_ip}:{Settings.vr_control_local_port}")
+    logging.info(f"Local (UPC) IP       : {args.local_ip}:{args.local_port}")
     logging.info(f"Meta Quest IP        : {args.meta_quest_ip}:{Settings.vr_control_meta_quest_port}")
     logging.info(f"Use Gripper          : {'No' if args.no_gripper else 'Yes'}")
     logging.info(f"RB-Y1 gRPC Address   : {args.rby1}")
     logging.info(f"RB-Y1 Model          : {args.rby1_model}")
     logging.info(f"Use Head             : {'No' if args.no_head else 'Yes'}")
+    logging.info(f"Disabled Parts       : {', '.join(sorted(args.disable)) or 'None'}")
+    logging.info(f"Base Speed           : {args.base_speed} m/s")
+    if args.dry_run:
+        logging.info("Dry Run              : the robot is only read, never powered or moved")
 
     socket = open_zmq_pub_socket(args.server)
-    robot = connect_rby1(args.rby1, args.rby1_model, args.no_head)
-    model = robot.model()
-    setup_meta_quest_udp_communication(args.local_ip, Settings.vr_control_local_port, args.meta_quest_ip,
-                                       Settings.vr_control_meta_quest_port, lambda: robot.power_off("48v"))
+    vr_input.set_status(state="starting")
+    vr_input.open(args.local_ip, args.local_port, args.meta_quest_ip, Settings.vr_control_meta_quest_port)
+    if args.webxr:
+        logging.info("Waiting for the operator to start VR before powering the robot...")
+        vr_input.wait_for_operator()
+    robot = connect_rby1(args.rby1, args.rby1_model, args.no_head, args.dry_run, args.standard_mode)
+
+    def power_off():
+        logging.warning("Left X button pressed. Shutting down power.")
+        robot.power_off("48v")
+
+    vr_input.on_power_off = power_off
 
     gripper = None
-    if not args.no_gripper:
+    if not args.no_gripper and not args.dry_run:
         for arm in ["left", "right"]:
             if not robot.set_tool_flange_output_voltage(arm, 12):
                 logging.error(f"Failed to supply 12V to tool flange. ({arm})")
@@ -299,6 +278,9 @@ def main(args: argparse.Namespace):
         gripper.homing()
         gripper.start()
         gripper.set_normalized_target(np.array([0.0, 0.0]))
+
+    gripper_closed = {"right": 0.0, "left": 0.0}
+    base_scale = args.base_speed / Settings.mobile_full_speed
 
     pub_thread = threading.Thread(target=publish_gv, args=(socket,), daemon=True)
     pub_thread.start()
@@ -321,27 +303,33 @@ def main(args: argparse.Namespace):
             next_time = now + Settings.dt
         next_time += Settings.dt
 
-        if "hands" in SystemContext.vr_state.controller_state:
-            if "right" in SystemContext.vr_state.controller_state["hands"]:
-                right_controller = SystemContext.vr_state.controller_state["hands"]["right"]
-                if gripper is not None:
-                    gripper_target = gripper.get_normalized_target()
-                    gripper_target[0] = right_controller["buttons"]["trigger"]
-                    gripper.set_normalized_target(gripper_target)
-            if "left" in SystemContext.vr_state.controller_state["hands"]:
-                left_controller = SystemContext.vr_state.controller_state["hands"]["left"]
-                if gripper is not None:
-                    gripper_target = gripper.get_normalized_target()
-                    gripper_target[1] = 1. - left_controller["buttons"]["trigger"]
-                    gripper.set_normalized_target(gripper_target)
+        operator = vr_input.read()
+        SystemContext.vr_state.controller_state = operator.state
+        SystemContext.vr_state.is_right_following &= "right" not in operator.released
+        SystemContext.vr_state.is_left_following &= "left" not in operator.released
+        SystemContext.vr_state.is_torso_following &= not operator.released
+        if operator.interrupted:
+            SystemContext.vr_state.mobile_linear_velocity = np.array([0.0, 0.0])
+            SystemContext.vr_state.mobile_angular_velocity = 0.0
+
+        for side, controller in operator.state["hands"].items():
+            gripper_closed[side] = controller["buttons"]["trigger"]
+        if gripper is not None and operator.state["hands"]:
+            gripper.set_normalized_target(1.0 - np.array([gripper_closed["right"], gripper_closed["left"]]))
 
         if SystemContext.vr_state.joint_positions.size == 0:
             continue
 
-        if handle_vr_button_event(robot, args.no_head):
+        if handle_vr_button_event(robot, vr_input, args.no_head, operator.start_pressed, operator.stop_pressed):
             if stream is not None:
                 stream.cancel()
                 stream = None
+
+        vr_input.set_status(
+            state="teleoperation" if SystemContext.vr_state.is_initialized and not SystemContext.vr_state.is_stopped
+            else "press_a",
+            right=SystemContext.vr_state.is_right_following, left=SystemContext.vr_state.is_left_following,
+            torso=SystemContext.vr_state.is_torso_following, dry_run=args.dry_run)
 
         if not SystemContext.vr_state.is_initialized:
             continue
@@ -399,7 +387,7 @@ def main(args: argparse.Namespace):
                     right_controller["position"],
                     right_controller["rotation"]) @ T_conv
 
-                trigger_pressed = right_controller["buttons"]["grip"] > 0.8
+                trigger_pressed = right_controller["buttons"]["grip"] > 0.8 and "right_arm" not in args.disable
                 if SystemContext.vr_state.is_right_following and not trigger_pressed:
                     SystemContext.vr_state.is_right_following = False
                 if not SystemContext.vr_state.is_right_following and trigger_pressed:
@@ -421,7 +409,7 @@ def main(args: argparse.Namespace):
                     left_controller["position"],
                     left_controller["rotation"]) @ T_conv
 
-                trigger_pressed = left_controller["buttons"]["grip"] > 0.8
+                trigger_pressed = left_controller["buttons"]["grip"] > 0.8 and "left_arm" not in args.disable
                 if SystemContext.vr_state.is_left_following and not trigger_pressed:
                     SystemContext.vr_state.is_left_following = False
                 if not SystemContext.vr_state.is_left_following and trigger_pressed:
@@ -438,7 +426,8 @@ def main(args: argparse.Namespace):
                     head_controller["position"],
                     head_controller["rotation"]) @ T_conv
 
-                following = SystemContext.vr_state.is_right_following and SystemContext.vr_state.is_left_following
+                following = (SystemContext.vr_state.is_right_following and SystemContext.vr_state.is_left_following
+                             and "torso" not in args.disable)
                 if SystemContext.vr_state.is_torso_following and not following:
                     SystemContext.vr_state.is_torso_following = False
                 if not SystemContext.vr_state.is_torso_following and following:
@@ -601,9 +590,10 @@ def main(args: argparse.Namespace):
                         )
                         .set_mobility_command(
                             rby.SE2VelocityCommandBuilder()
-                            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
-                            .set_velocity(SystemContext.vr_state.mobile_linear_velocity,
-                                          SystemContext.vr_state.mobile_angular_velocity)
+                            .set_command_header(
+                                rby.CommandHeaderBuilder().set_control_hold_time(Settings.mobile_control_hold_time))
+                            .set_velocity(SystemContext.vr_state.mobile_linear_velocity * base_scale,
+                                          SystemContext.vr_state.mobile_angular_velocity * base_scale)
                             .set_minimum_time(Settings.dt * 1.01)
                         )
                         .set_body_command(
@@ -619,7 +609,24 @@ def main(args: argparse.Namespace):
         # ...
 
 
-if __name__ == "__main__":
+TELEOPERATED_PARTS = {"right_arm", "left_arm", "torso", "base"}
+
+
+def parse_parts(text: str) -> set:
+    parts = {part.strip() for part in text.split(",") if part.strip()}
+    if not parts <= TELEOPERATED_PARTS:
+        raise argparse.ArgumentTypeError(f"choose from {', '.join(sorted(TELEOPERATED_PARTS))}")
+    return parts
+
+
+def parse_base_speed(text: str) -> float:
+    speed = float(text)
+    if not 0.0 <= speed <= Settings.mobile_full_speed:
+        raise argparse.ArgumentTypeError(f"must be between 0 and {Settings.mobile_full_speed} m/s")
+    return speed
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="RB-Y1 VR Control Launcher")
 
     parser.add_argument(
@@ -627,12 +634,28 @@ if __name__ == "__main__":
         help="ZMQ server address for the UPC (default: tcp://*:5555)"
     )
     parser.add_argument(
-        "--local_ip", required=True, type=str,
-        help="Local Wi-Fi (or LAN) IP address of the UPC"
+        "--webxr", action="store_true",
+        help="Control the robot from the headset's browser. Prints the address to open; no app and no IPs needed"
     )
     parser.add_argument(
-        "--meta_quest_ip", required=True, type=str,
-        help="Wi-Fi (or LAN) IP address of the Meta Quest"
+        "--webxr_port", type=int, default=8446,
+        help="HTTPS port of the WebXR page (default: 8446)"
+    )
+    parser.add_argument(
+        "--no_pin", action="store_true",
+        help="Let anyone on the network open the WebXR page and move the robot"
+    )
+    parser.add_argument(
+        "--local_ip", type=str,
+        help="Local Wi-Fi (or LAN) IP address of the UPC (required without --webxr)"
+    )
+    parser.add_argument(
+        "--local_port", type=int, default=Settings.vr_control_local_port,
+        help="UDP port that receives the headset data (default: 5005)"
+    )
+    parser.add_argument(
+        "--meta_quest_ip", type=str,
+        help="Wi-Fi (or LAN) IP address of the Meta Quest (required without --webxr)"
     )
     parser.add_argument(
         "--no_gripper", action="store_true",
@@ -655,5 +678,39 @@ if __name__ == "__main__":
         help="Use a whole-body optimization formulation (single control for all joints)"
     )
 
-    args = parser.parse_args()
-    main(args)
+    parser.add_argument(
+        "--dry_run", action="store_true",
+        help="Connect and read the robot, but never power, enable or move it"
+    )
+    parser.add_argument(
+        "--disable", type=parse_parts, default=set(), metavar="PARTS",
+        help="Comma-separated parts that must not follow the operator: right_arm, left_arm, torso, base"
+    )
+    parser.add_argument(
+        "--base_speed", type=parse_base_speed,
+        help="Base speed in m/s with the stick fully deflected; turning scales with it "
+             f"(default: {Settings.mobile_full_speed}, with --webxr {Settings.webxr_base_speed})"
+    )
+    parser.add_argument(
+        "--standard_mode", action="store_true",
+        help="Enable the control manager in standard mode, which checks the joint limits, instead of unlimited mode"
+    )
+    return parser
+
+
+def parse_args(arguments=None) -> argparse.Namespace:
+    parser = build_parser()
+    args = parser.parse_args(arguments)
+    if args.webxr:
+        args.local_ip = args.meta_quest_ip = "127.0.0.1"
+    elif not (args.local_ip and args.meta_quest_ip):
+        parser.error("--local_ip and --meta_quest_ip are required without --webxr")
+    if args.base_speed is None:
+        args.base_speed = Settings.webxr_base_speed if args.webxr else Settings.mobile_full_speed
+    if "base" in args.disable:
+        args.base_speed = 0.0
+    return args
+
+
+if __name__ == "__main__":
+    main(parse_args())

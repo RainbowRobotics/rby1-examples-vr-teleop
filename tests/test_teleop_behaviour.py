@@ -37,7 +37,7 @@ def test_grip_moves_that_arm_only(session, move, expected):
     before = s.last
     s.headset.show(hand(grip=1.0), hand())
     s.wait(0.3)
-    s.headset.show(hand(pose(*move), grip=1.0), hand())
+    s.headset.move(hand(pose(*move), grip=1.0), hand())
     s.wait(0.5)
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), expected, atol=1e-4)
     np.testing.assert_allclose(s.moved(LEFT_ARM, before), 0, atol=1e-9)
@@ -52,7 +52,7 @@ def test_displacement_is_measured_in_the_controller_frame(session):
     s.wait(0.2)
     s.headset.show(hand(pose(rotation=tilted), grip=1.0), hand())
     s.wait(0.3)
-    s.headset.show(hand(pose(0, 0, 0.1, tilted), grip=1.0), hand())
+    s.headset.move(hand(pose(0, 0, 0.1, tilted), grip=1.0), hand())
     s.wait(0.5)
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.0866, 0, 0.05), atol=1e-3)
 
@@ -63,11 +63,11 @@ def test_releasing_the_grip_holds_the_last_target(session):
     before = s.last
     s.headset.show(hand(), hand(grip=1.0))
     s.wait(0.3)
-    s.headset.show(hand(), hand(pose(0, 0, 0.1), grip=1.0))
+    s.headset.move(hand(), hand(pose(0, 0, 0.1), grip=1.0))
     s.wait(0.4)
     s.headset.show(hand(), hand(pose(0, 0, 0.1)))
     s.wait(0.2)
-    s.headset.show(hand(), hand(pose(0, 0.3, 0.3)))
+    s.headset.move(hand(), hand(pose(0, 0.3, 0.3)))
     s.wait(0.4)
     np.testing.assert_allclose(s.moved(LEFT_ARM, before), (0.1, 0, 0), atol=1e-4)
 

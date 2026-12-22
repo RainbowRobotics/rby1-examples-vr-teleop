@@ -1,0 +1,83 @@
+import numpy as np
+import pytest
+
+from fake_robot import LEFT_ARM, RIGHT_ARM, TORSO, FakeHeadset, hand, pose, teleop, use_fake_gripper
+
+
+def test_a_dry_run_only_reads_the_robot(session, monkeypatch):
+    gripper = use_fake_gripper(monkeypatch)
+    s = session(dry_run=True, no_gripper=False)
+    s.headset.show(hand(primary=True), hand())
+    s.wait(0.2)
+    s.headset.show(hand(grip=1.0, trigger=1.0, stick=(0, 1)), hand(grip=1.0))
+    s.wait(0.5)
+    assert teleop.SystemContext.vr_state.is_right_following
+    s.headset.show(hand(secondary=True), hand(primary=True))
+    s.wait(0.3)
+    assert [event for _, event in s.robot.log] == ["connect"]
+    assert not s.robot.sent and gripper.target_q is None and not s.failures
+
+
+def test_disabled_parts_do_not_follow(session):
+    s = session(disable={"left_arm", "torso"}, base_speed=0.0)
+    head = pose(0, 1.6, 0)
+    s.begin(head)
+    before = s.last
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), head)
+    s.wait(0.3)
+    s.headset.move(hand(pose(0, 0, 0.1), grip=1.0, stick=(1, 1)), hand(pose(0, 0, 0.1), grip=1.0, stick=(1, 1)),
+                   pose(0, 1.5, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.1, 0, 0), atol=1e-3)
+    for link in (LEFT_ARM, TORSO):
+        np.testing.assert_allclose(s.moved(link, before), 0, atol=1e-9)
+    assert not s.last.base_linear.any() and s.last.base_angular == 0
+
+
+def test_base_speed_is_the_full_stick_speed(session):
+    s = session(base_speed=0.1)
+    s.begin()
+    s.headset.show(hand(stick=(0, 1)), hand(stick=(1, 0)))
+    s.wait(2.5)
+    assert s.last.base_linear[0] == pytest.approx(0.1, abs=0.002)
+    assert s.last.base_angular == pytest.approx(-0.1, abs=0.002)
+
+
+def test_the_control_manager_mode_is_selectable(session):
+    assert session().robot.events("enable unlimited=True")
+    assert session(standard_mode=True).robot.events("enable unlimited=False")
+
+
+def test_a_second_input_source_is_ignored(session):
+    s = session()
+    s.begin()
+    other = FakeHeadset(s.port)
+    other.show(hand(stick=(0, 1)), hand(primary=True))
+    s.wait(0.6)
+    other.closed = True
+    assert not s.robot.events("power_off") and not s.last.base_linear.any()
+
+
+def test_a_taken_port_ends_the_program_instead_of_running_without_input(session):
+    first = session()
+    second = session(local_port=first.port)
+    assert "in use" in second.failures["main"] and not second.robot.events("power_on")
+
+
+@pytest.mark.parametrize("arguments, expected", [
+    (["--webxr"], {"local_ip": "127.0.0.1", "meta_quest_ip": "127.0.0.1", "base_speed": 0.3}),
+    (["--webxr", "--base_speed", "0.7"], {"base_speed": 0.7}),
+    (["--webxr", "--disable", "base,torso"], {"base_speed": 0.0, "disable": {"base", "torso"}}),
+    (["--local_ip", "a", "--meta_quest_ip", "b"], {"base_speed": 0.7, "webxr": False, "dry_run": False,
+                                                   "standard_mode": False, "local_port": 5005, "rby1_model": "m"}),
+])
+def test_command_line_defaults(arguments, expected):
+    args = vars(teleop.parse_args(arguments))
+    assert {name: args[name] for name in expected} == expected
+
+
+@pytest.mark.parametrize("arguments", [[], ["--local_ip", "a"], ["--webxr", "--disable", "leg"],
+                                       ["--webxr", "--base_speed", "2"]])
+def test_command_line_errors(arguments):
+    with pytest.raises(SystemExit):
+        teleop.parse_args(arguments)

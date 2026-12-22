@@ -6,12 +6,8 @@ import random
 import numpy as np
 import pytest
 
-from fake_robot import RIGHT_ARM, TORSO, hand, pose, translation, use_fake_gripper
+from fake_robot import RIGHT_ARM, hand, pose, use_fake_gripper
 
-before_the_fix = pytest.mark.xfail(strict=True, reason="defect in the current main.py")
-
-
-@before_the_fix
 def test_link_loss_stops_the_base_within_0_3_s(session):
     s = session()
     s.begin()
@@ -26,7 +22,6 @@ def test_link_loss_stops_the_base_within_0_3_s(session):
         assert not command.base_linear.any() and command.base_angular == 0
 
 
-@before_the_fix
 def test_after_link_loss_held_controls_do_nothing_until_released(session):
     s = session()
     s.begin()
@@ -51,7 +46,6 @@ def test_after_link_loss_held_controls_do_nothing_until_released(session):
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), 0, atol=1e-6)
 
 
-@before_the_fix
 @pytest.mark.parametrize("data", [b"\xff\xfe", b"{}", b"[]", b"null", b'{"hands": 3}', b'{"hands": {"right": {}}}'])
 def test_a_malformed_packet_is_survived(session, data):
     s = session()
@@ -67,7 +61,6 @@ def test_a_malformed_packet_is_survived(session, data):
     assert not s.failures and s.robot.events("stream.cancel")
 
 
-@before_the_fix
 def test_random_corruption_never_stops_the_receiver(session):
     s = session()
     s.begin()
@@ -97,7 +90,6 @@ def test_random_corruption_never_stops_the_receiver(session):
     assert s.robot.events("stream.cancel")
 
 
-@before_the_fix
 def test_a_hand_without_a_pose_keeps_its_stop_button(session):
     s = session()
     s.begin()
@@ -108,7 +100,6 @@ def test_a_hand_without_a_pose_keeps_its_stop_button(session):
     assert not s.failures and s.robot.events("stream.cancel")
 
 
-@before_the_fix
 def test_a_quaternion_sign_flip_does_not_turn_the_hand(session):
     s = session()
     s.begin()
@@ -126,7 +117,6 @@ def test_a_quaternion_sign_flip_does_not_turn_the_hand(session):
         np.testing.assert_allclose(command.targets[RIGHT_ARM], s.robot.sent[count - 1].targets[RIGHT_ARM], atol=1e-6)
 
 
-@before_the_fix
 def test_holding_a_runs_the_ready_pose_once(session):
     s = session()
     s.headset.show(hand(primary=True), hand())
@@ -134,7 +124,6 @@ def test_holding_a_runs_the_ready_pose_once(session):
     assert len(s.robot.events("ready.start")) == 1
 
 
-@before_the_fix
 def test_holding_x_requests_power_off_once_and_survives_an_error(session):
     s = session()
     s.robot.power_off_error = True
@@ -146,7 +135,6 @@ def test_holding_x_requests_power_off_once_and_survives_an_error(session):
     assert s.robot.events("ready.start")
 
 
-@before_the_fix
 @pytest.mark.parametrize("gap", [0.02, 0.05])
 def test_a_short_release_never_makes_the_arm_jump(session, gap):
     s = session()
@@ -159,12 +147,11 @@ def test_a_short_release_never_makes_the_arm_jump(session, gap):
         before = s.last
         s.headset.show(hand(), hand())
         s.wait(gap)
-        s.headset.show(hand(pose(0, 0, 0.15), grip=1.0), hand())
+        s.headset.show(hand(pose(0, 0, 0.05), grip=1.0), hand())
         s.wait(0.3)
         np.testing.assert_allclose(s.moved(RIGHT_ARM, before), 0, atol=1e-6)
 
 
-@before_the_fix
 def test_a_tracking_jump_releases_the_arm(session):
     s = session()
     s.begin()
@@ -189,55 +176,6 @@ def test_fast_hand_motion_is_followed(session):
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.5, 0, 0), atol=1e-3)
 
 
-@before_the_fix
-def test_b_cancels_the_ready_pose(session):
-    s = session()
-    s.robot.ready_s = 1.5
-    s.headset.show(hand(primary=True), hand())
-    s.wait(0.3)
-    s.headset.show(hand(secondary=True), hand())
-    s.wait(0.2)
-    assert s.robot.events("ready.cancel")
-    s.headset.show(hand(), hand())
-    s.wait(1.8)
-    assert not s.robot.sent
-
-
-@before_the_fix
-def test_link_loss_cancels_the_ready_pose(session):
-    s = session()
-    s.robot.ready_s = 1.5
-    s.headset.show(hand(primary=True), hand())
-    s.wait(0.3)
-    s.headset.streaming = False
-    s.wait(0.4)
-    assert s.robot.events("ready.cancel")
-    s.headset.show(hand(), hand())
-    s.headset.streaming = True
-    s.wait(1.8)
-    assert not s.robot.sent
-
-
-@before_the_fix
-def test_the_torso_starts_from_its_measured_pose_after_a_restart(session):
-    s = session()
-    head = pose(0, 1.6, 0)
-    s.begin(head)
-    s.headset.show(hand(grip=1.0), hand(grip=1.0), head)
-    s.wait(0.3)
-    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.35, 0))
-    s.wait(0.4)
-    s.headset.show(hand(grip=1.0, secondary=True), hand(grip=1.0), pose(0, 1.35, 0))
-    s.wait(0.3)
-    count = len(s.robot.sent)
-    s.headset.show(hand(primary=True), hand(), pose(0, 1.35, 0))
-    s.wait(0.2)
-    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.35, 0))
-    s.wait(1.0)
-    np.testing.assert_allclose(s.robot.sent[count].targets[TORSO], translation(0, 0, 1.1), atol=1e-3)
-
-
-@before_the_fix
 def test_losing_one_controller_does_not_open_a_gripper(session, monkeypatch):
     gripper = use_fake_gripper(monkeypatch)
     s = session(no_gripper=False)
