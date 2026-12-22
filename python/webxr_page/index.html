@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:,">
+<title>RB-Y1 teleoperation</title>
+<style>
+  body { font: 20px/1.5 system-ui, sans-serif; max-width: 34em; margin: 2em auto; padding: 0 1em; background: #14171c; color: #eef1f5; }
+  button, input { font: inherit; padding: .5em 1em; border-radius: .4em; border: 1px solid #56606e; background: #242a33; color: inherit; }
+  button#start { background: #2f6fde; border-color: #2f6fde; font-size: 1.3em; }
+  button:disabled { opacity: .4; }
+  input { width: 7em; letter-spacing: .2em; }
+  #message { min-height: 3em; white-space: pre-line; }
+  td { padding: .1em 1em .1em 0; } td:first-child { color: #9fc0ff; white-space: nowrap; }
+</style>
+<h1>RB-Y1 teleoperation</h1>
+<p id="message">Connecting…</p>
+<form id="login" hidden>
+  <label>PIN shown on the PC <input id="pin" inputmode="numeric" autocomplete="off" maxlength="6"></label>
+  <button>Connect</button>
+</form>
+<p><button id="start" disabled>Start VR</button></p>
+<table>
+  <tr><td>Right A<td>move to the ready pose, then start
+  <tr><td>Right B<td>stop
+  <tr><td>Grip<td>hold to move that arm; hold both for the torso
+  <tr><td>Trigger<td>close the gripper
+  <tr><td>Right stick<td>drive the mobile base
+  <tr><td>Left stick<td>turn the mobile base
+  <tr><td>Left X<td>hold for 1 second to cut the motor power (48 V)
+</table>
+<script type="module">
+// Raw data only: axes, poses and safety rules are the PC's business (webxr_packet.py).
+const [STOP, POWER_OFF] = [5, 4]; // B/Y and A/X of the "xr-standard" gamepad
+const PC_LOST_AFTER_MS = 1000, POWER_OFF_HOLD_MS = 1000;
+const RETRY_MS = [500, 1000, 2000, 4000, 6000];
+const element = (id) => document.getElementById(id);
+
+// Connection ------------------------------------------------------------------
+
+const link = { socket: null, admitted: false, tick: null, robot: null, refusal: null, retries: 0 };
+
+function connect(pin) {
+  const socket = new WebSocket(`wss://${location.host}/ws`);
+  Object.assign(link, { socket, admitted: false, tick: null, robot: null, refusal: null });
+  socket.onopen = () => socket.send(JSON.stringify({ token: sessionStorage.getItem("token"), ...(pin && { pin }) }));
+  socket.onmessage = ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.type === "tick") {
+      link.tick = [message.id, performance.now()];
+      link.robot = message.robot;
+    } else if (message.type === "welcome") {
+      sessionStorage.setItem("token", message.token);
+      Object.assign(link, { admitted: true, retries: 0 });
+    } else if (message.type === "refused") {
+      link.refusal = pin && message.reason === "pin" ? "wrong pin" : message.reason;
+    }
+    showPage();
+  };
+  socket.onclose = () => {
+    if (link.socket !== socket) return;
+    link.admitted = false;
+    // A refusal needs the operator: retrying on its own would lock the PIN.
+    if (!link.refusal) setTimeout(connect, RETRY_MS[Math.min(link.retries++, RETRY_MS.length - 1)]);
+    showPage();
+  };
+}
+
+const send = (message) => link.admitted && link.socket.readyState === WebSocket.OPEN && link.socket.send(JSON.stringify(message));
+const pause = (reason) => send({ type: "paused", reason });
+
+// Page before and after VR ----------------------------------------------------
+
+const REFUSALS = {
+  "pin": "Enter the PIN shown on the PC.",
+  "wrong pin": "Wrong PIN.",
+  "locked": "Too many wrong PINs. Wait one minute.",
+  "busy": "Another operator is connected. Close that page first, then connect again.",
+};
+const mode = !navigator.xr ? null
+  : await navigator.xr.isSessionSupported("immersive-ar") ? "immersive-ar"
+  : await navigator.xr.isSessionSupported("immersive-vr") ? "immersive-vr" : null;
+let session = null, problem = null;
+
+function showPage() {
+  element("login").hidden = !link.refusal;
+  element("start").disabled = !(mode && link.admitted) || session !== null;
+  element("message").textContent = problem ?? (!mode ? "This browser has no WebXR. Open this page in the headset's browser."
+    : link.refusal ? REFUSALS[link.refusal] ?? link.refusal
+    : !link.admitted ? "Connecting to the PC…"
+    : session ? panelText().join("\n") : "Connected. Press Start VR.");
+}
+element("login").onsubmit = (event) => { event.preventDefault(); connect(element("pin").value.trim()); };
+element("start").onclick = () => { problem = null; startVR().catch((error) => { problem = String(error); session?.end(); showPage(); }); };
+
+// VR --------------------------------------------------------------------------
+
+const ROBOT_STATES = {
+  starting: ["Robot is starting…"],
+  ready_pose: ["Moving to the ready pose", "B: stop"],
+  press_a: ["Ready", "A: move to the ready pose and start"],
+};
+let powerOffSince = null, stopPressed = false;
+
+const pcLost = () => !link.admitted || !link.tick || performance.now() - link.tick[1] > PC_LOST_AFTER_MS;
+
+function panelText() {
+  if (link.refusal) return ["Not connected", "Leave VR: " + (REFUSALS[link.refusal] ?? link.refusal)];
+  if (pcLost()) return ["NO CONNECTION TO THE PC", "The PC stops the robot. Reconnecting…"];
+  if (powerOffSince !== null) {
+    const held = Math.min(1, (performance.now() - powerOffSince) / POWER_OFF_HOLD_MS);
+    return [held < 1 ? "KEEP HOLDING X TO CUT MOTOR POWER" : "MOTOR POWER CUT REQUESTED", "█".repeat(Math.round(held * 20))];
+  }
+  const robot = link.robot;
+  if (!robot) return ["Robot program is not running", "Start main.py on the PC"];
+  if (robot.state === "check") return ["HEADSET CHECK, no robot", robot.message];
+  const lines = ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
+    ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
+    "B: stop"];
+  return robot.dry_run ? [lines[0] + " (dry run, robot does not move)", ...lines.slice(1)] : lines;
+}
+
+const values = ({ position: p, orientation: q }) => [p.x, p.y, p.z, q.x, q.y, q.z, q.w];
+
+function readHand(frame, source, space) {
+  const grip = source.gripSpace && frame.getPose(source.gripSpace, space);
+  const ray = frame.getPose(source.targetRaySpace, space);
+  return {
+    grip: grip ? values(grip.transform) : null,
+    ray: ray ? values(ray.transform) : null,
+    tracked: Boolean(grip) && !grip.emulatedPosition,
+    profile: source.profiles[0],
+    buttons: source.gamepad.buttons.map((button) => [button.pressed, button.value]),
+    axes: [...source.gamepad.axes],
+  };
+}
+
+function readFrame(frame, space) {
+  const viewer = frame.getViewerPose(space);
+  const hands = {};
+  for (const source of frame.session.inputSources) {
+    // Tracked bare hands also appear here, with a gamepad that has no A/B/X/Y.
+    if (source.handedness === "none" || source.gamepad?.mapping !== "xr-standard" || source.gamepad.buttons.length <= STOP) continue;
+    hands[source.handedness] = readHand(frame, source, space);
+  }
+  return { type: "frame", time: performance.now(), tick: link.tick, head: viewer ? values(viewer.transform) : null, hands };
+}
+
+function pulse(strength, milliseconds) {
+  for (const source of session.inputSources) source.gamepad?.hapticActuators?.[0]?.pulse(strength, milliseconds);
+}
+
+async function startVR() {
+  session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
+  session.addEventListener("end", () => { pause("VR ended"); session = null; showPage(); });
+  session.addEventListener("visibilitychange", () => session?.visibilityState !== "visible" && pause("headset menu or taken off"));
+  const gl = document.createElement("canvas").getContext("webgl", { xrCompatible: true });
+  await gl.makeXRCompatible();
+  session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
+  const space = await session.requestReferenceSpace("local-floor");
+  // The origin moved under the hands: their poses before and after do not compare.
+  space.addEventListener("reset", () => pause("view reset"));
+  const panel = createPanel(gl);
+  let wasLost = pcLost();
+  stopPressed = false;
+  showPage();
+
+  session.requestAnimationFrame(function onFrame(_, frame) {
+    frame.session.requestAnimationFrame(onFrame);
+    if (frame.session.visibilityState === "visible") {
+      const data = readFrame(frame, space);
+      powerOffSince = data.hands.left?.buttons[POWER_OFF][0] ? powerOffSince ?? performance.now() : null;
+      stopPressed ||= data.hands.right?.buttons[STOP][0] ?? false;
+      // Frames that queue behind a stalled network would only arrive too late. A stop
+      // press waits for the next frame that can be sent.
+      if (link.admitted && link.socket.bufferedAmount === 0) {
+        if (stopPressed && data.hands.right) data.hands.right.buttons[STOP] = [true, 1];
+        if (data.hands.right) stopPressed = false;
+        send(data);
+      }
+    }
+    if (pcLost() !== wasLost) { wasLost = !wasLost; pulse(wasLost ? 1 : 0.4, wasLost ? 400 : 80); }
+    panel.draw(frame, space, panelText());
+  });
+}
+
+// Text panel in VR ------------------------------------------------------------
+
+function createPanel(gl) {
+  const [WIDTH, HEIGHT, METRES] = [1024, 320, 0.8];
+  const canvas = Object.assign(document.createElement("canvas"), { width: WIDTH, height: HEIGHT });
+  const context = canvas.getContext("2d");
+  const shader = (type, source) => { const s = gl.createShader(type); gl.shaderSource(s, source); gl.compileShader(s); return s; };
+  const program = gl.createProgram();
+  gl.attachShader(program, shader(gl.VERTEX_SHADER, `
+    attribute vec2 corner; uniform mat4 projection, view, model; varying vec2 uv;
+    void main() { uv = vec2(corner.x + .5, .5 - corner.y); gl_Position = projection * view * model * vec4(corner, 0., 1.); }`));
+  gl.attachShader(program, shader(gl.FRAGMENT_SHADER, `
+    precision mediump float; uniform sampler2D text; varying vec2 uv; void main() { gl_FragColor = texture2D(text, uv); }`));
+  gl.bindAttribLocation(program, 0, "corner");
+  gl.linkProgram(program); gl.useProgram(program);
+  const uniform = (name) => gl.getUniformLocation(program, name);
+  const [projection, view, model] = ["projection", "view", "model"].map(uniform);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-.5, -.5, .5, -.5, -.5, .5, .5, .5]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+  for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, name, value);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  let shown = null, heading = null;
+
+  function write([title, ...lines]) {
+    context.clearRect(0, 0, WIDTH, HEIGHT);
+    context.fillStyle = "rgba(15, 18, 23, .8)"; context.fillRect(0, 0, WIDTH, HEIGHT);
+    context.fillStyle = "#fff"; context.textAlign = "center"; context.textBaseline = "middle";
+    context.font = "bold 50px system-ui, sans-serif"; context.fillText(title, WIDTH / 2, 60, WIDTH - 40);
+    context.font = "38px system-ui, sans-serif";
+    let y = 130;
+    for (const line of lines) for (const part of wrap(line)) { context.fillText(part, WIDTH / 2, y, WIDTH - 40); y += 50; }
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
+  }
+  function wrap(line) {
+    const parts = [""];
+    for (const word of line.split(" ")) {
+      const longer = `${parts.at(-1)} ${word}`.trim();
+      if (context.measureText(longer).width < WIDTH - 60) parts[parts.length - 1] = longer; else parts.push(word);
+    }
+    return parts;
+  }
+
+  // Follows the head's heading slowly, 1.2 m ahead and below the line of sight to the robot.
+  function placement({ position: p, orientation: q }) {
+    const target = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
+    heading ??= target;
+    heading += 0.05 * Math.atan2(Math.sin(target - heading), Math.cos(target - heading));
+    const [s, c] = [Math.sin(heading), Math.cos(heading)], height = METRES * HEIGHT / WIDTH;
+    return new Float32Array([c * METRES, 0, -s * METRES, 0, 0, height, 0, 0, s, 0, c, 0, p.x - 1.2 * s, p.y - 0.45, p.z - 1.2 * c, 1]);
+  }
+
+  return { draw(frame, space, lines) {
+    const layer = frame.session.renderState.baseLayer;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+    gl.clearColor(0, 0, 0, 0); // transparent = the camera image of the headset
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    const text = lines.join("\n");
+    if (text !== shown) { shown = text; write(lines); showPage(); }
+    const viewer = frame.getViewerPose(space);
+    if (!viewer) return;
+    gl.uniformMatrix4fv(model, false, placement(viewer.transform));
+    for (const eye of viewer.views) {
+      const area = layer.getViewport(eye);
+      gl.viewport(area.x, area.y, area.width, area.height);
+      gl.uniformMatrix4fv(projection, false, eye.projectionMatrix);
+      gl.uniformMatrix4fv(view, false, eye.transform.inverse.matrix);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
+  } };
+}
+
+addEventListener("pagehide", () => pause("page closed"));
+connect();
+</script>
+</html>

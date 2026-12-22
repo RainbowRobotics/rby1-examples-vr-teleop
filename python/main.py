@@ -129,7 +129,7 @@ def start_webxr_bridge(args: argparse.Namespace) -> subprocess.Popen:
     process they would freeze the web server, and with it the operator's stop button.
     """
     command = [sys.executable, str(Path(__file__).with_name("webxr_bridge.py")), "--exit_with_parent",
-               "--port", str(args.webxr_port)]
+               "--port", str(args.webxr_port), "--handshake_port", str(Settings.vr_control_meta_quest_port)]
     if args.no_pin:
         command.append("--no_pin")
     # The bridge stops when this pipe closes, however this program ends.
@@ -233,7 +233,7 @@ def main(args: argparse.Namespace):
     try:
         if args.webxr:
             bridge = start_webxr_bridge(args)
-        run(args, vr_input)
+        run(args, vr_input, bridge)
     finally:
         vr_input.close()
         if bridge is not None:
@@ -241,7 +241,15 @@ def main(args: argparse.Namespace):
             bridge.wait()
 
 
-def run(args: argparse.Namespace, vr_input: VRInput):
+def wait_for_operator(vr_input: VRInput, bridge: subprocess.Popen):
+    logging.info("Waiting for the operator to start VR before powering the robot...")
+    while not vr_input.is_connected():
+        if bridge.poll() is not None:
+            sys.exit("The WebXR bridge stopped. See its message above.")
+        time.sleep(0.1)
+
+
+def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Popen, None] = None):
     logging.info("=== VR Control System Starting ===")
     logging.info(f"Server Address       : {args.server}")
     logging.info(f"Local (UPC) IP       : {args.local_ip}:{args.local_port}")
@@ -258,9 +266,8 @@ def run(args: argparse.Namespace, vr_input: VRInput):
     socket = open_zmq_pub_socket(args.server)
     vr_input.set_status(state="starting")
     vr_input.open(args.local_ip, args.local_port, args.meta_quest_ip, Settings.vr_control_meta_quest_port)
-    if args.webxr:
-        logging.info("Waiting for the operator to start VR before powering the robot...")
-        vr_input.wait_for_operator()
+    if bridge is not None:
+        wait_for_operator(vr_input, bridge)
     robot = connect_rby1(args.rby1, args.rby1_model, args.no_head, args.dry_run, args.standard_mode)
 
     def power_off():

@@ -1,19 +1,83 @@
-# RBY1 Robot Teleoperation (Meta Quest + Unity)
+# RB-Y1 VR Teleoperation (Meta Quest)
 
-This guide shows you how to control the **RBY1 robot** using **Meta Quest** and **Unity** with real-time teleoperation. The Meta Quest sends pose and button data to a PC that translates it into robot commands via the RBY1 SDK.
+Control the **RB-Y1** robot with a **Meta Quest** headset. Its controllers move the arms, torso, grippers and mobile base through the RB-Y1 SDK.
+
+| | WebXR (recommended) | Unity app |
+| --- | --- | --- |
+| On the headset | the built-in browser | build and install an app |
+| Needs | a PC with Python | Unity Editor, developer mode, USB |
+| Start | [Quick start](#quick-start-webxr) | [Unity app](#unity-app) |
+
+> **Safety**: keep the emergency stop within reach and people out of the robot's range. The right **B** button stops the robot. The robot also stops following when the headset is taken off, its menu opens or the network drops.
 
 ---
 
 ## Requirements
 
-- Meta Quest 2 or 3 (Developer Mode enabled)
-- Unity Editor (tested on **Unity 6000.1.0f1**)
-- Android Build Support (installed via Unity Hub)
-- RBY1 Robot:
-  - [RPC >= v0.7.0](https://github.com/RainbowRobotics/rby1-release/releases/tag/v0.7.0)
-  - [SDK >= v0.7.0](https://github.com/RainbowRobotics/rby1-sdk/releases/tag/v0.7.0)
+- Meta Quest 3 (other WebXR headsets with two controllers may work, untested)
+- RB-Y1 Model A or M, with a PC or the robot's UPC on the headset's network
+- Python 3.10 or newer, [RB-Y1 SDK >= v0.9.0](https://github.com/RainbowRobotics/rby1-sdk)
 
 ---
+
+## Quick start (WebXR)
+
+```bash
+pip install -r python/requirements.txt
+python python/main.py --webxr --rby1 192.168.30.1:50051 --rby1_model m --no_gripper
+```
+
+1. In the headset's browser, open the `https://...:8446` address that the program prints.
+2. The browser warns about the certificate once. Choose **Advanced**, then **Proceed**.
+3. Enter the PIN that the program prints, press **Connect**, then **Start VR**. The robot is powered only now.
+4. Press **A**. The robot moves to the ready pose, and teleoperation starts.
+
+Leave out `--no_gripper` on the UPC of a robot with grippers. To try it without moving the robot, add `--dry_run`. To test only the headset and the network, run `python python/webxr_bridge.py --check`.
+
+More in [docs/webxr.md](docs/webxr.md): headset check, network and firewall, installation without internet, troubleshooting.
+
+---
+
+## Controller Mapping
+
+| Input | Action |
+| --- | --- |
+| Right A | Move to the ready pose, then start |
+| Right B | Stop (also during the ready pose) |
+| Right / left grip, held | Move the right / left arm |
+| Both grips, held | Also move the torso with your head |
+| Right / left trigger | Close the right / left gripper |
+| Right stick | Drive the mobile base (Model A: forward and backward only) |
+| Left stick, sideways | Turn the mobile base |
+| Left X | Cut the 48 V motor power. WebXR: hold for 1 second. Unity app: **a single press** |
+
+The head follows your head. An arm moves only while its grip is held and starts from where it is, so you can release, reposition your hand and grip again. After any interruption, release a control once before it works again.
+
+## Options
+
+| Option | Description |
+| --- | --- |
+| `--webxr` | Use the headset's browser instead of the Unity app |
+| `--webxr_port` | HTTPS port of the page (default: 8446) |
+| `--no_pin` | No PIN: anyone on the network can move the robot |
+| `--local_ip`, `--meta_quest_ip` | IP addresses of this PC and of the headset. Unity app only |
+| `--local_port` | UDP port for the headset data (default: 5005) |
+| `--rby1` | Address of the robot (default: `192.168.30.1:50051`) |
+| `--rby1_model` | `a` or `m` (default: `m`) |
+| `--no_gripper` | Run without grippers |
+| `--no_head` | Do not power the head |
+| `--whole_body` | One optimisation for torso and arms together |
+| `--dry_run` | Read the robot, but never power or move it |
+| `--disable` | Parts that must not follow, for example `--disable torso,base` |
+| `--base_speed` | Base speed in m/s at full stick (default: 0.7, with `--webxr` 0.3; at most 0.7) |
+| `--standard_mode` | Keep the control manager's joint limit checks on |
+
+---
+
+# Unity App
+
+- Unity Editor (tested on **Unity 6000.1.0f1**) with Android Build Support, installed via Unity Hub
+- Meta Quest 2 or 3 in developer mode
 
 ## Step 1: Enable Developer Mode on Meta Quest
 
@@ -85,62 +149,34 @@ Click `Window > TextMeshPro > Import TMP Essential Resources` to install **TextM
 
 ## Step 3: Run the Python Teleoperation Script
 
-> Scripts are located in the [`python/`](./python) folder.
-
-### 3.1 Python Dependencies
-
-Install the required packages:
-
 ```bash
-pip install "rby1-sdk>=0.7.0" "pyzmq>=26.4.0,<27.0.0" "scipy>=1.15.3,<2.0.0"
-```
-
-### 3.2 Example Run Command
-
-```bash
-python main.py \
+pip install -r python/requirements.txt
+python python/main.py \
   --local_ip 192.168.***.*** \
   --meta_quest_ip 192.168.***.*** \
   --rby1 192.168.30.1:50051 \
-  --rby1_model "a" \
+  --rby1_model m \
   --no_gripper
 ```
 
-#### Option Descriptions
-
-| Option            | Description                                                                        |
-| ----------------- | ---------------------------------------------------------------------------------- |
-| `--local_ip`      | IP address of the PC running the Python script                                     |
-| `--meta_quest_ip` | IP address shown inside Meta Quest app (usually shown on screen)                   |
-| `--rby1`          | IP and port of the RBY1 RPC server (format: `IP:PORT`, e.g., `192.168.30.1:50051`) |
-| `--rby1_model`    | RBY1 model  (e.g., "a")                                                            |
-| `--no_gripper`    | (Optional) Disables gripper control. Omit if using a robot with a gripper.         |
-
-> If you are using a UPC with gripper support, omit `--no_gripper`.  
-> Omit `--no_gripper` if using a robot with a gripper. (Must be run on UserPC)
+- The headset and the PC must be on the **same network**. UDP port 5005 must be open on the PC.
+- The app shows the headset's IP address on its screen.
+- The app sends its data unencrypted and without a login. Use a network you trust.
 
 ---
 
-## Controller Mapping
+# Tests
 
-| Input              | Description                        |
-| ------------------ | ---------------------------------- |
-| Right A Button     | Reset pose and begin teleoperation |
-| Right B Button     | Stop teleoperation                 |
-| Right Trigger      | Control right arm                  |
-| Left Trigger       | Control left arm                   |
-| Both Triggers Held | Control torso                      |
+```bash
+pip install -r python/requirements.txt pytest playwright && playwright install chromium
+pytest tests
+```
 
----
-
-## Notes
-
-- Ensure both the Meta Quest and the PC are on the **same Wi-Fi network**.
-- The Meta Quest app shows its IP address on screen when running.
+They need neither a robot nor a headset. Without Playwright the browser tests are skipped.
 
 ---
 
-# Code Exaplanation
+# Code Explanation
 
 ## Cartesian Impedance Control: Key Concepts
 
@@ -178,14 +214,14 @@ builder = (
 ```python
 right_builder = (
     rby.CartesianImpedanceControlCommandBuilder()
-    .set_joint_stiffness([80, 80, 80, 80, 80, 80, 40])         # 7 Joints (Joint 0–5: 80 Nm/rad, Joint 6: 40 Nm/rad)
-    .set_joint_torque_limit([30]*7)             # Torque clamped to ±30 Nm
+    .set_joint_stiffness([80, 80, 80, 60, 60, 60, 60])        # Nm/rad, right_arm_0 to right_arm_6
+    .set_joint_torque_limit([40, 40, 40, 30, 30, 30, 30])     # Nm
     .add_joint_limit("right_arm_3", -2.6, -0.5) # Prevent overstretch / singularity
-    .add_target("base", "link_right_arm_6", right_T, 2, np.pi*2, 20, np.pi*80)
+    .add_target("base", "link_right_arm_6", right_T, 2, np.pi*2, 100, np.pi*80)
           # move "link_right_arm_6" link to `right_T` with respect to "base"
           # (linear velocity limit: 2 m/s,
           #  angular velocity limit: 2π rad/s,
-          #  linear acceleration limit: 20 m/s²,
+          #  linear acceleration limit: 100 m/s²,
           #  angular acceleration limit: 80π rad/s²)
 )
 ```

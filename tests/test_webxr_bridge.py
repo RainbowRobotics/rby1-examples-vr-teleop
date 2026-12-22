@@ -1,0 +1,165 @@
+"""webxr_bridge.py as a process: login, link supervision and shutdown."""
+import asyncio
+import socket
+import stat
+import subprocess
+import sys
+
+import aiohttp
+import pytest
+
+from fake_robot import PYTHON_DIR
+from test_webxr_packet import GRIP, PRIMARY, SECONDARY, hand
+from webxr_client import BridgeProcess, RobotSide, ScriptedPage
+
+
+@pytest.fixture
+def bridge(tmp_path):
+    running = []
+
+    def start(*options):
+        running.append(BridgeProcess(tmp_path, *options))
+        return running[-1]
+
+    yield start
+    for process in running:
+        process.stop()
+
+
+def with_http(scenario):
+    async def run():
+        async with aiohttp.ClientSession() as http:
+            return await scenario(http)
+
+    return asyncio.run(run())
+
+
+async def stream(page, hands, seconds=0.4, age=0.0):
+    for _ in range(int(seconds * 50)):
+        await page.frame(hands, age)
+        await asyncio.sleep(0.02)
+
+
+def test_page_is_self_contained_and_not_cached(bridge):
+    server = bridge()
+
+    async def scenario(http):
+        async with http.get(server.url, ssl=False) as response:
+            assert response.status == 200 and response.headers["Cache-Control"] == "no-store"
+            assert "default-src 'none'" in response.headers["Content-Security-Policy"]
+            return await response.text()
+
+    page = with_http(scenario)
+    assert "http://" not in page and "https://" not in page
+
+
+def test_login(bridge):
+    server = bridge()
+    wrong = "000000" if server.pin != "000000" else "111111"
+
+    async def scenario(http):
+        assert (await ScriptedPage(http, server.url).connect())["reason"] == "pin"
+        assert (await ScriptedPage(http, server.url).connect(token="made up"))["reason"] == "pin"
+        page = ScriptedPage(http, server.url)
+        welcome = await page.connect(pin=server.pin)
+        assert welcome["type"] == "welcome"
+        assert (await ScriptedPage(http, server.url).connect(pin=server.pin))["reason"] == "busy"
+        # The same page after a Wi-Fi drop, before the old connection has timed out.
+        assert (await ScriptedPage(http, server.url).connect(token=welcome["token"]))["type"] == "welcome"
+        for _ in range(5):
+            assert (await ScriptedPage(http, server.url).connect(pin=wrong))["reason"] == "pin"
+        assert (await ScriptedPage(http, server.url).connect(pin=server.pin))["reason"] == "locked"
+        with pytest.raises(aiohttp.WSServerHandshakeError):
+            await ScriptedPage(http, server.url).connect(origin="https://example.com", pin=server.pin)
+
+    with_http(scenario)
+
+
+def test_operator_input_reaches_the_robot_and_its_state_the_page(bridge):
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a")
+        await stream(page, {"right": hand(pressed=(PRIMARY,))})
+        assert page.robot == {"state": "press_a"}
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(GRIP,))}))
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        live = [p for p in received if not p.get("paused")]
+        assert len(live) > 5 and live[-1]["hands"]["right"]["buttons"]["grip"] == 1
+
+    with_http(scenario)
+
+
+@pytest.mark.parametrize("failure", ["silent", "closed", "paused", "late frames"])
+def test_robot_is_told_when_the_operator_is_gone(bridge, failure):
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="teleoperation")
+        await stream(page, {"right": hand(pressed=(GRIP,))})
+        task = None
+        if failure == "closed":
+            await page.socket.close()
+        elif failure == "paused":
+            await page.socket.send_json({"type": "paused", "reason": "headset off"})
+        elif failure == "late frames":
+            task = asyncio.create_task(stream(page, {"right": hand(pressed=(GRIP, SECONDARY))}, 0.8, age=0.5))
+        await asyncio.sleep(0.3)
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        if task:
+            await task
+        return received
+
+    received = with_http(scenario)
+    assert len(received) >= 3 and all(p["paused"] for p in received)
+    if failure == "late frames":  # an old pose must not move the robot, an old stop must stop it
+        assert any(p["hands"].get("right", {}).get("buttons", {}).get("secondaryButton") for p in received)
+
+
+@pytest.mark.parametrize("junk", ["", "[]", "null", '{"type": "frame"}', '{"type": "frame", "time": 1, "tick": [0], "hands": []}',
+                                  '{"type": "frame", "time": "x", "tick": null, "hands": {}}', "[" * 5000])
+def test_malformed_messages_are_ignored(bridge, junk):
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce()
+        await page.socket.send_str(junk)
+        await stream(page, {"right": hand()})
+        assert page.tick is not None and not page.socket.closed
+
+    with_http(scenario)
+
+
+def test_certificate_is_private_and_reused(bridge, tmp_path):
+    bridge().stop()
+    key, certificate = tmp_path / ".rby1_webxr/key.pem", tmp_path / ".rby1_webxr/cert.pem"
+    assert stat.S_IMODE(key.stat().st_mode) == 0o600
+    before = certificate.read_bytes()
+    bridge()
+    assert certificate.read_bytes() == before
+
+
+def test_exits_with_its_parent(bridge):
+    server = bridge()
+    server.process.stdin.close()
+    assert server.process.wait(4) == 0
+
+
+def test_taken_port_is_reported(tmp_path):
+    with socket.socket() as taken:
+        taken.bind(("127.0.0.1", 0))
+        taken.listen()
+        result = subprocess.run(
+            [sys.executable, str(PYTHON_DIR / "webxr_bridge.py"), "--host", "127.0.0.1", "--handshake_port", "0",
+             "--port", str(taken.getsockname()[1])], capture_output=True, text=True, timeout=15, env={"HOME": str(tmp_path), "PATH": ""})
+    assert result.returncode == 1 and "could not start" in result.stderr and "Traceback" not in result.stderr

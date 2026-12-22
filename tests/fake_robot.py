@@ -296,7 +296,6 @@ class FakeHeadset:
             packet["head"] = head
         self.packet = packet
 
-
     def move(self, right=None, left=None, head=None, seconds=0.2):
         """Like show(), but the devices travel there instead of teleporting."""
         start = {**self.packet["hands"], "head": self.packet.get("head")}
@@ -324,7 +323,8 @@ class Session:
         self.failures, self.stopping = {}, False
         self._patch(monkeypatch)
         self.headset = FakeHeadset(self.port)
-        self.headset.show(hand(), hand())
+        if not options.get("webxr"):
+            self.headset.show(hand(), hand())
         parse = getattr(teleop, "parse_args", None)
         defaults = vars(parse(["--local_ip", "127.0.0.1", "--meta_quest_ip", "127.0.0.1"])) if parse else {}
         args = argparse.Namespace(**{

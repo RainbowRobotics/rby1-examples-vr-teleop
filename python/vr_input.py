@@ -108,7 +108,8 @@ class VRInput:
         self._sender = None
         self._status = {}
         self._warned_at = {}
-        self._closed = threading.Event()
+        self._closed = False
+        self._announce_now = threading.Event()
 
     # Used by the control loop -------------------------------------------------
 
@@ -138,7 +139,9 @@ class VRInput:
 
     def set_status(self, **status):
         """Robot-side state that webxr_bridge.py shows to the operator."""
-        self._status = status
+        if status != self._status:
+            self._status = status
+            self._announce_now.set()
 
     # Network ------------------------------------------------------------------
 
@@ -152,18 +155,16 @@ class VRInput:
         threading.Thread(target=self._announce_loop, args=(headset, local_ip, local_port), daemon=True).start()
 
     def close(self):
-        self._closed.set()
+        self._closed = True
+        self._announce_now.set()
 
-    def wait_for_operator(self):
-        while True:
-            with self._lock:
-                if not self._is_interrupted(time.monotonic()):
-                    return
-            time.sleep(0.1)
+    def is_connected(self):
+        with self._lock:
+            return not self._is_interrupted(time.monotonic())
 
     def _receive_loop(self, headset_ip):
         with self._socket:
-            while not self._closed.is_set():
+            while not self._closed:
                 try:
                     data, sender = self._socket.recvfrom(4096)
                 except socket.timeout:
@@ -187,13 +188,14 @@ class VRInput:
 
     def _announce_loop(self, headset, local_ip, local_port):
         """Repeated because either side may start late or restart."""
-        while not self._closed.is_set():
+        while not self._closed:
+            self._announce_now.clear()
             message = {"ip": local_ip, "port": local_port, "status": self._status}
             try:
                 self._socket.sendto(json.dumps(message).encode(), headset)
             except OSError as error:
                 logging.debug(f"Handshake not sent: {error}")
-            self._closed.wait(HANDSHAKE_PERIOD_S)
+            self._announce_now.wait(HANDSHAKE_PERIOD_S)
 
     # Packets ------------------------------------------------------------------
 

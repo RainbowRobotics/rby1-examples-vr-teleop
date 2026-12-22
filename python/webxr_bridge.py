@@ -1,0 +1,313 @@
+"""Serves the WebXR page and passes the operator's input on to main.py.
+
+    headset browser --HTTPS/WSS--> this program --UDP on this PC--> main.py
+
+`python main.py --webxr` starts it. It also runs on its own:
+    python webxr_bridge.py --check      test headset, network and controller pose without a robot
+    python webxr_bridge.py              serve any program that speaks the Unity app's protocol
+"""
+import argparse
+import asyncio
+import json
+import logging
+import secrets
+import socket
+import ssl
+import sys
+import threading
+import time
+from pathlib import Path
+
+from aiohttp import WSMsgType, web
+
+from webxr_certificate import ensure_certificate
+from webxr_check import HeadsetCheck
+from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter
+
+PAGE = Path(__file__).with_name("webxr_page") / "index.html"
+HANDSHAKE_PORT = 6000
+TICK_PERIOD_S = 0.05
+ROBOT_LOST_AFTER_S = 1.5
+LOGIN_TIMEOUT_S = 10.0
+MALFORMED_FRAME = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
+                   RecursionError)
+PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+                               "connect-src 'self'; img-src data:; frame-ancestors 'none'; base-uri 'none'",
+}
+
+
+class Logins:
+    """A PIN for the first connection, a token for reconnecting after a Wi-Fi drop."""
+
+    MAX_FAILURES = 5
+    LOCKED_FOR_S = 60.0
+
+    def __init__(self, pin):
+        self.pin = pin
+        self._tokens = set()
+        self._failures = 0
+        self._locked_until = 0.0
+
+    def login(self, hello, now):
+        """Returns (token, None) or (None, reason)."""
+        token = hello.get("token")
+        if isinstance(token, str) and token in self._tokens:
+            return token, None
+        if self.pin is not None:
+            if now < self._locked_until:
+                return None, "locked"
+            if "pin" not in hello:  # the page's first try, or its token from before a restart
+                return None, "pin"
+            if not secrets.compare_digest(str(hello["pin"]).encode(), self.pin.encode()):
+                self._failures += 1
+                if self._failures >= self.MAX_FAILURES:
+                    self._failures, self._locked_until = 0, now + self.LOCKED_FOR_S
+                return None, "pin"
+            self._failures = 0
+        token = secrets.token_urlsafe(24)
+        self._tokens.add(token)
+        return token, None
+
+
+class RobotLink(asyncio.DatagramProtocol):
+    """The UDP side. main.py announces its address and state every half second."""
+
+    def __init__(self):
+        self.transport = None
+        self._target = None
+        self._status = None
+        self._heard_at = None
+
+    def connection_made(self, transport):
+        self.transport = transport
+
+    def datagram_received(self, data, sender):
+        try:
+            message = json.loads(data)
+            self._target = str(message["ip"]), int(message["port"])
+            self._status = message.get("status") or {}
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return
+        self._heard_at = time.monotonic()
+
+    def error_received(self, error):
+        logging.debug(f"UDP error: {error}")  # main.py is not running (yet)
+
+    def send(self, packet):
+        if self._target is not None:
+            self.transport.sendto(json.dumps(packet).encode(), self._target)
+
+    @property
+    def status(self):
+        """None while no robot program is running."""
+        if self._heard_at is None or time.monotonic() - self._heard_at > ROBOT_LOST_AFTER_S:
+            return None
+        return self._status
+
+
+class Operator:
+    """One authenticated connection of the page."""
+
+    def __init__(self, socket, token):
+        self.socket, self.token = socket, token
+        self.clock = FrameClock()
+
+
+class Bridge:
+    def __init__(self, robot, logins, check=None, frame_log=None):
+        self.robot, self.logins = robot, logins
+        self.check, self.frame_log = check, frame_log
+        self.converter = PacketConverter()
+        self.operator = None
+        self._fresh_at = None
+
+    async def websocket(self, request):
+        # Keeps other web pages from connecting through the operator's browser.
+        if request.headers.get("Origin") != f"https://{request.host}":
+            raise web.HTTPForbidden(text="cross-origin")
+        ws = web.WebSocketResponse(heartbeat=2.0, compress=False, max_msg_size=8192)
+        await ws.prepare(request)
+        operator = await self._admit(ws)
+        if operator is None:
+            return ws
+        logging.info(f"Operator connected from {request.remote}")
+        try:
+            async for message in ws:
+                if self.operator is not operator:
+                    break
+                if message.type is WSMsgType.TEXT:
+                    self._receive(operator, message.data)
+        finally:
+            if self.operator is operator:
+                self.operator = None
+                self._pause("connection closed")
+                logging.info("Operator disconnected")
+        return ws
+
+    async def _admit(self, ws):
+        try:
+            hello = await ws.receive_json(timeout=LOGIN_TIMEOUT_S)
+            token, refusal = self.logins.login(hello, time.monotonic())
+        except (asyncio.TimeoutError, *MALFORMED_FRAME):
+            token, refusal = None, "pin"
+        current = self.operator
+        if token is not None and current is not None and current.token != token:
+            token, refusal = None, "busy"
+        if token is None:
+            await ws.send_json({"type": "refused", "reason": refusal})
+            await ws.close()
+            return None
+        self.operator = Operator(ws, token)
+        self._pause("new connection")
+        if current is not None:  # the same page reconnected before its old connection timed out
+            asyncio.ensure_future(current.socket.close())
+        await ws.send_json({"type": "welcome", "token": token})
+        return self.operator
+
+    def _receive(self, operator, text):
+        now = time.monotonic()
+        try:
+            message = json.loads(text)
+            if message["type"] == "paused":
+                self._pause(str(message.get("reason"))[:40])
+                return
+            age = operator.clock.age(message, now)
+            fresh = age <= MAX_FRAME_AGE_S
+            packet = self.converter.convert(message, now) if fresh else self.converter.pause(message)
+        except MALFORMED_FRAME as error:
+            logging.debug(f"Ignoring a malformed frame: {error!r}")
+            return
+        if fresh:
+            self._fresh_at = now
+        self.robot.send(packet)
+        if self.check:
+            self.check.add(message, now, age)
+        if self.frame_log:
+            self.frame_log.write(json.dumps({"received": now, "age": age, **message}) + "\n")
+
+    def _pause(self, reason):
+        if self._fresh_at is not None:
+            self._fresh_at = None
+            logging.info(f"Input paused: {reason}")
+            if self.check:
+                self.check.event(reason)
+        self.robot.send(self.converter.pause())
+
+    async def run(self):
+        """Tells the page the robot's state and the robot when the page has gone silent."""
+        while True:
+            await asyncio.sleep(TICK_PERIOD_S)
+            now = time.monotonic()
+            if self._fresh_at is None or now - self._fresh_at > MAX_FRAME_AGE_S:
+                self._pause("no input")
+            operator = self.operator
+            if operator is None or operator.socket.closed:
+                continue
+            status = {"state": "check", "message": self.check.message} if self.check else self.robot.status
+            try:
+                # A stalled connection must not stall this loop.
+                await asyncio.wait_for(operator.socket.send_json(
+                    {"type": "tick", "id": operator.clock.tick(now), "robot": status}), TICK_PERIOD_S)
+            except (asyncio.TimeoutError, ConnectionError, RuntimeError):
+                pass
+
+
+def local_addresses():
+    """IPv4 addresses the headset may reach. Containers' virtual networks are left out."""
+    addresses = []
+    if sys.platform == "linux":
+        import fcntl
+        import struct
+
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            for _, name in socket.if_nameindex():
+                if name.startswith(("lo", "docker", "br-", "veth", "virbr")):
+                    continue
+                try:
+                    reply = fcntl.ioctl(probe, 0x8915, struct.pack("256s", name.encode()[:15]))  # SIOCGIFADDR
+                    addresses.append(socket.inet_ntoa(reply[20:24]))
+                except OSError:
+                    pass  # interface without an IPv4 address
+    else:
+        addresses = [a for a in socket.gethostbyname_ex(socket.gethostname())[2] if not a.startswith("127.")]
+    return addresses
+
+
+def print_instructions(addresses, port, pin):
+    print("\n  Open one of these addresses in the headset's browser:")
+    for address in addresses or ["<IP address of this PC>"]:
+        print(f"    https://{address}:{port}")
+    print("  The browser warns about the certificate once: choose Advanced, then Proceed.")
+    print(f"  PIN: {pin}\n" if pin else "  No PIN: anyone on this network can move the robot.\n", flush=True)
+
+
+async def serve(args):
+    addresses = local_addresses()
+    certificate, key = (args.cert, args.key) if args.cert else ensure_certificate(addresses)
+    tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    tls.load_cert_chain(certificate, key)
+    pin = None if args.no_pin else f"{secrets.randbelow(10 ** 6):06d}"
+    stopped = asyncio.Event()
+    if args.exit_with_parent:
+        loop = asyncio.get_running_loop()
+        threading.Thread(target=lambda: (sys.stdin.read(), loop.call_soon_threadsafe(stopped.set)),
+                         daemon=True).start()
+
+    _, robot = await asyncio.get_running_loop().create_datagram_endpoint(
+        RobotLink, local_addr=("127.0.0.1", args.handshake_port))
+    frame_log = open(args.log, "w") if args.log else None
+    bridge = Bridge(robot, Logins(pin), HeadsetCheck() if args.check else None, frame_log)
+
+    async def page(_):
+        return web.FileResponse(PAGE, headers=PAGE_HEADERS)
+
+    app = web.Application()
+    app.router.add_get("/", page)
+    app.router.add_get("/ws", bridge.websocket)
+    runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
+    await runner.setup()
+    await web.TCPSite(runner, args.host, args.port, ssl_context=tls).start()
+    print_instructions(addresses, args.port, pin)
+    work = asyncio.ensure_future(bridge.run())
+    try:
+        await asyncio.wait([work, asyncio.ensure_future(stopped.wait())], return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        work.cancel()
+        robot.send(bridge.converter.pause())
+        await runner.cleanup()
+        if frame_log:
+            frame_log.close()
+
+
+def parse_args(arguments=None):
+    parser = argparse.ArgumentParser(description="WebXR page and bridge for RB-Y1 teleoperation")
+    parser.add_argument("--port", type=int, default=8446, help="HTTPS port (default: 8446)")
+    parser.add_argument("--host", default="0.0.0.0", help="address to serve on (default: all)")
+    parser.add_argument("--no_pin", action="store_true", help="let anyone on the network move the robot")
+    parser.add_argument("--check", action="store_true", help="report headset, network and pose; no robot needed")
+    parser.add_argument("--log", metavar="FILE", help="write every received frame as one JSON line")
+    parser.add_argument("--cert", metavar="FILE", help="your own certificate instead of the generated one")
+    parser.add_argument("--key", metavar="FILE", help="private key for --cert")
+    parser.add_argument("--handshake_port", type=int, default=HANDSHAKE_PORT,
+                        help="UDP port on which the robot program announces itself (default: 6000)")
+    parser.add_argument("--exit_with_parent", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(arguments)
+    if bool(args.cert) != bool(args.key):
+        parser.error("--cert and --key belong together")
+    return args
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s")
+    try:
+        asyncio.run(serve(parse_args()))
+    except KeyboardInterrupt:
+        pass
+    except OSError as error:
+        sys.exit(f"The WebXR bridge could not start: {error}")
+
+
+if __name__ == "__main__":
+    main()
