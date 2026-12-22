@@ -180,3 +180,29 @@ def test_check_mode_never_sends_to_a_robot_program(bridge):
         return received
 
     assert with_http(scenario) == []
+
+
+def test_an_http_address_leads_to_https(bridge):
+    server = bridge()
+
+    async def scenario(http):
+        async with http.get(server.url.replace("https", "http"), ssl=False) as response:
+            assert response.url.scheme == "https" and "RB-Y1" in await response.text()
+
+    with_http(scenario)
+
+
+def test_idle_and_broken_connections_do_not_block_others(bridge):
+    server = bridge()
+    idle = [socket.create_connection(("127.0.0.1", server.port)) for _ in range(50)]
+    for connection, data in zip(idle, (b"\x16\x03\x01garbage", b"\r\n\r\n", b"GET / HTTP/1.1\r\nHost: a\"b\r\n\r\n")):
+        connection.sendall(data)
+
+    async def scenario(http):
+        async with http.get(server.url, ssl=False, timeout=aiohttp.ClientTimeout(total=3)) as response:
+            assert response.status == 200
+
+    with_http(scenario)
+    for connection in idle:
+        connection.close()
+    with_http(scenario)

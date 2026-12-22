@@ -77,7 +77,7 @@ pip install --no-index --find-links wheels -r python/requirements.txt
 
 | Problem | Solution |
 | --- | --- |
-| The address does not open | Same network? Open the port: `sudo ufw allow 8446/tcp`. Guest networks often block devices from each other. |
+| The address does not open | Type it with `https://`. Same network? Open the port: `sudo ufw allow 8446/tcp`. Guest networks often block devices from each other. |
 | Several addresses are printed | Use the one in the headset's network. |
 | "This browser has no WebXR" | Open the page in the headset, with `https://`. |
 | Start VR stays grey | Enter the PIN first. |

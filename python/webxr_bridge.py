@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import json
 import logging
+import re
 import secrets
 import socket
 import ssl
@@ -218,6 +219,74 @@ class Bridge:
                 pass
 
 
+class HttpsListener:
+    """Serves HTTPS and sends browsers that ask for http:// on the same port to https://.
+
+    An address typed without "https://" would otherwise end in an empty error page.
+    """
+
+    TLS_HANDSHAKE = b"\x16"
+    FIRST_BYTE_TIMEOUT_S = 10.0
+    POLL_PERIOD_S = 0.01
+
+    def __init__(self, host, port, server, tls):
+        self._socket = socket.create_server((host, port), backlog=128)
+        self._socket.setblocking(False)
+        self._server, self._tls = server, tls
+        self._connections = set()
+
+    async def run(self):
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                try:
+                    connection, _ = await loop.sock_accept(self._socket)
+                except OSError as error:  # aborted by the client, or out of file descriptors
+                    logging.debug(f"Connection not accepted: {error}")
+                    await asyncio.sleep(0.1)
+                    continue
+                task = asyncio.ensure_future(self._serve(connection))
+                self._connections.add(task)
+                task.add_done_callback(self._connections.discard)
+        finally:
+            self._socket.close()
+            for task in self._connections:
+                task.cancel()
+
+    async def _serve(self, connection):
+        loop = asyncio.get_running_loop()
+        connection.setblocking(False)
+        handed_over = False
+        try:
+            first = await asyncio.wait_for(self._peek(connection), self.FIRST_BYTE_TIMEOUT_S)
+            if first == self.TLS_HANDSHAKE:
+                handed_over = True
+                await loop.connect_accepted_socket(self._server, connection, ssl=self._tls)
+            elif first:
+                request = await loop.sock_recv(connection, 4096)
+                await loop.sock_sendall(connection, self._redirect(request))
+        except (OSError, asyncio.TimeoutError) as error:  # includes a refused certificate
+            logging.debug(f"Connection failed: {error!r}")
+        finally:
+            if not handed_over:
+                connection.close()
+
+    async def _peek(self, connection):
+        while True:  # polled: no event loop can wait for data without consuming it on every system
+            try:
+                return connection.recv(1, socket.MSG_PEEK)
+            except BlockingIOError:
+                await asyncio.sleep(self.POLL_PERIOD_S)
+
+    @staticmethod
+    def _redirect(request):
+        host = re.search(rb"\r\nHost: *([\w.:\[\]-]+)\r\n", request, re.IGNORECASE)
+        if host is None:
+            return b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        return (b"HTTP/1.1 307 Temporary Redirect\r\nLocation: https://" + host[1]
+                + b"/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+
 def local_addresses():
     """IPv4 addresses the headset may reach. Containers' virtual networks are left out."""
     addresses = []
@@ -273,9 +342,9 @@ async def serve(args):
     app.router.add_get("/ws", bridge.websocket)
     runner = web.AppRunner(app, access_log=None, shutdown_timeout=1.0)
     await runner.setup()
-    await web.TCPSite(runner, args.host, args.port, ssl_context=tls).start()
+    listener = HttpsListener(args.host, args.port, runner.server, tls)
     print_instructions(addresses, args.port, pin)
-    work = asyncio.ensure_future(bridge.run())
+    work = asyncio.gather(bridge.run(), listener.run())
     try:
         await asyncio.wait([work, asyncio.ensure_future(stopped.wait())], return_when=asyncio.FIRST_COMPLETED)
         if work.done():
