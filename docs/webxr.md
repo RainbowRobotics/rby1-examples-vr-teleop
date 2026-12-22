@@ -40,6 +40,7 @@ Add one thing at a time, with the emergency stop in your hand:
 2. `--disable left_arm,torso,base`: only the right arm follows. **A still moves torso, both arms and head to the ready pose**, so keep the whole range clear at every step.
 3. `--disable torso,base`: both arms.
 4. Everything. `--base_speed` limits the mobile base.
+5. `--torso_all_directions`: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
 
 ## What stops the robot
 

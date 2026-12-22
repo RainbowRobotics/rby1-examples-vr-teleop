@@ -1,5 +1,6 @@
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 
 from fake_robot import LEFT_ARM, RIGHT_ARM, TORSO, FakeHeadset, hand, pose, teleop, use_fake_gripper
 
@@ -32,6 +33,42 @@ def test_disabled_parts_do_not_follow(session):
     for link in (LEFT_ARM, TORSO):
         np.testing.assert_allclose(s.moved(link, before), 0, atol=1e-9)
     assert not s.last.base_linear.any() and s.last.base_angular == 0
+
+
+def unity(yaw=0.0, pitch=0.0):
+    """Unity head rotation: yaw to the right, then pitch down (degrees)."""
+    return tuple(Rotation.from_euler("YX", [yaw, pitch], degrees=True).as_quat())
+
+
+@pytest.mark.parametrize("facing", [unity(), unity(pitch=40), unity(yaw=90), unity(yaw=-150, pitch=60)])
+def test_the_torso_follows_the_head_in_all_directions(session, facing):
+    s = session(torso_all_directions=True)
+    s.begin(pose(0, 1.6, 0, facing))
+    before = s.last
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.6, 0, facing))
+    s.wait(0.3)
+    level = Rotation.from_euler("Y", Rotation.from_quat(facing).as_euler("YXZ")[0])
+    right, up, forward = level.apply([0.1, -0.05, 0.15])
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(right, 1.6 + up, forward, facing))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0.15, -0.1, -0.05), atol=1e-4)
+
+
+@pytest.mark.parametrize("head, expected", [((5, 0, 5), (0.3, -0.2)), ((-5, 0, -5), (-0.2, 0.2))])
+def test_the_torso_stops_before_the_robot_tips_over(session, head, expected):
+    s = session(torso_all_directions=True)
+    s.begin(pose(0, 1.6, 0))
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(head[0], 1.6, head[2]))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.last.targets[TORSO][:2, 3], expected, atol=1e-6)
+
+
+def test_a_torso_outside_the_range_does_not_jump_back(session):
+    start = np.eye(4)
+    start[:3, 3] = 0.4, -0.3, 1.0
+    np.testing.assert_allclose(teleop.torso_target_in_all_directions(np.eye(4), np.eye(4), start), start)
 
 
 def test_base_speed_is_the_full_stick_speed(session):

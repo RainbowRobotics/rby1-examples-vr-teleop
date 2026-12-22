@@ -50,6 +50,11 @@ class Settings:
     # Shorter than the arms': the base must not travel on if this program hangs.
     mobile_control_hold_time: float = 0.5
 
+    # Where link_torso_5 may be sent in the base frame (m). Outside it the center of mass of a Model M
+    # with outstretched arms and 3 kg in each hand comes close to the wheels, and the robot can tip over.
+    torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
+    torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
+
 
 class SystemContext:
     robot_model: Union[rby.Model_A, rby.Model_M] = None
@@ -208,6 +213,24 @@ def pose_to_se3(position, rotation_quat):
     T[:3, :3] = R.from_quat(rotation_quat).as_matrix()
     T[:3, 3] = position
     return T
+
+
+def heading(rotation: np.ndarray) -> float:
+    """Yaw of a rotation. Unlike the forward axis, it stays defined when the operator looks straight down."""
+    return np.arctan2(rotation[1, 0] - rotation[0, 1], rotation[0, 0] + rotation[1, 1])
+
+
+def torso_target_in_all_directions(head_start: np.ndarray, head: np.ndarray, torso_start: np.ndarray) -> np.ndarray:
+    """Torso pose that repeats the head's motion since the grips closed, forward meaning the operator's forward."""
+    turn = R.from_euler("z", heading(torso_start[:3, :3]) - heading(head_start[:3, :3])).as_matrix()
+    target = np.identity(4)
+    target[:3, :3] = torso_start[:3, :3] @ head_start[:3, :3].T @ head[:3, :3]
+    target[:3, 3] = torso_start[:3, 3] + turn @ (head[:3, 3] - head_start[:3, 3])
+    for axis, (low, high) in enumerate((Settings.torso_x_range, Settings.torso_y_range)):
+        # A start outside the range must not make the torso jump back into it.
+        start = torso_start[axis, 3]
+        target[axis, 3] = np.clip(target[axis, 3], min(low, start), max(high, start))
+    return target
 
 
 def average_so3_slerp(R1: np.ndarray, R2: np.ndarray) -> np.ndarray:
@@ -515,6 +538,11 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                     T = np.identity(4)
                     T[:3, :3] = SystemContext.vr_state.torso_start_pose[:3, :3]
                     torso_T = SystemContext.vr_state.torso_start_pose @ diff
+                    if args.torso_all_directions:
+                        torso_T = torso_target_in_all_directions(
+                            SystemContext.vr_state.head_controller_start_pose,
+                            SystemContext.vr_state.head_controller_current_pose,
+                            SystemContext.vr_state.torso_start_pose)
                     SystemContext.vr_state.torso_locked_pose = torso_T
                 else:
                     torso_T = SystemContext.vr_state.torso_locked_pose
@@ -713,6 +741,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--disable", type=parse_parts, default=set(), metavar="PARTS",
         help="Comma-separated parts that must not follow the operator: right_arm, left_arm, torso, base"
+    )
+    parser.add_argument(
+        "--torso_all_directions", action="store_true",
+        help="The torso also follows the head forward, backward and sideways, not only up and down; "
+             "it stops before the robot could tip over"
     )
     parser.add_argument(
         "--base_speed", type=parse_base_speed,
