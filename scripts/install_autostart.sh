@@ -42,5 +42,5 @@ systemctl --user enable "$name"
 systemctl --user restart "$name"
 for _ in $(seq 40); do [ -s ~/.rby1_webxr/pin ] && break; sleep 0.5; done
 echo "PIN: $(cat ~/.rby1_webxr/pin)   (kept in ~/.rby1_webxr/pin)"
-echo "Log: journalctl --user -u $name -f"
+echo "Log: journalctl --user-unit $name -f"
 echo "Off: systemctl --user disable --now $name"
