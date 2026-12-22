@@ -170,6 +170,7 @@ class FakeRobot:
         self.send_delay_s = 0.0
         self.stream_error = False
         self.joint_range = 10.0
+        self.enabled = True
         self.power_off_error = False
         self.sent, self.log = [], []
 
@@ -205,7 +206,7 @@ class FakeRobot:
 
     def get_control_manager_state(self):
         state = rby.ControlManagerState
-        return types.SimpleNamespace(state=state.State.Enabled, control_state=state.ControlState.Idle)
+        return types.SimpleNamespace(state=state.State.Enabled if self.enabled else state.State.Idle, control_state=state.ControlState.Idle)
 
     def enable_control_manager(self, unlimited_mode_enabled=False):
         self.note(f"enable unlimited={unlimited_mode_enabled}")

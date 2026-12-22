@@ -140,6 +140,8 @@ def start_webxr_bridge(args: argparse.Namespace) -> subprocess.Popen:
                "--port", str(args.webxr_port), "--handshake_port", str(Settings.vr_control_meta_quest_port)]
     if args.no_pin:
         command.append("--no_pin")
+    if args.keep_pin:
+        command.append("--keep_pin")
     # The bridge stops when this pipe closes, however this program ends.
     return subprocess.Popen(command, stdin=subprocess.PIPE)
 
@@ -195,6 +197,10 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRI
         return True
 
     if start_pressed:
+        if (not isinstance(robot, DryRunRobot)
+                and robot.get_control_manager_state().state != rby.ControlManagerState.State.Enabled):
+            # Power, servo, faults and grippers are all prepared at the start of the program.
+            sys.exit("The robot was powered off or stopped by a fault. Start this program again.")
         logging.info("Right A button pressed. Moving robot to ready pose.")
         vr_input.set_status(state="ready_pose")
         if move_to_ready_pose(robot, vr_input, no_head):
@@ -311,12 +317,14 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                 logging.error(f"Failed to supply 12V to tool flange. ({arm})")
         time.sleep(0.5)
         gripper = Gripper()
-        if not gripper.initialize(verbose=True):
-            exit(1)
-        time.sleep(0.3)
-        gripper.homing()
-        gripper.start()
-        gripper.set_normalized_target(np.array([0.0, 0.0]))
+        if gripper.initialize(verbose=True):
+            time.sleep(0.3)
+            gripper.homing()
+            gripper.start()
+            gripper.set_normalized_target(np.array([0.0, 0.0]))
+        else:
+            logging.warning("The grippers do not answer. Continuing without them.")
+            gripper = None
 
     gripper_closed = {"right": 0.0, "left": 0.0}
     base_scale = args.base_speed / Settings.mobile_full_speed
@@ -706,6 +714,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--webxr_port", type=int, default=8446,
         help="HTTPS port of the WebXR page (default: 8446)"
+    )
+    parser.add_argument(
+        "--keep_pin", action="store_true",
+        help="Use the same PIN every time instead of a new one; it is kept in ~/.rby1_webxr/pin"
     )
     parser.add_argument(
         "--no_pin", action="store_true",

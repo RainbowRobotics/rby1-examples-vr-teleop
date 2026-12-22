@@ -34,6 +34,8 @@ python python/main.py --webxr --rby1 192.168.30.1:50051 --rby1_model m --no_grip
 
 Leave out `--no_gripper` on the UPC of a robot with grippers. To try it without moving the robot, add `--dry_run`. To test only the headset and the network, run `python python/webxr_bridge.py --check`.
 
+To start it at every boot of the UPC, see [Start at boot](docs/webxr.md#start-at-boot).
+
 More in [docs/webxr.md](docs/webxr.md): headset check, network and firewall, installation without internet, troubleshooting.
 
 ---
@@ -59,6 +61,7 @@ The robot's head looks at the midpoint between its hands; it does not follow the
 | --- | --- |
 | `--webxr` | Use the headset's browser instead of the Unity app |
 | `--webxr_port` | HTTPS port of the page (default: 8446) |
+| `--keep_pin` | Use the same PIN every time; it is kept in `~/.rby1_webxr/pin` |
 | `--no_pin` | No PIN: anyone on the network can move the robot |
 | `--local_ip`, `--meta_quest_ip` | IP addresses of this PC and of the headset. Unity app only |
 | `--local_port` | UDP port for the headset data (default: 5005) |

@@ -42,6 +42,18 @@ Add one thing at a time, with the emergency stop in your hand:
 4. Everything. `--base_speed` limits the mobile base.
 5. `--torso_all_directions`: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
 
+## Start at boot
+
+```bash
+PYTHON=venv/bin/python scripts/install_autostart.sh --rby1_model m   # any main.py options
+```
+
+The page is then ready after every boot of the UPC, with the same PIN each time. The robot stays unpowered until you log in and press **Start VR**. When the robot loses power or faults, the program starts again on its own: log in and press **Start VR** again. Anyone who knows the PIN and reaches the page can move the robot; delete `~/.rby1_webxr/pin` and restart the service for a new one.
+
+## With the robot's hotspot
+
+The robot forwards its hotspot to the UPC, so no access point is needed. Connect the headset to the hotspot (the SSID is on the robot's web page) and open `https://192.168.30.2:8446`. The headset may warn that this Wi-Fi has no internet; stay connected. The hotspot replaces the robot's Wi-Fi connection while it is on. Choose its 5 GHz band where the robot can use it.
+
 ## What stops the robot
 
 | Event | Arms and torso | Base |

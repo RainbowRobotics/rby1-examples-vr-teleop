@@ -1,7 +1,9 @@
-"""HTTPS certificate for the WebXR page. Browsers offer WebXR to secure pages only."""
+"""HTTPS certificate and PIN of the WebXR page. Browsers offer WebXR to secure pages only."""
 import datetime
 import ipaddress
 import os
+import re
+import secrets
 from pathlib import Path
 
 from cryptography import x509
@@ -23,6 +25,22 @@ def ensure_certificate(addresses, directory=DEFAULT_DIRECTORY):
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         certificate_file.write_bytes(_self_signed(key, addresses).public_bytes(serialization.Encoding.PEM))
     return certificate_file, key_file
+
+
+def new_pin():
+    return f"{secrets.randbelow(10 ** 6):06d}"
+
+
+def ensure_pin(directory=DEFAULT_DIRECTORY):
+    """Creates the PIN once and reuses it, for a robot that starts the page at boot without a screen."""
+    file = directory / "pin"
+    if not file.exists():
+        directory.mkdir(parents=True, exist_ok=True)
+        _write_private(file, f"{new_pin()}\n".encode())
+    pin = file.read_text().strip()
+    if not re.fullmatch(r"[0-9]{6}", pin):
+        raise SystemExit(f"{file} must hold 6 digits. Delete it to get a new PIN.")
+    return pin
 
 
 def _write_private(path, data):

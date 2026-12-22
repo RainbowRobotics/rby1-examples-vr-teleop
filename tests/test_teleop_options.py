@@ -86,6 +86,29 @@ def test_commands_keep_the_joints_inside_the_range_of_the_robot(session, whole_b
     assert s.last.joint_limits["torso_1"][1] == pytest.approx(torso_1_upper or (1.3 if whole_body else 1.6))
 
 
+def test_grippers_that_do_not_answer_are_left_out(session, monkeypatch):
+    gripper = use_fake_gripper(monkeypatch)
+    gripper.initialize = lambda **_: False
+    s = session(no_gripper=False)
+    s.begin()
+    s.headset.move(hand(trigger=1.0), hand())
+    s.wait(0.3)
+    assert gripper.target_q is None and not s.failures
+
+
+def test_a_ends_the_program_when_the_robot_was_powered_off(session):
+    s = session()
+    s.begin()
+    s.headset.show(hand(secondary=True), hand())
+    s.wait(0.3)
+    s.robot.enabled = False
+    sent, ready_poses = len(s.robot.sent), len(s.robot.events("ready.start"))
+    s.headset.show(hand(primary=True), hand())
+    s.wait(1.0)
+    assert not s.thread.is_alive()
+    assert len(s.robot.sent) == sent and len(s.robot.events("ready.start")) == ready_poses
+
+
 def test_base_speed_is_the_full_stick_speed(session):
     s = session(base_speed=0.1)
     s.begin()

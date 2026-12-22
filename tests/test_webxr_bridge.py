@@ -1,5 +1,6 @@
 """webxr_bridge.py as a process: login, link supervision and shutdown."""
 import asyncio
+import re
 import socket
 import stat
 import subprocess
@@ -10,6 +11,7 @@ import pytest
 
 from fake_robot import PYTHON_DIR
 from test_webxr_packet import GRIP, PRIMARY, SECONDARY, hand
+from webxr_certificate import ensure_pin
 from webxr_client import BridgeProcess, RobotSide, ScriptedPage
 
 
@@ -147,6 +149,15 @@ def test_certificate_is_private_and_reused(bridge, tmp_path):
     before = certificate.read_bytes()
     bridge()
     assert certificate.read_bytes() == before
+
+
+def test_a_kept_pin_is_private_and_the_same_every_time(tmp_path):
+    pin = ensure_pin(tmp_path)
+    assert re.fullmatch("[0-9]{6}", pin) and ensure_pin(tmp_path) == pin
+    assert (tmp_path / "pin").stat().st_mode & 0o777 == 0o600
+    (tmp_path / "pin").write_text("12")
+    with pytest.raises(SystemExit):
+        ensure_pin(tmp_path)
 
 
 def test_exits_with_its_parent(bridge):

@@ -21,7 +21,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
-from webxr_certificate import ensure_certificate
+from webxr_certificate import ensure_certificate, ensure_pin, new_pin
 from webxr_check import HeadsetCheck
 from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter
 
@@ -321,7 +321,7 @@ async def serve(args):
     certificate, key = (args.cert, args.key) if args.cert else ensure_certificate(addresses)
     tls = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
     tls.load_cert_chain(certificate, key)
-    pin = None if args.no_pin else f"{secrets.randbelow(10 ** 6):06d}"
+    pin = None if args.no_pin else ensure_pin() if args.keep_pin else new_pin()
     stopped = asyncio.Event()
     if args.exit_with_parent:
         loop = asyncio.get_running_loop()
@@ -362,6 +362,7 @@ def parse_args(arguments=None):
     parser.add_argument("--port", type=int, default=8446, help="HTTPS port (default: 8446)")
     parser.add_argument("--host", default="0.0.0.0", help="address to serve on (default: all)")
     parser.add_argument("--no_pin", action="store_true", help="let anyone on the network move the robot")
+    parser.add_argument("--keep_pin", action="store_true", help="use the same PIN every time (~/.rby1_webxr/pin)")
     parser.add_argument("--check", action="store_true", help="report headset, network and pose; no robot needed")
     parser.add_argument("--log", metavar="FILE", help="write every received frame as one JSON line")
     parser.add_argument("--cert", metavar="FILE", help="your own certificate instead of the generated one")
