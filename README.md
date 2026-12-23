@@ -80,6 +80,13 @@ The robot's head looks at the midpoint between its hands; it does not follow the
 
 ---
 
+## Trying a camera view
+
+[tools/stereo_view_test](tools/stereo_view_test/README.md) streams a 180° stereo video to the headset without a
+robot, to judge sharpness, depth, width and latency before choosing a camera.
+
+---
+
 # Unity App
 
 - Unity Editor (tested on **Unity 6000.1.0f1**) with Android Build Support, installed via Unity Hub

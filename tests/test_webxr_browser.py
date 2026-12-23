@@ -2,10 +2,6 @@
 
 Needs `pip install playwright && playwright install chromium`; skipped without it.
 """
-import hashlib
-import os
-import urllib.request
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -14,12 +10,7 @@ from scipy.spatial.transform import Rotation
 from fake_robot import LEFT_ARM, RIGHT_ARM, FakeRobot
 from webxr_client import BridgeProcess, free_port
 
-playwright = pytest.importorskip("playwright.sync_api")
-
-# Meta's WebXR emulator, MIT licence. Pinned: it runs with the test's rights.
-IWER_URL = "https://unpkg.com/iwer@2.9.2/build/iwer.min.js"
-IWER_SHA256 = "954dbf377dd0dd192392cc891e6431b481c637c00cc0f12b7620ad07bfb6e844"
-SWIFTSHADER = ["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+pytest.importorskip("playwright.sync_api")
 
 
 def level_ray(yaw):
@@ -41,31 +32,6 @@ QUEST_3 = """
     device.controllers[side].quaternion.set(...rotation);
   }
 """ % tuple(level_ray(yaw) for yaw in (7, -7))
-
-
-@pytest.fixture(scope="session")
-def iwer(tmp_path_factory):
-    if "IWER_JS" in os.environ:
-        script = Path(os.environ["IWER_JS"])
-    else:
-        script = tmp_path_factory.mktemp("iwer") / "iwer.min.js"
-        try:
-            with urllib.request.urlopen(IWER_URL, timeout=30) as response:
-                script.write_bytes(response.read())
-        except OSError as error:
-            if "CI" in os.environ:
-                raise
-            pytest.skip(f"no WebXR emulator: {error}")
-    assert hashlib.sha256(script.read_bytes()).hexdigest() == IWER_SHA256
-    return script
-
-
-@pytest.fixture(scope="session")
-def chromium():
-    with playwright.sync_playwright() as driver:
-        browser = driver.chromium.launch(args=SWIFTSHADER)
-        yield browser
-        browser.close()
 
 
 class Headset:

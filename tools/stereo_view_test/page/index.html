@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<link rel="icon" href="data:,">
+<title>Stereo view test</title>
+<style>
+  body { font: 20px/1.5 system-ui, sans-serif; max-width: 34em; margin: 1.5em auto; padding: 0 1em; background: #14171c; color: #eef1f5; }
+  button { font: inherit; padding: .5em 1em; border-radius: .4em; border: 1px solid #56606e; background: #242a33; color: inherit; }
+  button#start { background: #2f6fde; border-color: #2f6fde; font-size: 1.3em; }
+  button:disabled { opacity: .4; }
+  canvas { width: 100%; border-radius: .4em; background: #000; }
+  #message { min-height: 7.5em; white-space: pre-line; font-variant-numeric: tabular-nums; }
+  td { padding: .1em 1em .1em 0; } td:first-child { color: #9fc0ff; white-space: nowrap; }
+</style>
+<h1>Stereo view test</h1>
+<p>A 180° stereo video from the server. No robot is connected.</p>
+<p><button id="start" disabled>Start VR</button> <button id="quality">Next quality</button></p>
+<canvas id="preview" width="960" height="540"></canvas>
+<p id="message">Connecting…</p>
+<table>
+  <tr><td>Right A<td>next quality
+  <tr><td>Right B<td>stereo / the same picture for both eyes
+  <tr><td>Left X<td>width of the view: 180°, 150°, 120°, 90°
+  <tr><td>Left Y<td>hold to cut the video, as a lost connection would
+  <tr><td>Trigger<td>turn the view to where you look
+</table>
+<script type="module">
+const LOST_AFTER_MS = 300, FADE_MS = 200;
+const MAX_DECODE_QUEUE = 8;
+const WIDTHS = [180, 150, 120, 90]; // lenses to choose from
+const FRAME_HEADER_BYTES = 13;
+const element = (id) => document.getElementById(id);
+const view = { stereo: true, width: 0, heading: 0, recentre: true, cut: false };
+let problem = null;
+
+// Stream ------------------------------------------------------------------------
+
+const stream = { socket: null, video: null, videos: [], decoder: null, waitForKeyframe: true, clockOffset: null, bestRoundTrip: Infinity };
+const pending = new Map(); // decoder timestamp -> when the frame was taken and received
+let newest = null; // decoded, not drawn yet
+let received = 0;
+
+function connect() {
+  const socket = stream.socket = new WebSocket(`${location.protocol.replace("http", "ws")}//${location.host}/ws`);
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => { stream.bestRoundTrip = Infinity; for (let i = 0; i < 5; i++) setTimeout(ping, i * 100); };
+  socket.onmessage = ({ data }) => typeof data === "string" ? onMessage(JSON.parse(data)) : onFrame(data);
+  socket.onclose = () => setTimeout(connect, 1000);
+}
+
+function send(message) { if (stream.socket.readyState === WebSocket.OPEN) stream.socket.send(JSON.stringify(message)); }
+function ping() { send({ type: "ping", sent: performance.now() }); }
+
+function onMessage(message) {
+  if (message.type === "pong") {
+    const now = performance.now(), roundTrip = now - message.sent;
+    // The fastest answer has the least one-sided delay in it, so it knows the clock best.
+    if (roundTrip < stream.bestRoundTrip) {
+      stream.bestRoundTrip = roundTrip;
+      stream.clockOffset = message.server - (message.sent + now) / 2;
+    }
+  } else if (message.type === "video") {
+    [stream.video, stream.videos] = [message, message.videos];
+    startDecoder();
+    statistics.reset();
+  }
+}
+
+function startDecoder() {
+  if (stream.decoder && stream.decoder.state !== "closed") stream.decoder.close();
+  pending.clear();
+  stream.waitForKeyframe = true;
+  const decoder = stream.decoder = new VideoDecoder({
+    output(frame) {
+      if (decoder !== stream.decoder) return frame.close();
+      const times = pending.get(frame.timestamp);
+      pending.delete(frame.timestamp);
+      newest?.frame.close();
+      newest = { frame, ...times, decoded: performance.now() };
+    },
+    error(error) {
+      if (decoder !== stream.decoder) return;
+      problem = `Video cannot be decoded: ${error.message}`;
+      setTimeout(() => decoder === stream.decoder && startDecoder(), 1000);
+    },
+  });
+  decoder.configure({ codec: stream.video.codec, codedWidth: stream.video.width, codedHeight: stream.video.height,
+                      optimizeForLatency: true, hardwareAcceleration: "no-preference" });
+}
+
+function onFrame(data) {
+  const header = new DataView(data), arrived = performance.now();
+  const captured = header.getFloat64(0, true), number = header.getUint32(8, true), keyframe = header.getUint8(12) === 1;
+  const { decoder } = stream;
+  received += data.byteLength;
+  send({ type: "received", number }); // the server skips frames when these come late
+  if (view.cut || decoder?.state !== "configured") { stream.waitForKeyframe = true; return; }
+  if (decoder.decodeQueueSize > MAX_DECODE_QUEUE) stream.waitForKeyframe = true;
+  if (stream.waitForKeyframe && !keyframe) return;
+  stream.waitForKeyframe = false;
+  const timestamp = Math.round(number * 1e6 / stream.video.fps);
+  pending.set(timestamp, { captured, number, arrived });
+  decoder.decode(new EncodedVideoChunk({ type: keyframe ? "key" : "delta", timestamp, data: new Uint8Array(data, FRAME_HEADER_BYTES) }));
+}
+
+function nextQuality() {
+  const names = stream.videos;
+  if (names.length) send({ type: "play", name: names[(names.indexOf(stream.video.name) + 1) % names.length] });
+}
+
+// Measurements ------------------------------------------------------------------
+
+const statistics = {
+  drawn: [], displayed: 0, since: performance.now(), last: null, lastDrawnAt: -Infinity, text: [],
+  reset() { Object.assign(this, { drawn: [], displayed: 0, since: performance.now(), last: null }); received = 0; },
+  add({ captured, number, arrived, decoded }) {
+    const now = performance.now(), offset = stream.clockOffset ?? NaN;
+    this.drawn.push({ latency: now - (captured - offset), network: arrived - (captured - offset), decode: decoded - arrived,
+                      wait: now - decoded, gap: this.last ? now - this.lastDrawnAt : 0, missing: this.last ? number - this.last.number - 1 : 0 });
+    [this.last, this.lastDrawnAt] = [{ number }, now];
+  },
+  report() {
+    const seconds = (performance.now() - this.since) / 1000;
+    if (!stream.video || seconds < 0.5) return;
+    const column = (name) => this.drawn.map((row) => row[name]).sort((a, b) => a - b);
+    const quantile = (name, q) => { const v = column(name); return v.length ? Math.round(v[Math.min(v.length - 1, Math.floor(q * v.length))]) : null; };
+    const stats = {
+      type: "stats", video: stream.video.name, vr: Boolean(session),
+      drawn_fps: Math.round(this.drawn.length / seconds), display_fps: Math.round(this.displayed / seconds),
+      latency_p50_ms: quantile("latency", 0.5), latency_p95_ms: quantile("latency", 0.95), latency_max_ms: quantile("latency", 1),
+      network_ms: quantile("network", 0.5), decode_ms: quantile("decode", 0.5), wait_ms: quantile("wait", 0.5),
+      missing: this.drawn.reduce((sum, row) => sum + row.missing, 0), longest_gap_ms: quantile("gap", 1),
+    };
+    const { width, height, fps } = stream.video;
+    if (this.drawn.length) problem = null;
+    this.text = [
+      `${width / 2} × ${height} per eye, ${fps} fps, ${(received * 8 / seconds / 1e6).toFixed(1)} Mbit/s`,
+      `latency ${stats.latency_p50_ms} ms (95 %: ${stats.latency_p95_ms}, max ${stats.latency_max_ms})`,
+      `network ${stats.network_ms} + decode ${stats.decode_ms} + wait ${stats.wait_ms} ms`,
+      `drawn ${stats.drawn_fps} of ${fps}, ${stats.missing} missing, display ${stats.display_fps} Hz`,
+    ];
+    if (this.drawn.length) send(stats);
+    const kept = this.last;
+    this.reset();
+    this.last = kept;
+  },
+};
+
+function lines() {
+  const lost = performance.now() - statistics.lastDrawnAt > LOST_AFTER_MS;
+  const title = problem ?? (lost ? "VIDEO LOST" : `${view.stereo ? "Stereo" : "Mono"}, ${WIDTHS[view.width]}° wide`);
+  return [title, ...(lost ? [] : statistics.text)];
+}
+
+// Drawing -----------------------------------------------------------------------
+
+const canvas = element("preview");
+const gl = canvas.getContext("webgl2", { alpha: true, antialias: false });
+const scene = createScene();
+const panel = createPanel();
+
+function createProgram(vertex, fragment, names) {
+  const program = gl.createProgram();
+  for (const [type, source] of [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, fragment]]) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, `#version 300 es\n${source}`);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  gl.linkProgram(program);
+  return { program, ...Object.fromEntries(names.map((name) => [name, gl.getUniformLocation(program, name)])) };
+}
+
+function createTexture() {
+  const texture = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+  for (const [name, value] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]])
+    gl.texParameteri(gl.TEXTURE_2D, name, value);
+  return texture;
+}
+
+// The picture lies infinitely far away and turns with the head only: a camera does not
+// follow the head's position, and the lens distance already gives the depth.
+function createScene() {
+  const texture = createTexture();
+  const program = createProgram(`
+    uniform mat4 projection; uniform mat3 toVideo; out vec3 ray;
+    void main() {
+      vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.;
+      ray = toVideo * vec3((corner.x + projection[2][0]) / projection[0][0], (corner.y + projection[2][1]) / projection[1][1], -1.);
+      gl_Position = vec4(corner, 0., 1.);
+    }`, `
+    precision highp float;
+    uniform sampler2D video; uniform float eye, halfWidth, opacity, halfPixel; uniform bool fisheye;
+    in vec3 ray; out vec4 colour;
+    const float PI = 3.14159265;
+    void main() {
+      vec3 d = normalize(ray);
+      float theta = acos(clamp(-d.z, -1., 1.));
+      vec2 uv = fisheye ? .5 + vec2(d.x, -d.y) / max(length(d.xy), 1e-6) * theta / PI
+                        : vec2(atan(d.x, -d.z), -asin(d.y)) / PI + .5;
+      float inside = opacity * (1. - smoothstep(halfWidth - .02, halfWidth, theta));
+      uv.x = (clamp(uv.x, halfPixel, 1. - halfPixel) + eye) / 2.; // never blend with the other eye's half
+      colour = vec4(textureLod(video, uv, 0.).rgb * inside, inside);
+    }`, ["projection", "toVideo", "eye", "halfWidth", "opacity", "halfPixel", "fisheye"]);
+  let hasPicture = false;
+  return {
+    update() {
+      if (!newest) return;
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, newest.frame);
+      newest.frame.close();
+      statistics.add(newest);
+      newest = null;
+      hasPicture = true;
+    },
+    draw(projection, orientation, eye) {
+      if (!hasPicture) return;
+      const age = performance.now() - statistics.lastDrawnAt;
+      const opacity = 1 - Math.min(1, Math.max(0, (age - LOST_AFTER_MS) / FADE_MS)); // an old picture would pass for a live one
+      gl.useProgram(program.program);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniformMatrix4fv(program.projection, false, projection);
+      gl.uniformMatrix3fv(program.toVideo, false, rotationToVideo(orientation));
+      gl.uniform1f(program.eye, view.stereo ? eye : 0);
+      gl.uniform1f(program.halfWidth, WIDTHS[view.width] / 2 * Math.PI / 180);
+      gl.uniform1f(program.opacity, opacity);
+      gl.uniform1f(program.halfPixel, 1 / stream.video.width);
+      gl.uniform1i(program.fisheye, stream.video.projection === "fisheye" ? 1 : 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+  };
+}
+
+function headingOf({ x, y, z, w }) { return Math.atan2(2 * (x * z + w * y), 1 - 2 * (x * x + y * y)); }
+
+// Only the heading is centred: the horizon of the video stays level when the head does not.
+function rotationToVideo({ x, y, z, w }) {
+  const [s, c] = [Math.sin(view.heading), Math.cos(view.heading)];
+  const columns = [[1 - 2 * (y * y + z * z), 2 * (x * y + w * z), 2 * (x * z - w * y)],
+                   [2 * (x * y - w * z), 1 - 2 * (x * x + z * z), 2 * (y * z + w * x)],
+                   [2 * (x * z + w * y), 2 * (y * z - w * x), 1 - 2 * (x * x + y * y)]];
+  return new Float32Array(columns.flatMap(([a, b, d]) => [c * a - s * d, b, s * a + c * d]));
+}
+
+function createPanel() {
+  const [WIDTH, HEIGHT, METRES] = [1024, 360, 0.8];
+  const text = Object.assign(document.createElement("canvas"), { width: WIDTH, height: HEIGHT });
+  const context = text.getContext("2d"), texture = createTexture();
+  const program = createProgram(`
+    uniform mat4 projection, view, model; out vec2 uv;
+    void main() {
+      vec2 corner = vec2(gl_VertexID & 1, gl_VertexID >> 1) - .5;
+      uv = vec2(corner.x + .5, .5 - corner.y); gl_Position = projection * view * model * vec4(corner, 0., 1.);
+    }`, `
+    precision mediump float; uniform sampler2D text; in vec2 uv; out vec4 colour; void main() { colour = texture(text, uv); }`,
+    ["projection", "view", "model"]);
+  let shown = null, model = null;
+  return {
+    write(content) {
+      if (content.join("\n") === shown) return;
+      shown = content.join("\n");
+      context.clearRect(0, 0, WIDTH, HEIGHT);
+      context.fillStyle = "rgba(15, 18, 23, .8)"; context.fillRect(0, 0, WIDTH, HEIGHT);
+      context.fillStyle = "#fff"; context.textAlign = "center"; context.textBaseline = "middle";
+      content.forEach((line, i) => {
+        context.font = i ? "38px system-ui, sans-serif" : "bold 50px system-ui, sans-serif";
+        context.fillText(line, WIDTH / 2, i ? 80 + i * 56 : 55, WIDTH - 40);
+      });
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, text);
+    },
+    // Below the scene's table and in the video's direction, so that it never covers the chart.
+    place({ x, y, z }) {
+      const [s, c] = [Math.sin(view.heading), Math.cos(view.heading)], height = METRES * HEIGHT / WIDTH;
+      model = new Float32Array([c * METRES, 0, -s * METRES, 0, 0, height, 0, 0, s, 0, c, 0, x - 0.9 * s, y - 0.85, z - 0.9 * c, 1]);
+    },
+    draw(eye) {
+      if (!model) return;
+      gl.useProgram(program.program);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.uniformMatrix4fv(program.projection, false, eye.projectionMatrix);
+      gl.uniformMatrix4fv(program.view, false, eye.transform.inverse.matrix);
+      gl.uniformMatrix4fv(program.model, false, model);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    },
+  };
+}
+
+function clear(framebuffer) {
+  gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+  gl.clearColor(0, 0, 0, 0); // transparent = the camera image of the headset
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.BLEND); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+}
+
+function drawPreview() {
+  if (session) return;
+  requestAnimationFrame(drawPreview);
+  scene.update();
+  statistics.displayed++;
+  clear(null);
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  const focal = 1; // 90 degrees high
+  scene.draw(new Float32Array([focal * canvas.height / canvas.width, 0, 0, 0, 0, focal, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0]), { x: 0, y: 0, z: 0, w: 1 }, 0);
+}
+
+// VR ----------------------------------------------------------------------------
+
+let session = null, mode = null;
+const pressed = {};
+
+function onPress(source, button, action) {
+  const down = source.gamepad.buttons[button]?.pressed ?? false, key = `${source.handedness}${button}`;
+  if (down && !pressed[key]) action();
+  pressed[key] = down;
+  return down;
+}
+
+function readButtons() {
+  let cut = false;
+  for (const source of session.inputSources) {
+    if (source.gamepad?.mapping !== "xr-standard" || source.gamepad.buttons.length < 6) continue; // bare hands
+    onPress(source, 0, () => { view.recentre = true; });
+    if (source.handedness === "right") {
+      onPress(source, 4, nextQuality);
+      onPress(source, 5, () => { view.stereo = !view.stereo; });
+    } else {
+      onPress(source, 4, () => { view.width = (view.width + 1) % WIDTHS.length; });
+      cut = onPress(source, 5, () => {});
+    }
+  }
+  view.cut = cut;
+}
+
+async function startVR() {
+  session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
+  session.addEventListener("end", () => { session = null; view.cut = false; view.heading = 0; drawPreview(); });
+  await gl.makeXRCompatible();
+  // The browser's default picture is smaller than the display and would hide the camera's sharpness.
+  const framebufferScaleFactor = XRWebGLLayer.getNativeFramebufferScaleFactor?.(session) ?? 1;
+  const layer = new XRWebGLLayer(session, gl, { framebufferScaleFactor, antialias: false });
+  if (layer.fixedFoveation != null) layer.fixedFoveation = 0;
+  session.updateRenderState({ baseLayer: layer });
+  // 60 pictures per second move evenly on 120 Hz, not on 90 Hz.
+  if (session.supportedFrameRates?.includes(120)) await session.updateTargetFrameRate(120).catch(() => {});
+  const space = await session.requestReferenceSpace("local-floor");
+  view.recentre = true;
+  statistics.reset();
+  session.requestAnimationFrame(function onXRFrame(_, frame) {
+    frame.session.requestAnimationFrame(onXRFrame);
+    readButtons();
+    scene.update();
+    statistics.displayed++;
+    panel.write(lines());
+    clear(layer.framebuffer);
+    const viewer = frame.getViewerPose(space);
+    if (!viewer) return;
+    if (view.recentre) {
+      view.recentre = false;
+      view.heading = headingOf(viewer.transform.orientation);
+      panel.place(viewer.transform.position);
+    }
+    for (const eye of viewer.views) {
+      const area = layer.getViewport(eye);
+      gl.viewport(area.x, area.y, area.width, area.height);
+      scene.draw(eye.projectionMatrix, eye.transform.orientation, eye.eye === "right" ? 1 : 0);
+      panel.draw(eye);
+    }
+  });
+}
+
+element("quality").onclick = nextQuality;
+element("start").onclick = () => startVR().catch((error) => {
+  problem = `VR did not start: ${error.message}`;
+  if (session) session.end(); else drawPreview();
+});
+setInterval(() => { statistics.report(); element("message").textContent = lines().join("\n"); }, 1000);
+setInterval(ping, 2000);
+
+mode = !navigator.xr ? null
+  : await navigator.xr.isSessionSupported("immersive-ar") ? "immersive-ar"
+  : await navigator.xr.isSessionSupported("immersive-vr") ? "immersive-vr" : null;
+element("start").disabled = !mode;
+if ("VideoDecoder" in window) { connect(); drawPreview(); }
+else element("message").textContent = "This browser has no WebCodecs video decoder.";
+</script>
+</html>
