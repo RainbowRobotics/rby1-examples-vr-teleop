@@ -349,6 +349,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     torso_reset = False
     right_reset = False
     left_reset = False
+    # Hands whose target is relative to the chest, so that they travel with the torso.
+    hands_on_chest = set()
     last_command_time = 0.0
     while True:
         now = time.monotonic()
@@ -445,6 +447,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                 SystemContext.vr_state.torso_locked_pose = SystemContext.vr_state.torso_current_pose
                 SystemContext.vr_state.right_hand_locked_pose = SystemContext.vr_state.right_ee_current_pose
                 SystemContext.vr_state.left_hand_locked_pose = SystemContext.vr_state.left_ee_current_pose
+                hands_on_chest.clear()
 
         if "hands" in SystemContext.vr_state.controller_state:
             if "right" in SystemContext.vr_state.controller_state["hands"]:
@@ -509,6 +512,23 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             else:
                 SystemContext.vr_state.is_torso_following = False
 
+        chest_moves_hands = torso_button and SystemContext.vr_state.is_torso_following
+        if SystemContext.vr_state.is_right_following:
+            hands_on_chest.discard("right")
+        elif chest_moves_hands and "right" not in hands_on_chest:
+            SystemContext.vr_state.right_T_torso2hand_locked = (
+                np.linalg.inv(SystemContext.vr_state.torso_current_pose) @ SystemContext.vr_state.right_hand_locked_pose)
+            hands_on_chest.add("right")
+        if SystemContext.vr_state.is_left_following:
+            hands_on_chest.discard("left")
+        elif chest_moves_hands and "left" not in hands_on_chest:
+            SystemContext.vr_state.left_T_torso2hand_locked = (
+                np.linalg.inv(SystemContext.vr_state.torso_current_pose) @ SystemContext.vr_state.left_hand_locked_pose)
+            hands_on_chest.add("left")
+        # The robot resolves these links itself: a base target computed here would run ahead of a torso that lags.
+        right_reference = "link_torso_5" if "right" in hands_on_chest else "base"
+        left_reference = "link_torso_5" if "left" in hands_on_chest else "base"
+
         SystemContext.vr_state.mobile_linear_velocity -= Settings.mobile_linear_damping_gain * SystemContext.vr_state.mobile_linear_velocity
         SystemContext.vr_state.mobile_angular_velocity -= Settings.mobile_angular_damping_gain * SystemContext.vr_state.mobile_angular_velocity
 
@@ -526,6 +546,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
 
                     right_T = SystemContext.vr_state.right_ee_start_pose @ diff_global
                     SystemContext.vr_state.right_hand_locked_pose = right_T
+                elif "right" in hands_on_chest:
+                    right_T = SystemContext.vr_state.right_T_torso2hand_locked
                 else:
                     right_T = SystemContext.vr_state.right_hand_locked_pose
 
@@ -539,6 +561,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
 
                     left_T = SystemContext.vr_state.left_ee_start_pose @ diff_global
                     SystemContext.vr_state.left_hand_locked_pose = left_T
+                elif "left" in hands_on_chest:
+                    left_T = SystemContext.vr_state.left_T_torso2hand_locked
                 else:
                     left_T = SystemContext.vr_state.left_hand_locked_pose
 
@@ -587,9 +611,9 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_reset_reference(right_reset | left_reset | torso_reset)
                     )
                     ctrl_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 10, np.pi * 20)
-                    ctrl_builder.add_target("base", "link_right_arm_6", right_T @ np.linalg.inv(Settings.T_hand_offset),
+                    ctrl_builder.add_target(right_reference, "link_right_arm_6", right_T @ np.linalg.inv(Settings.T_hand_offset),
                                             2, np.pi * 2, 20, np.pi * 80)
-                    ctrl_builder.add_target("base", "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
+                    ctrl_builder.add_target(left_reference, "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
                                             2, np.pi * 2, 20, np.pi * 80)
 
                 else:
@@ -638,10 +662,10 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                         .set_reset_reference(left_reset)
                     )
                     torso_builder.add_target("base", "link_torso_5", torso_T, 1, np.pi * 0.5, 20, np.pi * 40)
-                    right_builder.add_target("base", "link_right_arm_6",
+                    right_builder.add_target(right_reference, "link_right_arm_6",
                                              right_T @ np.linalg.inv(Settings.T_hand_offset),
                                              2, np.pi * 2, 100, np.pi * 80)
-                    left_builder.add_target("base", "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
+                    left_builder.add_target(left_reference, "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
                                             2, np.pi * 2, 100, np.pi * 80)
 
                     ctrl_builder = (

@@ -6,7 +6,7 @@ import pytest
 import zmq
 from scipy.spatial.transform import Rotation
 
-from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, hand, pose, use_fake_gripper
+from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, hand, pose, translation, use_fake_gripper
 
 
 def pitched(degrees):
@@ -84,7 +84,11 @@ def test_both_grips_let_the_torso_follow_head_height_only(session):
     np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
 
 
-def test_y_lets_only_the_torso_follow_the_head(session):
+def on_chest(link):
+    return np.linalg.inv(READY_POSES[TORSO]) @ READY_POSES[link]
+
+
+def test_y_moves_the_torso_and_keeps_the_hands_on_the_chest(session):
     s = session()
     s.begin(pose(0, 1.6, 0))
     before = s.last
@@ -94,12 +98,54 @@ def test_y_lets_only_the_torso_follow_the_head(session):
     s.wait(0.5)
     np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
     for link in (RIGHT_ARM, LEFT_ARM):
-        np.testing.assert_allclose(s.moved(link, before), 0, atol=1e-9)
+        assert s.last.references[link] == TORSO
+        np.testing.assert_allclose(s.last.targets[link], on_chest(link), atol=1e-9)
     s.headset.show(hand(), hand(), pose(0, 1.5, 0))
     s.wait(0.2)
     s.headset.show(hand(), hand(), pose(0, 1.2, 0))
     s.wait(0.5)
     np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
+    # Back to a base target here, the hands would stop before a torso that is still catching up.
+    for link in (RIGHT_ARM, LEFT_ARM):
+        assert s.last.references[link] == TORSO
+        np.testing.assert_allclose(s.last.targets[link], on_chest(link), atol=1e-9)
+
+
+def test_a_grip_takes_the_hand_off_the_chest_from_where_it_is(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.robot.poses = {**READY_POSES, **{
+        link: translation(0, 0, -0.1) @ READY_POSES[link] for link in (TORSO, RIGHT_ARM, LEFT_ARM)}}
+    s.headset.show(hand(grip=1.0), hand(), pose(0, 1.6, 0))
+    s.wait(0.3)
+    assert s.last.references[RIGHT_ARM] == "base"
+    np.testing.assert_allclose(s.last.targets[RIGHT_ARM], s.robot.poses[RIGHT_ARM], atol=1e-9)
+    assert s.last.references[LEFT_ARM] == TORSO
+
+
+def test_both_grips_keep_the_hands_with_the_controllers(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.move(hand(grip=1.0), hand(grip=1.0), pose(0, 1.5, 0))
+    s.wait(0.4)
+    for link in (RIGHT_ARM, LEFT_ARM):
+        assert s.last.references[link] == "base"
+        np.testing.assert_allclose(s.last.targets[link], READY_POSES[link], atol=1e-4)
+
+
+def test_a_new_start_forgets_the_hands_on_the_chest(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.show(hand(secondary=True), hand(), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.begin(pose(0, 1.6, 0))
+    assert set(s.last.references.values()) == {"base"}
 
 
 def test_an_arm_moves_while_y_moves_the_torso(session):
@@ -112,7 +158,9 @@ def test_an_arm_moves_while_y_moves_the_torso(session):
     s.wait(0.5)
     np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.1, 0, 0), atol=1e-3)
-    np.testing.assert_allclose(s.moved(LEFT_ARM, before), 0, atol=1e-9)
+    assert s.last.references[RIGHT_ARM] == "base"
+    assert s.last.references[LEFT_ARM] == TORSO
+    np.testing.assert_allclose(s.last.targets[LEFT_ARM], on_chest(LEFT_ARM), atol=1e-9)
 
 
 def test_y_held_through_a_link_loss_needs_a_new_press(session):

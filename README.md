@@ -48,7 +48,7 @@ More in [docs/webxr.md](docs/webxr.md): headset check, network and firewall, ins
 | Right B | Stop (also during the ready pose) |
 | Right / left grip, held | Move the right / left arm |
 | Both grips, held | Also move the torso with your head |
-| Left Y, held | Move only the torso with your head; the hands stay where they are |
+| Left Y, held | Move only the torso with your head; the hands keep their place relative to the chest and travel with it |
 | Right / left trigger | Close the right / left gripper |
 | Right stick | Drive the mobile base (Model A: forward and backward only) |
 | Left stick, sideways | Turn the mobile base |

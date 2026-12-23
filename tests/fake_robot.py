@@ -76,6 +76,7 @@ class SentCommand:
     body_hold: float
     head: list | None
     targets: dict
+    references: dict
     resets: dict
     joint_limits: dict
 
@@ -88,17 +89,18 @@ class SentCommand:
         body = component.child("set_body_command")
         parts = [body.child(n) for n in ("set_torso_command", "set_right_arm_command", "set_left_arm_command")]
         parts = [p for p in parts if p is not None] or [body]
-        targets, resets, joint_limits = {}, {}, {}
+        targets, references, resets, joint_limits = {}, {}, {}, {}
         for part in parts:
             for name, args in part.calls:
                 if name == "add_target":
                     targets[args[1]] = np.array(args[2])
+                    references[args[1]] = args[0]
                     resets[args[1]] = part.child("set_reset_reference")
                 elif name == "add_joint_limit":
                     joint_limits[args[0]] = args[1:]
         hold = lambda b: b.child("set_command_header").child("set_control_hold_time")
         return cls(time.monotonic(), np.array(linear), float(angular), hold(mobility), hold(parts[0]),
-                   head.child("set_position") if head else None, targets, resets, joint_limits)
+                   head.child("set_position") if head else None, targets, references, resets, joint_limits)
 
 
 class FakeDynamics:
