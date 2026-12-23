@@ -37,6 +37,8 @@ READY_POSES = {
     TORSO: translation(0.0, 0.0, 1.1),
     RIGHT_ARM: translation(0.4, -0.2, 0.9),
     LEFT_ARM: translation(0.4, 0.2, 0.9),
+    "link_right_arm_0": translation(0.0, -0.2, 1.3),
+    "link_left_arm_0": translation(0.0, 0.2, 1.3),
 }
 
 
@@ -95,7 +97,8 @@ class SentCommand:
                 if name == "add_target":
                     targets[args[1]] = np.array(args[2])
                     references[args[1]] = args[0]
-                    resets[args[1]] = part.child("set_reset_reference")
+                    impedance = isinstance(part.real, rby.CartesianImpedanceControlCommandBuilder)
+                    resets[args[1]] = part.child("set_reset_reference") if impedance else None
                 elif name == "add_joint_limit":
                     joint_limits[args[0]] = args[1:]
         hold = lambda b: b.child("set_command_header").child("set_control_hold_time")
@@ -355,7 +358,8 @@ class Session:
         sdk.create_robot = lambda *a: self.robot
 
         def sleep(seconds):
-            if self.stopping:
+            # A second session in the same test replaces this function, so the first one is known by its thread.
+            if self.stopping or getattr(threading.current_thread(), "stopping", False):
                 raise SystemExit
             time.sleep(seconds)
 
@@ -375,7 +379,7 @@ class Session:
                 self.failures["main"] = repr(error)
 
     def close(self):
-        self.stopping = True
+        self.stopping = self.thread.stopping = True
         self.headset.closed = True
         self.thread.join(3)
 
