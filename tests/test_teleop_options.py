@@ -156,3 +156,36 @@ def test_command_line_defaults(arguments, expected):
 def test_command_line_errors(arguments):
     with pytest.raises(SystemExit):
         teleop.parse_args(arguments)
+
+
+def test_position_control_sends_the_same_targets_without_impedance(session):
+    s = session(cartesian_position=True)
+    s.begin(pose(0, 1.6, 0))
+    before = s.last
+    assert set(before.resets.values()) == {None}
+    s.headset.show(hand(grip=1.0), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.move(hand(pose(0, 0, -0.1), grip=1.0), hand(secondary=True), pose(0, 1.5, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (-0.1, 0, 0), atol=1e-3)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
+    assert s.last.references == {TORSO: "base", RIGHT_ARM: "base", LEFT_ARM: TORSO}
+
+
+def test_position_control_keeps_the_hand_within_reach(session):
+    s = session(cartesian_position=True)  # the fake arm is stretched in the ready pose
+    s.begin()
+    shoulder = s.robot.poses["link_right_arm_0"][:3, 3]
+    reach = np.linalg.norm(s.last.targets[RIGHT_ARM][:3, 3] - shoulder)
+    s.headset.show(hand(grip=1.0), hand())
+    s.wait(0.3)
+    s.headset.move(hand(pose(0, 0, 0.4), grip=1.0), hand())
+    s.wait(0.5)
+    target = s.last.targets[RIGHT_ARM][:3, 3]
+    assert np.linalg.norm(target - shoulder) == pytest.approx(reach, abs=1e-6)
+    np.testing.assert_allclose(np.cross(target - shoulder, (0.8, 0, -0.4)), 0, atol=1e-3)
+
+
+def test_position_control_excludes_whole_body():
+    with pytest.raises(SystemExit):
+        teleop.parse_args(["--webxr", "--cartesian_position", "--whole_body"])

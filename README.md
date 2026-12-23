@@ -73,6 +73,7 @@ The robot's head looks at the midpoint between its hands; it does not follow the
 | `--whole_body` | One optimisation for torso and arms together |
 | `--dry_run` | Read the robot, but never power or move it |
 | `--disable` | Parts that must not follow the controllers, for example `--disable torso,base`. The ready pose still moves torso, arms and head |
+| `--cartesian_position` | Controls torso and arms by position instead of impedance. More exact, but they do not give way to a contact: the motors push with all the force they have. Not with `--whole_body` |
 | `--torso_all_directions` | The torso follows the head forward, backward and sideways too, not only up and down. It stops 0.3 m forward, 0.2 m backward and 0.2 m sideways of the base center, before the robot could tip over |
 | `--base_speed` | Base speed in m/s at full stick (default: 0.7, with `--webxr` 0.3; at most 0.7) |
 | `--standard_mode` | Keep the control manager's joint limit checks on |

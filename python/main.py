@@ -58,6 +58,10 @@ class Settings:
     torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
     torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
 
+    # A Cartesian position command takes no joint limits, and the robot stops with a "Singularity" fault
+    # when an elbow gets straighter than this (rad).
+    stretched_elbow: float = -0.6
+
 
 class SystemContext:
     robot_model: Union[rby.Model_A, rby.Model_M] = None
@@ -146,7 +150,8 @@ def start_webxr_bridge(args: argparse.Namespace) -> subprocess.Popen:
     return subprocess.Popen(command, stdin=subprocess.PIPE)
 
 
-def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool) -> bool:
+def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool,
+                       cartesian_position: bool = False) -> bool:
     """Returns False when the operator stopped the motion or the headset link was lost."""
     if robot.get_control_manager_state().control_state != rby.ControlManagerState.ControlState.Idle:
         robot.cancel_control()
@@ -164,17 +169,18 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
         [0.0, 45.0, -80.0, 45.0, 0.0, 0.0] +
         [0.0, -15.0, 0.0, -120.0, 0.0, 30.0, 0.0] +
         [0.0, 15.0, 0.0, -120.0, 0.0, 30.0, 0.0])
-    cbc = (
-        rby.ComponentBasedCommandBuilder()
-        .set_body_command(
+    if cartesian_position:
+        body_command = rby.JointPositionCommandBuilder()
+    else:
+        body_command = (
             rby.JointImpedanceControlCommandBuilder()
-            .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
-            .set_position(ready_pose)
             .set_stiffness([500.] * 6 + [60] * 7 + [60] * 7)
             .set_torque_limit([600] * 6 + [30] * 7 + [30] * 7)
-            .set_minimum_time(2)
         )
-    )
+    body_command.set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(1))
+    body_command.set_position(ready_pose)
+    body_command.set_minimum_time(2)
+    cbc = rby.ComponentBasedCommandBuilder().set_body_command(body_command)
     if not no_head:
         cbc.set_head_command(
             rby.JointPositionCommandBuilder()
@@ -190,7 +196,7 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
 
 
 def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, no_head: bool,
-                           start_pressed: bool, stop_pressed: bool):
+                           start_pressed: bool, stop_pressed: bool, cartesian_position: bool = False):
     if stop_pressed:
         logging.info("Right B button pressed. Stopping.")
         SystemContext.vr_state.is_stopped = True
@@ -203,7 +209,7 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRI
             sys.exit("The robot was powered off or stopped by a fault. Start this program again.")
         logging.info("Right A button pressed. Moving robot to ready pose.")
         vr_input.set_status(state="ready_pose")
-        if move_to_ready_pose(robot, vr_input, no_head):
+        if move_to_ready_pose(robot, vr_input, no_head, cartesian_position):
             SystemContext.vr_state.is_initialized = True
             SystemContext.vr_state.is_stopped = False
         else:
@@ -215,6 +221,28 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRI
         return True
 
     return False
+
+
+def cartesian_position_command(reference: str, link: str, target: np.ndarray, linear_velocity: float,
+                               angular_velocity: float) -> rby.CartesianCommandBuilder:
+    return (
+        rby.CartesianCommandBuilder()
+        .set_command_header(rby.CommandHeaderBuilder().set_control_hold_time(Settings.dt * 10))
+        .set_minimum_time(Settings.dt * 1.02)
+        .set_stop_position_tracking_error(0)
+        .set_stop_orientation_tracking_error(0)
+        .set_stop_joint_position_tracking_error(0)
+        .add_target(reference, link, target, linear_velocity, angular_velocity, 1.0)
+    )
+
+
+def within_reach(target: np.ndarray, shoulder: np.ndarray, reach: float) -> np.ndarray:
+    """Pulls a hand target that the arm is too short for back towards the shoulder."""
+    limited = target.copy()
+    distance = np.linalg.norm(target[:3, 3] - shoulder)
+    if distance > reach:
+        limited[:3, 3] = shoulder + (target[:3, 3] - shoulder) * reach / distance
+    return limited
 
 
 def pose_to_se3(position, rotation_quat):
@@ -333,9 +361,11 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     pub_thread.start()
 
     dyn_robot = robot.get_dynamics()
-    dyn_state = dyn_robot.make_state(["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6"],
+    dyn_state = dyn_robot.make_state(["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6",
+                                      "link_right_arm_0", "link_left_arm_0"],
                                      SystemContext.robot_model.robot_joint_names)
     base_link_idx, link_torso_5_idx, link_right_arm_6_idx, link_left_arm_6_idx = 0, 1, 2, 3
+    link_right_arm_0_idx, link_left_arm_0_idx = 4, 5
     model_limits = dict(zip(SystemContext.robot_model.robot_joint_names,
                             zip(dyn_robot.get_limit_q_lower(dyn_state), dyn_robot.get_limit_q_upper(dyn_state))))
 
@@ -343,6 +373,14 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         # A limit in a command replaces the robot's own, so a wider one would drive the joint past it.
         model_lower, model_upper = model_limits[name]
         return name, max(lower, float(model_lower)), min(upper, float(model_upper))
+
+    # The shoulder and wrist axes each meet in one point, so right_arm_3 alone sets the distance between them.
+    stretched = np.zeros(len(SystemContext.robot_model.robot_joint_names))
+    stretched[SystemContext.robot_model.robot_joint_names.index("right_arm_3")] = Settings.stretched_elbow
+    dyn_state.set_q(stretched)
+    dyn_robot.compute_forward_kinematics(dyn_state)
+    reach = np.linalg.norm(
+        dyn_robot.compute_transformation(dyn_state, link_right_arm_0_idx, link_right_arm_6_idx)[:3, 3])
 
     next_time = time.monotonic()
     stream = None
@@ -385,7 +423,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         if SystemContext.vr_state.joint_positions.size == 0:
             continue
 
-        if handle_vr_button_event(robot, vr_input, args.no_head, operator.start_pressed, operator.stop_pressed):
+        if handle_vr_button_event(robot, vr_input, args.no_head, operator.start_pressed, operator.stop_pressed,
+                                  args.cartesian_position):
             if stream is not None:
                 stream.cancel()
                 stream = None
@@ -616,6 +655,27 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                     ctrl_builder.add_target(left_reference, "link_left_arm_6", left_T @ np.linalg.inv(Settings.T_hand_offset),
                                             2, np.pi * 2, 20, np.pi * 80)
 
+                elif args.cartesian_position:
+                    right_shoulder = dyn_robot.compute_transformation(
+                        dyn_state, link_torso_5_idx if "right" in hands_on_chest else base_link_idx,
+                        link_right_arm_0_idx)[:3, 3]
+                    left_shoulder = dyn_robot.compute_transformation(
+                        dyn_state, link_torso_5_idx if "left" in hands_on_chest else base_link_idx,
+                        link_left_arm_0_idx)[:3, 3]
+                    ctrl_builder = (
+                        rby.BodyComponentBasedCommandBuilder()
+                        .set_torso_command(
+                            cartesian_position_command("base", "link_torso_5", torso_T, 1, np.pi * 0.5))
+                        .set_right_arm_command(cartesian_position_command(
+                            right_reference, "link_right_arm_6",
+                            within_reach(right_T @ np.linalg.inv(Settings.T_hand_offset), right_shoulder, reach),
+                            2, np.pi * 2))
+                        .set_left_arm_command(cartesian_position_command(
+                            left_reference, "link_left_arm_6",
+                            within_reach(left_T @ np.linalg.inv(Settings.T_hand_offset), left_shoulder, reach),
+                            2, np.pi * 2))
+                    )
+
                 else:
                     torso_builder = (
                         rby.CartesianImpedanceControlCommandBuilder()
@@ -782,6 +842,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--whole_body", action="store_true",
         help="Use a whole-body optimization formulation (single control for all joints)"
     )
+    parser.add_argument(
+        "--cartesian_position", action="store_true",
+        help="Control torso and arms by position instead of impedance: more exact, but they do not give way to a contact"
+    )
 
     parser.add_argument(
         "--dry_run", action="store_true",
@@ -815,6 +879,8 @@ def parse_args(arguments=None) -> argparse.Namespace:
         args.local_ip = args.meta_quest_ip = "127.0.0.1"
     elif not (args.local_ip and args.meta_quest_ip):
         parser.error("--local_ip and --meta_quest_ip are required without --webxr")
+    if args.cartesian_position and args.whole_body:
+        parser.error("--cartesian_position cannot be combined with --whole_body")
     if args.base_speed is None:
         args.base_speed = Settings.webxr_base_speed if args.webxr else Settings.mobile_full_speed
     if "base" in args.disable:
