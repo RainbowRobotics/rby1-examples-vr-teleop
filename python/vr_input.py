@@ -42,7 +42,8 @@ class OperatorInput:
 
     state: dict = field(default_factory=lambda: {"hands": {}})
     interrupted: bool = True
-    # Followers ("right", "left", "head") that were released since the previous tick.
+    # Followers that were released since the previous tick: "right" and "left" by their grips,
+    # "torso" by the left Y button, "head" when its pose is missing.
     released: frozenset = frozenset()
     start_pressed: bool = False
     stop_pressed: bool = False
@@ -249,10 +250,12 @@ class VRInput:
         self._arm_release_gate()
         self._start_pressed_at = None
         self._release("right", "left", "head")
+        self._released.add("torso")
 
     def _arm_release_gate(self):
         self._held_since_interruption = {
             (side, control) for side in ("right", "left") for control in ("primary", "grip", "stick")}
+        self._held_since_interruption.add(("left", "secondary"))
 
     def _release(self, *names):
         for name in names:
@@ -290,6 +293,10 @@ class VRInput:
 
     def _update_state(self, hands, head, timestamp):
         state = {"hands": {}}
+        torso_button = "left" in hands and hands["left"][1]["secondaryButton"]
+        torso_button = not self._is_blocked("left", "secondary", torso_button) and torso_button
+        if not torso_button:
+            self._released.add("torso")
         for side in ("right", "left"):
             pose, buttons, tracked = hands.get(side, (None, None, False))
             if pose is None or not tracked:
@@ -318,6 +325,8 @@ class VRInput:
                 continue
             state["hands"][side] = {**self._filters[side].update(*pose),
                                     "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick}}
+        if "left" in state["hands"]:
+            state["hands"]["left"]["buttons"]["secondaryButton"] = torso_button
         if head is None:
             self._release("head")
         else:

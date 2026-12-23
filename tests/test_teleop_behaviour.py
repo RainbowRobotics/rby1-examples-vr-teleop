@@ -84,6 +84,58 @@ def test_both_grips_let_the_torso_follow_head_height_only(session):
     np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
 
 
+def test_y_lets_only_the_torso_follow_the_head(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    before = s.last
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.move(hand(pose(0, 0, 0.1)), hand(pose(0, 0, 0.1), secondary=True), pose(0, 1.5, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
+    for link in (RIGHT_ARM, LEFT_ARM):
+        np.testing.assert_allclose(s.moved(link, before), 0, atol=1e-9)
+    s.headset.show(hand(), hand(), pose(0, 1.5, 0))
+    s.wait(0.2)
+    s.headset.show(hand(), hand(), pose(0, 1.2, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
+
+
+def test_an_arm_moves_while_y_moves_the_torso(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    before = s.last
+    s.headset.show(hand(grip=1.0), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.move(hand(pose(0, 0, 0.1), grip=1.0), hand(secondary=True), pose(0, 1.5, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.1), atol=1e-4)
+    np.testing.assert_allclose(s.moved(RIGHT_ARM, before), (0.1, 0, 0), atol=1e-3)
+    np.testing.assert_allclose(s.moved(LEFT_ARM, before), 0, atol=1e-9)
+
+
+def test_y_held_through_a_link_loss_needs_a_new_press(session):
+    s = session()
+    s.begin(pose(0, 1.6, 0))
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.6, 0))
+    s.wait(0.3)
+    s.headset.streaming = False
+    s.wait(0.5)
+    s.headset.streaming = True
+    before = s.last
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.4, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), 0, atol=1e-9)
+    s.headset.show(hand(), hand(), pose(0, 1.4, 0))
+    s.wait(0.2)
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.4, 0))
+    s.wait(0.3)
+    s.headset.show(hand(), hand(secondary=True), pose(0, 1.35, 0))
+    s.wait(0.5)
+    np.testing.assert_allclose(s.moved(TORSO, before), (0, 0, -0.05), atol=1e-4)
+
+
 def test_a_new_grip_resets_the_reference_once(session):
     s = session()
     s.begin()

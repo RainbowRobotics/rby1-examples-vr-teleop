@@ -367,7 +367,10 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         SystemContext.vr_state.controller_state = operator.state
         SystemContext.vr_state.is_right_following &= "right" not in operator.released
         SystemContext.vr_state.is_left_following &= "left" not in operator.released
-        SystemContext.vr_state.is_torso_following &= not operator.released
+        torso_button = operator.state["hands"].get("left", {}).get("buttons", {}).get("secondaryButton", False)
+        # Open grips do not matter while the button alone makes the torso follow.
+        torso_released = operator.released & ({"head", "torso"} if torso_button else {"head", "right", "left"})
+        SystemContext.vr_state.is_torso_following &= not torso_released
         if operator.interrupted:
             SystemContext.vr_state.mobile_linear_velocity = np.array([0.0, 0.0])
             SystemContext.vr_state.mobile_angular_velocity = 0.0
@@ -494,8 +497,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                     head_controller["position"],
                     head_controller["rotation"]) @ T_conv
 
-                following = (SystemContext.vr_state.is_right_following and SystemContext.vr_state.is_left_following
-                             and "torso" not in args.disable)
+                both_grips = SystemContext.vr_state.is_right_following and SystemContext.vr_state.is_left_following
+                following = (both_grips or torso_button) and "torso" not in args.disable
                 if SystemContext.vr_state.is_torso_following and not following:
                     SystemContext.vr_state.is_torso_following = False
                 if not SystemContext.vr_state.is_torso_following and following:
