@@ -50,7 +50,8 @@ def measured_state() -> RobotState:
 
 
 def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run: bool = False,
-                 standard_mode: bool = False, state_rate_hz: float = 1 / Settings.dt):
+                 standard_mode: bool = False, state_rate_hz: float = 1 / Settings.dt,
+                 check_robot: Callable = lambda robot: None):
     logging.info(f"Attempting to connect to RB-Y1... (Address: {address}, Model: {model})")
     robot = rby.create_robot(address, model)
     if dry_run:
@@ -61,6 +62,7 @@ def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run:
         logging.critical("Failed to connect to RB-Y1. Exiting program.")
         exit(1)
     logging.info("Successfully connected to RB-Y1.")
+    check_robot(robot)
 
     servo_pattern = "^(?!head_).*" if no_head else ".*"
     if not robot.is_power_on(".*"):
@@ -114,6 +116,8 @@ def start_webxr_bridge(args: argparse.Namespace) -> subprocess.Popen:
         command.append("--no_pin")
     if args.keep_pin:
         command.append("--keep_pin")
+    if args.body_tracking:
+        command.append("--body")
     # The bridge stops when this pipe closes, however this program ends.
     return subprocess.Popen(command, stdin=subprocess.PIPE)
 
@@ -245,7 +249,14 @@ def wait_for_operator(vr_input: VRInput, bridge: subprocess.Popen):
 
 
 def select_control_mode(args: argparse.Namespace) -> type[ControlMode]:
+    if args.body_tracking:
+        from body_control import BodyControl  # nothing of it runs without the option
+        return BodyControl
     return GripControl
+
+
+def note_of(mode: ControlMode) -> dict:
+    return {"note": mode.note} if mode.note else {}
 
 
 def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Popen, None] = None):
@@ -259,6 +270,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     logging.info(f"Use Head             : {'No' if args.no_head else 'Yes'}")
     logging.info(f"Disabled Parts       : {', '.join(sorted(args.disable)) or 'None'}")
     logging.info(f"Base Speed           : {args.base_speed} m/s")
+    if args.body_tracking:
+        logging.info(f"Body Tracking        : torso leans up to {args.torso_max_pitch} deg")
     if args.dry_run:
         logging.info("Dry Run              : the robot is only read, never powered or moved")
 
@@ -269,7 +282,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         wait_for_operator(vr_input, bridge)
     mode_class = select_control_mode(args)
     robot = connect_rby1(args.rby1, args.rby1_model, args.no_head, args.dry_run, args.standard_mode,
-                         mode_class.state_rate_hz)
+                         mode_class.state_rate_hz, mode_class.check_robot)
 
     def power_off():
         logging.warning("Left X button pressed. Shutting down power.")
@@ -298,8 +311,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     pub_thread = threading.Thread(target=publish_gv, args=(socket,), daemon=True)
     pub_thread.start()
 
-    mode = mode_class(rby, args, robot.get_dynamics(), SystemContext.robot_model.robot_joint_names,
-                      SystemContext.vr_state)
+    mode = mode_class.create(rby, args, robot, SystemContext.robot_model.robot_joint_names, SystemContext.vr_state)
     if args.dry_run:
         robot.describe_targets = mode.describe_targets
 
@@ -348,6 +360,9 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         operator = read_operator()
         if operator.stop_pressed or operator.interrupted:
             raise StartCancelled
+        # The loop below, which normally does this, stands still.
+        moved = vr_input.status.get("state") == "ready_pose"
+        vr_input.set_status(state="ready_pose" if moved else "press_a", dry_run=args.dry_run, **note_of(mode))
         return operator
 
     while True:
@@ -369,7 +384,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             else "press_a",
             right=SystemContext.vr_state.is_right_following, left=SystemContext.vr_state.is_left_following,
             torso=SystemContext.vr_state.is_torso_following, dry_run=args.dry_run,
-            **({"note": mode.note} if mode.note else {}))
+            **note_of(mode))
 
         state = measured_state()
         if not SystemContext.vr_state.is_initialized:
@@ -411,7 +426,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             mode.stopped()
 
 
-TELEOPERATED_PARTS = {"right_arm", "left_arm", "torso", "base"}
+BODY_TRACKING_PARTS = {"head", "body_drive", "elbow"}
+TELEOPERATED_PARTS = {"right_arm", "left_arm", "torso", "base"} | BODY_TRACKING_PARTS
 
 
 def parse_parts(text: str) -> set:
@@ -426,6 +442,13 @@ def parse_base_speed(text: str) -> float:
     if not 0.0 <= speed <= Settings.mobile_full_speed:
         raise argparse.ArgumentTypeError(f"must be between 0 and {Settings.mobile_full_speed} m/s")
     return speed
+
+
+def parse_torso_pitch(text: str) -> float:
+    pitch = float(text)
+    if not 0.0 < pitch <= Settings.torso_pitch_limit_deg:
+        raise argparse.ArgumentTypeError(f"must be above 0 and at most {Settings.torso_pitch_limit_deg} degrees")
+    return pitch
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -494,7 +517,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--disable", type=parse_parts, default=set(), metavar="PARTS",
-        help="Comma-separated parts that must not follow the operator: right_arm, left_arm, torso, base"
+        help="Comma-separated parts that must not follow the operator: right_arm, left_arm, torso, base; "
+             "with --body_tracking also head, body_drive, elbow"
+    )
+    parser.add_argument(
+        "--body_tracking", action="store_true",
+        help="With --webxr on a Quest 3 or 3S: the arms, torso, elbows and head follow the operator's body, and a "
+             "click of the left stick lets the base follow the operator's steps. Stretch both arms forward and press "
+             "right A"
+    )
+    parser.add_argument(
+        "--torso_max_pitch", type=parse_torso_pitch, default=25.0, metavar="DEGREES",
+        help="With --body_tracking: how far the torso may lean forward, measured from upright (default: 25)"
     )
     parser.add_argument(
         "--torso_all_directions", action="store_true",
@@ -513,6 +547,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def check_body_tracking_options(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    if not args.webxr:
+        parser.error("--body_tracking needs --webxr")
+    for option in ("whole_body", "cartesian_position", "torso_all_directions"):
+        if getattr(args, option):
+            parser.error(f"--body_tracking cannot be combined with --{option}")
+    if args.rby1_model.lower() not in ("a", "m"):
+        parser.error("--body_tracking supports the models a and m")
+
+
 def parse_args(arguments=None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(arguments)
@@ -522,6 +566,10 @@ def parse_args(arguments=None) -> argparse.Namespace:
         parser.error("--local_ip and --meta_quest_ip are required without --webxr")
     if args.cartesian_position and args.whole_body:
         parser.error("--cartesian_position cannot be combined with --whole_body")
+    if args.body_tracking:
+        check_body_tracking_options(parser, args)
+    elif args.disable & BODY_TRACKING_PARTS:
+        parser.error(f"--disable {', '.join(sorted(args.disable & BODY_TRACKING_PARTS))} needs --body_tracking")
     if args.base_speed is None:
         args.base_speed = Settings.webxr_base_speed if args.webxr else Settings.mobile_full_speed
     if "base" in args.disable:

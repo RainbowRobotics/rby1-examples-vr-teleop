@@ -34,6 +34,9 @@ class Settings:
     torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
     torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
 
+    # Highest --torso_max_pitch: nobody has tried the robot beyond it.
+    torso_pitch_limit_deg: float = 45.0
+
     # A Cartesian position command takes no joint limits, and the robot stops with a "Singularity" fault
     # when an elbow gets straighter than this (rad).
     stretched_elbow: float = -0.6

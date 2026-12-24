@@ -378,8 +378,8 @@ def parse_args(arguments=None):
     parser.add_argument("--keep_pin", action="store_true", help="use the same PIN every time (~/.rby1_webxr/pin)")
     parser.add_argument("--check", action="store_true", help="report headset, network and pose; no robot needed")
     parser.add_argument("--body", action="store_true",
-                        help="ask the headset for body tracking. For now only useful with --check, which then measures "
-                             "its quality; main.py will use it later")
+                        help="ask the headset for body tracking, for main.py --body_tracking; with --check it measures "
+                             "the quality of the tracking")
     parser.add_argument("--session", choices=["ar", "vr"],
                         help="WebXR session type, to compare them with --check (default: ar if the headset has it)")
     parser.add_argument("--high_fidelity_flag", choices=["on", "off"],

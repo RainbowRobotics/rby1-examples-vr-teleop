@@ -1,0 +1,528 @@
+"""Teleoperation with the operator's tracked body, for --body_tracking.
+
+The teleoperation core in rby1_xr_teleop/ is a pinned copy and turns the operator's motion into targets. This adapter
+gives it the input it expects and adds the rules of this program: nothing moves again after a loss without a new
+squeeze, a part that does not follow keeps the target that was sent last, and right B never depends on the core.
+"""
+import argparse
+import logging
+import math
+import re
+import sys
+import time
+from typing import Optional
+
+import numpy as np
+
+from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
+from body_input import SIDES, BodyGuard, body_pose, body_state, controller_state, head_state
+from command_feedback import finished_parts
+from control_mode import ControlMode, RobotState, StartCancelled
+from elbow_hint import ElbowHint
+from grip_control import T_conv, pose_to_se3
+from rby1_xr_teleop.core import XrTeleopCore
+from rby1_xr_teleop.settings import XrTeleopSettings
+from rby1_xr_teleop.state import RobotInfo
+from rby1_xr_teleop.state import RobotState as CoreState
+from rby1_xr_teleop.xr_frame import ControllerState, XRFrame
+from settings import Settings
+from vr_control_state import VRControlState
+from vr_input import GRIP_PRESSED, STICK_RELEASED, OperatorInput
+
+CALIBRATION_S = 0.6  # the core takes the arm length from the last 0.5 s before right A
+TAKE_OVER_TIMEOUT_S = 2.0  # for a fresh state and a visible body after the ready pose
+ARM_GRACE_S = 1.0  # how long an arm goes on without the shoulder it is measured from
+MAX_STATE_AGE_S = 0.2
+MAX_COMMAND_STEP_S = 0.1  # a late command must not make up for the time it missed
+REACHABILITY_CHECK_S = 0.5
+WARNING_PERIOD_S = 1.0
+BASE_BRAKES_S = 0.5  # the robot limits the acceleration, so the base moves on after the last velocity
+BASE_TURN_PER_SPEED = 2.0  # rad/s of turning for each m/s of --base_speed, as in the core's defaults
+
+STRETCH_ARMS = "Stretch both arms straight forward, then press A"
+KEEP_ARMS_STRETCHED = "Keep both arms stretched forward"
+NO_ARM_LENGTH = "Arm length not measured. " + STRETCH_ARMS
+NO_BODY = "The headset does not see your body. Face forward, then press A"
+NO_START = "The robot did not start following. " + STRETCH_ARMS
+SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
+BODY_LOST = "Body lost. Release the grips, then squeeze again"
+GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
+STATE_IS_OLD = "No new data from the robot. The base stops"
+TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
+
+# Links of the dynamics state, by their index.
+LINKS = ["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6", "link_right_arm_0", "link_left_arm_0"]
+BASE, TORSO = 0, 1
+HAND, SHOULDER = {"right": 2, "left": 3}, {"right": 4, "left": 5}
+
+
+def arm_version(robot_version: str) -> str:
+    """The core knows two arms and silently takes 1.3 for a version that it does not know."""
+    version = re.fullmatch(r"v?1\.([0-3])(\.\d+)?", robot_version.strip().lower())
+    if version is None:
+        raise ValueError(f"--body_tracking supports the robot versions 1.0 to 1.3, not {robot_version!r}")
+    return "1.3" if version[1] == "3" else "1.2"
+
+
+def core_settings(args: argparse.Namespace) -> XrTeleopSettings:
+    drives = args.base_speed > 0
+    speed = args.base_speed if drives else 1.0  # the core refuses 0, also for a base that is not used
+    everywhere = {"torso_pos_min": [-10.0] * 3, "torso_pos_max": [10.0] * 3,
+                  "torso_rpy_min_deg": [-179.0] * 3, "torso_rpy_max_deg": [179.0] * 3}
+    return XrTeleopSettings(
+        use_torso="torso" not in args.disable, use_right_arm="right_arm" not in args.disable,
+        use_left_arm="left_arm" not in args.disable, use_gripper=False, use_mobile_base=drives,
+        use_head=not args.no_head and "head" not in args.disable,
+        # TargetLimiter limits the torso. A box here would make a torso that starts outside it jump to its edge.
+        **everywhere,
+        torso_engage="always", torso_source="none",  # step() decides in every tick whether the torso follows
+        shoulder_source="body",
+        arm_posture_hint=False,  # elbow_hint.py does this
+        # Taking over the measured pose of a held arm again and again would let a loaded arm sink.
+        resync_position_threshold_m=math.inf, resync_rotation_threshold_deg=math.inf,
+        base_max_linear=speed, base_max_angular=speed * BASE_TURN_PER_SPEED,
+        body_drive_enabled=can_drive_with_body(args),
+        body_drive_max_linear=speed, body_drive_max_angular=speed * BASE_TURN_PER_SPEED)
+
+
+def can_drive_with_body(args: argparse.Namespace) -> bool:
+    """Not with Model A: its origin moves when it turns on the spot, and it cannot step sideways."""
+    return args.rby1_model.lower() == "m" and args.base_speed > 0 and "body_drive" not in args.disable
+
+
+class RobotKinematics:
+    """Where the parts of the robot are."""
+
+    def __init__(self, dyn_robot, joint_names: list):
+        self._dyn_robot, joint_names = dyn_robot, list(joint_names)
+        self._state = dyn_robot.make_state(LINKS, joint_names)
+        self._head = [joint_names.index(f"head_{i}") for i in range(2)]
+        self.joint_positions = np.zeros(len(joint_names))
+        # The shoulder and wrist axes each meet in one point, so right_arm_3 alone sets the distance between them.
+        stretched = np.zeros(len(joint_names))
+        stretched[joint_names.index("right_arm_3")] = Settings.stretched_elbow
+        self.update(stretched)
+        self.reach = np.linalg.norm(self.pose(HAND["right"], SHOULDER["right"])[:3, 3])
+
+    def update(self, joint_positions: np.ndarray) -> None:
+        self.joint_positions = np.array(joint_positions, dtype=float)
+        self._state.set_q(self.joint_positions.copy())
+        self._dyn_robot.compute_forward_kinematics(self._state)
+
+    def pose(self, link: int, reference: int = BASE) -> np.ndarray:
+        return self._dyn_robot.compute_transformation(self._state, reference, link)
+
+    @property
+    def head(self) -> np.ndarray:
+        return self.joint_positions[self._head]
+
+
+class BodyControl(ControlMode):
+    """Grips let the arms go to where the hands are; the chest, head, elbows and steps move the rest."""
+
+    tick_s = 1 / 60  # what the core's filters and its measurement of the arms are made for
+    send_every = 2
+    state_rate_hz = 100.0
+    keeps_pace = True
+
+    def __init__(self, rby, args: argparse.Namespace, dyn_robot, joint_names: list, vr_state: VRControlState,
+                 robot_version: str):
+        """`rby` is the SDK module: passed in, so that the tests can record what is built with it."""
+        self.args, self.vr_state = args, vr_state
+        self.robot = RobotKinematics(dyn_robot, joint_names)
+        self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch))
+        self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names)
+        self.core = XrTeleopCore(core_settings(args), RobotInfo(version=arm_version(robot_version),
+                                                                holonomic=args.rby1_model.lower() != "a"))
+        self.arms = [side for side in SIDES if f"{side}_arm" not in args.disable]
+        self.elbows = {} if "elbow" in args.disable else {
+            side: ElbowHint(dyn_robot, joint_names, side) for side in self.arms}
+        self.body_drive = can_drive_with_body(args)
+        self._base_velocity = np.zeros(3)  # vx, vy, wz
+        self._base_moved_at = -math.inf
+        self.guard = BodyGuard()
+
+        self._new_stream = False
+        self._core_state: Optional[CoreState] = None
+        self._target = None  # the core's TeleopCommand of the last step
+        # What follows the operator now, out of "right", "left" and "torso".
+        self._following = set()
+        # Inputs that count again only after they have been open: "right", "left", "torso".
+        self._locked = set()
+        # Inputs that were open since the last step. A release shorter than a tick must still reach the core.
+        self._opened = set()
+        self._arm_deadline = {}  # arms that go on for a moment without a body, and until when
+        self._gripped_since_start = set()
+        self._sticks_blocked = False
+        self._resets = set()  # collected until the next command, because the core runs faster than the commands
+        self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
+        self._commanded_at = None
+        self._out_of_reach: Optional[str] = None
+        self._reach_checked_at = -math.inf
+        self._stop_reason: Optional[str] = None
+        self._warned_at = {}
+
+    @classmethod
+    def check_robot(cls, robot) -> None:
+        try:
+            arm_version(robot.get_robot_info().robot_model_version)
+        except ValueError as error:
+            sys.exit(str(error))
+
+    @classmethod
+    def create(cls, rby, args, robot, joint_names, vr_state) -> "BodyControl":
+        return cls(rby, args, robot.get_dynamics(), joint_names, vr_state, robot.get_robot_info().robot_model_version)
+
+    # Input ------------------------------------------------------------------------
+
+    def observe(self, operator: OperatorInput) -> None:
+        if self.guard.update(body_pose(operator.body), operator.measured_at, time.monotonic()):
+            self._body_lost()
+        closed = {side for side in SIDES if self._button(operator, side, "grip") > GRIP_PRESSED} - operator.released
+        if self._y_pressed(operator) and "torso" not in operator.released:
+            closed.add("torso")
+        elif self.arms and closed.issuperset(self.arms):
+            closed.add("torso")
+        opened = {"right", "left", "torso"} - closed
+        self._locked -= opened
+        self._opened |= opened
+        for side in opened & self._arm_deadline.keys():
+            del self._arm_deadline[side]
+        self._watch_sticks(operator)
+
+    def _body_lost(self) -> None:
+        self._warn("body", "The body was lost or jumped. Release the grips and squeeze again to continue.")
+        for side in self._following & set(self.arms):
+            self._arm_deadline.setdefault(side, self.guard.last_good + ARM_GRACE_S)
+        for elbow in self.elbows.values():
+            elbow.hold()
+        self._locked.add("torso")
+
+    def _watch_sticks(self, operator: OperatorInput) -> None:
+        """A click tilts the stick too, so both sticks count again only once they have been back in the centre."""
+        sticks = [hand["buttons"]["thumbstickAxis"] for hand in operator.state["hands"].values()]
+        if self._button(operator, "left", "thumbstickButton"):
+            self._sticks_blocked = True
+        elif sticks and np.abs(sticks).max() <= STICK_RELEASED:
+            self._sticks_blocked = False
+
+    @staticmethod
+    def _button(operator: OperatorInput, side: str, name: str):
+        return operator.state["hands"].get(side, {}).get("buttons", {}).get(name, 0)
+
+    @classmethod
+    def _y_pressed(cls, operator: OperatorInput) -> bool:
+        return bool(cls._button(operator, "left", "secondaryButton"))
+
+    def _frame(self, operator: OperatorInput, grips=frozenset(), start: bool = False, drive: bool = False) -> XRFrame:
+        """The core's view of the operator. A device that is not tracked is left out: its last pose is not a pose."""
+        def controller(side: str, primary: bool) -> Optional[ControllerState]:
+            if side not in operator.tracked or side not in operator.state["hands"]:
+                return None
+            stick = (0.0, 0.0) if self._sticks_blocked else self._button(operator, side, "thumbstickAxis")
+            return controller_state(operator.state["hands"][side], grip=side in grips, stick=stick, primary=primary)
+
+        body = self.guard.body if self.guard.usable else None
+        return XRFrame(right=controller("right", start), left=controller("left", drive),
+                       head=head_state(operator.state.get("head")),
+                       body=body_state(body, sides_without_shoulder=self._arm_deadline))
+
+    # Start and stop ---------------------------------------------------------------
+
+    def idle(self, operator: OperatorInput, state: RobotState) -> None:
+        self.note = self._stop_reason or STRETCH_ARMS
+
+    def start(self, operator, read_state, next_operator, move_to_ready_pose) -> bool:
+        """The core starts twice: where the operator's arms can be measured, and again from the ready pose.
+
+        A single start would let the first squeeze pull the arms back to where they were before the motion.
+        """
+        self._stop_reason = None
+        self._stop_following()
+        try:
+            problem = self._measure_arms(read_state, next_operator)
+            if problem is None:
+                self.note = None
+                if not move_to_ready_pose():
+                    self.core.reset(self._measured(read_state()))
+                    return False
+                problem = self._take_over(read_state, next_operator)
+        except StartCancelled:
+            self.note = None
+            raise
+        self.note = self._stop_reason = problem
+        if problem is not None:
+            return False
+        self._gripped_since_start.clear()
+        for elbow in self.elbows.values():
+            elbow.reset()
+        return True
+
+    def _measure_arms(self, read_state, next_operator) -> Optional[str]:
+        """Returns what went wrong. The operator holds the arms out for a moment after right A."""
+        self.note = KEEP_ARMS_STRETCHED
+        self.core.reset(self._measured(read_state()))
+        until = time.monotonic() + CALIBRATION_S
+        while time.monotonic() < until:
+            if not self.guard.usable:
+                return NO_BODY
+            self._step_core(self._frame(next_operator()), read_state())
+        return self._press_a(read_state, next_operator, NO_ARM_LENGTH)
+
+    def _take_over(self, read_state, next_operator) -> Optional[str]:
+        """Starts the core again from where the ready pose has left the robot, with the arm length it knows."""
+        moved_at = time.monotonic()
+        while not (self.guard.usable and read_state().received_at > moved_at):
+            if time.monotonic() > moved_at + TAKE_OVER_TIMEOUT_S:
+                return NO_START if self.guard.usable else NO_BODY
+            next_operator()
+        self.core.reset(self._measured(read_state()))
+        self._step_core(self._frame(next_operator()), read_state())  # the core only sees A after a tick without it
+        return self._press_a(read_state, next_operator, NO_START)
+
+    def _press_a(self, read_state, next_operator, refusal: str) -> Optional[str]:
+        operator = next_operator()
+        if not self.guard.usable:
+            return NO_BODY  # without the shoulders the core would take the headset's direction for the operator's
+        self._step_core(self._frame(operator, start=True), read_state())
+        return None if self.core.started else refusal
+
+    def _step_core(self, frame: XRFrame, state: RobotState) -> None:
+        self._target = self.core.step(frame, self._measured(state), time.monotonic())
+
+    def _stop_following(self) -> None:
+        self._following.clear()
+        self._arm_deadline.clear()
+        self._resets.clear()
+        self._locked = {"right", "left", "torso"}  # a grip that is held now was not meant for what comes next
+        self.guard.forget_size()
+        self._base_velocity = np.zeros(3)
+        self.core.settings.torso_source = "none"
+        self._publish_following()
+
+    def stopped(self) -> None:
+        self._stop_following()
+        if self._core_state is not None:
+            stop = ControllerState(np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), 0.0, 0.0, np.zeros(2),
+                                   primary=False, secondary=True)
+            self.core.step(XRFrame(right=stop), self._core_state, time.monotonic())
+
+    def stream_started(self) -> None:
+        self._new_stream = True
+
+    def _begin_stream(self) -> None:
+        self._stop_following()
+        self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
+                      **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
+        self._resets = {"torso", "right", "left"}
+        self._commanded_at = None
+        self.limiter.reset(self._sent["torso"], self._sent["head"])
+
+    # A tick -------------------------------------------------------------------------
+
+    def step(self, operator: OperatorInput, state: RobotState) -> None:
+        now = time.monotonic()
+        self._core_state = self._measured(state, now)
+        if self._new_stream or not self._sent:
+            self._new_stream = False
+            self._begin_stream()
+        grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
+        drive = self.body_drive and bool(self._button(operator, "left", "thumbstickButton"))
+        torso = self._torso_may_follow(operator, grips) and not drive
+        self.core.settings.torso_source = "body" if torso else "none"
+        self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
+        self._opened.clear()
+
+        self._note_following(grips)
+        self._base_velocity = self._limited_base_velocity()
+        if self._base_velocity.any():
+            self._base_moved_at = now
+        self._publish(operator)
+        self.note = self._explain(operator)
+
+    def _measured(self, state: RobotState, now: Optional[float] = None) -> CoreState:
+        """With `now`, a state that is too old has no odometry: the base must not follow an old position."""
+        self.robot.update(state.joint_positions)
+        fresh = now is None or now - state.received_at <= MAX_STATE_AGE_S
+        odometry = np.array(state.odometry, dtype=float)
+        usable = fresh and odometry.shape == (3, 3) and np.isfinite(odometry).all()
+        return CoreState(torso=self.robot.pose(TORSO), right_ee=self.robot.pose(HAND["right"]),
+                         left_ee=self.robot.pose(HAND["left"]), head_q=self.robot.head,
+                         odometry=odometry if usable else None)
+
+    def _grip_counts(self, operator: OperatorInput, side: str, now: float) -> bool:
+        if side in self._opened or side in self._locked or self._button(operator, side, "grip") <= GRIP_PRESSED:
+            return False
+        if side not in self.arms:
+            return True  # still the dead-man switch of the head and the base
+        may_go_on = self.guard.usable if side not in self._following else now <= self._arm_deadline.get(side, math.inf)
+        if not may_go_on:
+            self._locked.add(side)
+        return may_go_on
+
+    def _torso_may_follow(self, operator: OperatorInput, grips: set) -> bool:
+        both_grips = bool(self.arms) and grips.issuperset(self.arms)
+        wanted = both_grips or (self._y_pressed(operator) and self._gripped_since_start.issuperset(self.arms))
+        if not wanted or "torso" in self._opened | self._locked:
+            return False
+        if not self.guard.usable:
+            self._locked.add("torso")
+        return self.guard.usable
+
+    def _note_following(self, grips: set) -> None:
+        following = {part for part in (*self.arms, "torso") if self.core.arm_engaged(part)}
+        started = following - self._following
+        self._resets |= started
+        # The core takes its arms up again by itself when tracking returns.
+        self._locked |= (grips & set(self.arms)) - following
+        self._gripped_since_start |= following & set(self.arms)
+        if "torso" not in following:
+            self._out_of_reach = None
+        self._following = following
+        if following:
+            self.guard.remember_size()
+        else:
+            self.guard.forget_size()
+
+    def _limited_base_velocity(self) -> np.ndarray:
+        if self._target.base is None or self._core_state.odometry is None:
+            return np.zeros(3)
+        velocity = np.array(self._target.base, dtype=float)
+        # Both axes of the stick together would be faster than one.
+        velocity[:2] *= min(1.0, self.args.base_speed / max(np.linalg.norm(velocity[:2]), 1e-9))
+        return velocity
+
+    def _explain(self, operator: OperatorInput) -> Optional[str]:
+        """The most important thing the operator should know, or None."""
+        held = {side for side in self.arms if self._button(operator, side, "grip") > GRIP_PRESSED}
+        y_pressed = self._y_pressed(operator)
+        if self._arm_deadline or not self.guard.usable and (held or y_pressed):
+            return BODY_LOST
+        if held & self._locked or "torso" in self._locked and y_pressed:
+            return SQUEEZE_AGAIN
+        if y_pressed and not self._gripped_since_start.issuperset(self.arms):
+            return GRIPS_BEFORE_Y
+        if self._core_state.odometry is None and self.args.base_speed > 0:
+            self._warn("state", STATE_IS_OLD)
+            return STATE_IS_OLD
+        return TORSO_OUT_OF_REACH if self._out_of_reach else None
+
+    # A command ----------------------------------------------------------------------
+
+    def command(self):
+        """Uses up the reference resets, so each call has to be sent."""
+        now = time.monotonic()
+        period = self.tick_s * self.send_every
+        dt = period if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
+        self._commanded_at = now
+        near_collision = self.limiter.near_collision(self.robot.joint_positions)  # also used by limit_torso_pose()
+        for side in SIDES:
+            self._sent[side] = self._hand_to_send(side)
+        self._sent["torso"] = self._torso_to_send(now, dt)
+        self._sent["head"] = self.limiter.limit_head(self._target.head, dt)
+        elbows = {side: elbow.update(*self._operator_arm(side), self._hand_in_base(side), self.robot.pose(TORSO),
+                                     self.robot.joint_positions, side in self._following, near_collision, dt)
+                  for side, elbow in self.elbows.items()}
+        targets = BodyTargets(
+            torso=self._sent["torso"], head=None if self.args.no_head else self._sent["head"],
+            right_hand=self._sent["right"][1], right_reference=self._sent["right"][0], right_elbow=elbows.get("right"),
+            left_hand=self._sent["left"][1], left_reference=self._sent["left"][0], left_elbow=elbows.get("left"),
+            base_velocity=tuple(self._base_velocity.tolist()), reset_reference=frozenset(self._resets))
+        self._resets.clear()
+        self._publish_targets()
+        return self.builder.build(targets, no_head=self.args.no_head)
+
+    def _torso_to_send(self, now: float, dt: float) -> np.ndarray:
+        """Also asks for a torso that holds: it has to brake, and to draw back when the base moves."""
+        target = self._target.torso if "torso" in self._following else None
+        if target is not None and now - self._reach_checked_at >= REACHABILITY_CHECK_S:
+            self._reach_checked_at = now
+            self._out_of_reach = self.limiter.unreachable(target)
+            if self._out_of_reach:
+                x, y, z = target[:3, 3]
+                self._warn("reach", f"{TORSO_OUT_OF_REACH} ({self._out_of_reach}): x {x:.2f}, y {y:.2f}, z {z:.2f} m, "
+                                    f"pitch {pitch_deg(target):.0f} deg")
+        on_chest = frozenset(side for side in SIDES if self._sent[side][0] != "base")
+        return self.limiter.limit_torso_pose(target, dt, base_moving=now - self._base_moved_at < BASE_BRAKES_S,
+                                             hands_on_chest=on_chest)
+
+    def _hand_to_send(self, side: str) -> tuple:
+        """(reference, pose). A hand that does not follow travels with a torso that does."""
+        if side in self._following:
+            target = self._target.right_ee if side == "right" else self._target.left_ee
+            return "base", self.limiter.limit_hand(target, self.robot.pose(SHOULDER[side])[:3, 3], self.robot.reach)
+        reference, pose = self._sent[side]
+        if "torso" in self._following and reference == "base":
+            # The robot resolves the link itself: a target in the base computed here would run ahead of the torso.
+            return "link_torso_5", np.linalg.inv(self.robot.pose(TORSO)) @ pose
+        return reference, pose
+
+    def _hand_in_base(self, side: str) -> np.ndarray:
+        reference, pose = self._sent[side]
+        return pose if reference == "base" else self.robot.pose(TORSO) @ pose
+
+    def _operator_arm(self, side: str) -> tuple:
+        """Shoulder, elbow, wrist and the direction away from the chest, or None for each without a body."""
+        if not self.guard.usable or side in self._arm_deadline:
+            return None, None, None, None
+        return (*self.guard.body.arm(side), self.guard.body.outward(side))
+
+    def command_sent(self, feedback) -> bool:
+        lost = finished_parts(feedback)
+        if lost:
+            self.note = self._stop_reason = f"The robot stopped following: {', '.join(sorted(lost))}. Press A"
+        return not lost
+
+    # Reports ------------------------------------------------------------------------
+
+    def describe_targets(self) -> str:
+        x, y, z = self._sent["torso"][:3, 3]
+        hands = [f"{side} hand {np.round(self._hand_in_base(side)[:3, 3], 2).tolist()}" for side in SIDES]
+        vx, vy, wz = self._base_velocity
+        return (f"following: {', '.join(sorted(self._following)) or 'nothing'} | "
+                f"torso x {x:.2f} y {y:.2f} z {z:.2f} pitch {pitch_deg(self._sent['torso']):.0f} deg | "
+                f"{' | '.join(hands)} | head {np.rad2deg(self._sent['head']).round().tolist()} deg | "
+                f"base {vx:.2f} {vy:.2f} m/s {wz:.2f} rad/s")
+
+    def _publish_following(self) -> None:
+        self.vr_state.is_right_following = "right" in self._following
+        self.vr_state.is_left_following = "left" in self._following
+        self.vr_state.is_torso_following = "torso" in self._following
+        self.vr_state.mobile_linear_velocity = self._base_velocity[:2].copy()
+        self.vr_state.mobile_angular_velocity = float(self._base_velocity[2])
+
+    def _publish(self, operator: OperatorInput) -> None:
+        """Fills the state that main.py publishes, in the axes and with the meaning that grip_control.py gives it."""
+        published = self.vr_state
+        started = {part for part in self._following if not getattr(published, f"is_{part}_following")}
+        self._publish_following()
+        published.base_pose = published.torso_current_pose = self._core_state.torso
+        published.right_ee_current_pose = self._core_state.right_ee
+        published.left_ee_current_pose = self._core_state.left_ee
+        devices = {**{side: operator.state["hands"].get(side) for side in SIDES}, "head": operator.state.get("head")}
+        for name, device in devices.items():
+            if device is not None:
+                pose = T_conv.T @ pose_to_se3(device["position"], device["rotation"]) @ T_conv
+                setattr(published, f"{name}_controller_current_pose", pose)
+        for side in started & set(SIDES):
+            setattr(published, f"{side}_ee_start_pose", getattr(published, f"{side}_ee_current_pose"))
+            setattr(published, f"{side}_controller_start_pose", getattr(published, f"{side}_controller_current_pose"))
+        if "torso" in started:
+            published.torso_start_pose = published.torso_current_pose
+            published.head_controller_start_pose = published.head_controller_current_pose
+
+    def _publish_targets(self) -> None:
+        self.vr_state.torso_locked_pose = self._sent["torso"]
+        self.vr_state.right_hand_locked_pose = self._hand_in_base("right")
+        self.vr_state.left_hand_locked_pose = self._hand_in_base("left")
+
+    def _warn(self, topic: str, message: str) -> None:
+        """At most once per second and topic."""
+        now = time.monotonic()
+        if now - self._warned_at.get(topic, -math.inf) >= WARNING_PERIOD_S:
+            self._warned_at[topic] = now
+            logging.warning(message)
+
+
+def pitch_deg(pose: np.ndarray) -> float:
+    return math.degrees(math.atan2(-pose[2, 0], math.hypot(pose[0, 0], pose[1, 0])))

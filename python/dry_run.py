@@ -9,7 +9,8 @@ import types
 
 import rby1_sdk as rby
 
-READ_ONLY_CALLS = {"connect", "model", "get_dynamics", "start_state_update", "get_control_manager_state"}
+READ_ONLY_CALLS = {"connect", "model", "get_robot_info", "get_dynamics", "start_state_update",
+                   "get_control_manager_state"}
 LOG_PERIOD_S = 1.0
 
 

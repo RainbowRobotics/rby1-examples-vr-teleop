@@ -42,6 +42,15 @@ class ControlMode(ABC):
     # Shown to the operator while it is set, for example why start() refused.
     note: Optional[str] = None
 
+    @classmethod
+    def check_robot(cls, robot) -> None:
+        """Called once after the connection, before the robot is powered. sys.exit() refuses this robot."""
+
+    @classmethod
+    def create(cls, rby, args, robot, joint_names: list, vr_state) -> "ControlMode":
+        """Factory method: a mode that has to know more about the robot than its dynamics asks for it here."""
+        return cls(rby, args, robot.get_dynamics(), joint_names, vr_state)
+
     def observe(self, operator: OperatorInput) -> None:
         """Sees each OperatorInput first, also those that step() never gets: its events are reported only once."""
 

@@ -1,0 +1,713 @@
+"""--body_tracking from the headset's frames to the targets: scripted operators, a following robot and faults."""
+import logging
+import subprocess
+import types
+
+import numpy as np
+import pytest
+from scipy.spatial.transform import Rotation
+
+from body_session import GRIPS, NO_GRIPS, BodySession, RecordingLimiter, body_control
+from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop
+from rby1_xr_teleop.scripted import HAND_REST
+
+ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
+
+STILL = 1e-3  # m: the tracking noise of the script
+HAND_FORWARD = (0.35, 0.0, -0.25)
+ALL = {"right", "left", "torso"}
+
+
+@pytest.fixture
+def run(monkeypatch):
+    return lambda script, **options: BodySession(monkeypatch, script, **options)
+
+
+def ready_motions(s):
+    return len(s.robot.events("ready.start"))
+
+
+# Start -----------------------------------------------------------------------------
+
+
+def test_the_first_squeeze_moves_nothing_and_the_arms_then_follow(run):
+    def script(s):
+        yield from s.start()
+        yield from s.move(0.3, right_hand=HAND_FORWARD)  # it is the squeeze that counts, not where the hand was at A
+        s.mark("squeeze")
+        yield from s.hold(3.0, **GRIPS)
+        s.mark("forward")
+        yield from s.move(0.5, right_hand=(0.45, 0.0, -0.25))
+        yield 0.5
+
+    s = run(script)
+    for part, link in (("right", RIGHT_ARM), ("left", LEFT_ARM), ("torso", TORSO)):
+        assert s.moved(part, "squeeze", "forward")[0] < STILL
+        np.testing.assert_allclose(s.between("squeeze", "forward")[0].pose(part), READY_POSES[link], atol=STILL)
+    assert s.moved("right", "forward")[0] == pytest.approx(0.1 * 0.5855 / 0.6, abs=0.003)
+    assert s.followed("squeeze") == ALL and ready_motions(s) == 1
+    assert [elbow.calls.count("reset") for elbow in s.mode.elbows.values()] == [1, 1]
+
+
+def test_commands_go_out_at_30_hz_and_the_state_comes_at_100(run):
+    def script(s):
+        yield from s.start()
+        s.mark("a")
+        yield 2.0
+
+    s = run(script)
+    assert len(s.between("a")) == pytest.approx(60, abs=2) and s.robot.state_rate == 100.0
+
+
+def test_a_later_squeeze_takes_the_arm_to_the_hand_in_a_ramp(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.move(0.3, right_hand=(0.45, 0.0, -0.15))
+        s.mark("squeeze")
+        yield from s.hold(2.5, right_squeeze=1.0)
+
+    s = run(script)
+    poses = [(sent.time, sent.pose("right")[:3, 3]) for sent in s.between("squeeze")]
+    speeds = [np.linalg.norm(b - a) / (t1 - t0) for (t0, a), (t1, b) in zip(poses, poses[1:])]
+    assert s.moved("right", "squeeze")[0] > 0.2 and max(speeds) < 0.4
+
+
+@pytest.mark.parametrize("fault, note", [
+    ({"hands": HAND_REST}, body_control.NO_ARM_LENGTH), ({"body_tracked": False}, body_control.NO_BODY)])
+def test_a_start_that_cannot_work_moves_nothing_and_says_why(run, fault, note):
+    def script(s):
+        s.set(**{name: value for name, value in fault.items() if name != "hands"})
+        yield 0.5
+        yield from s.start(**{name: value for name, value in fault.items() if name == "hands"})
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("refused")
+        s.set(body_tracked=True, **NO_GRIPS)
+        yield 0.5
+        yield from s.start()
+
+    s = run(script)
+    assert s.note_at("refused") == note
+    assert ready_motions(s) == 1 and min(sent.time for sent in s.sent) > s.marks["refused"]
+
+
+def test_the_page_tells_the_operator_to_keep_the_arms_out(run):
+    def script(s):
+        yield from s.start()
+
+    s = run(script)
+    assert body_control.KEEP_ARMS_STRETCHED in [status.get("note") for _, status in s.statuses]
+    states = [status["state"] for _, status in s.statuses]
+    assert states.index("ready_pose") < states.index("teleoperation")
+
+
+def test_b_during_the_ready_pose_stops_and_a_starts_again(run):
+    def script(s):
+        s.robot.ready_s = 1.0
+        yield from s.move(0.4, right_hand=(0.6, 0, 0), left_hand=(0.6, 0, 0))
+        yield from s.press_a()
+        yield 0.7
+        yield from s.hold(0.1, right_b=True)
+        yield from s.hold(0.5, right_b=False, **GRIPS)
+        s.mark("stopped")
+        yield from s.hold(0.2, **NO_GRIPS)
+        s.robot.ready_s = 0.4
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert len(s.robot.events("ready.cancel")) == 1 and min(sent.time for sent in s.sent) > s.marks["stopped"]
+    assert s.followed("stopped") == ALL
+
+
+@pytest.mark.parametrize("cause", ["right_b", "link"])
+def test_a_stop_before_the_ready_pose_prevents_it(run, cause):
+    def script(s):
+        yield from s.move(0.4, right_hand=(0.6, 0, 0), left_hand=(0.6, 0, 0))
+        yield from s.press_a()
+        if cause == "link":
+            s.link = False
+        else:
+            s.op.right_b = True
+        yield 0.5
+        s.link, s.op.right_b = True, False
+        yield 1.5
+
+    s = run(script)
+    assert not ready_motions(s) and not s.sent
+
+
+def test_a_body_that_is_lost_during_the_ready_pose_ends_the_start(run):
+    def script(s):
+        s.robot.ready_s = 1.0
+        yield from s.move(0.4, right_hand=(0.6, 0, 0), left_hand=(0.6, 0, 0))
+        yield from s.press_a()
+        yield 0.6
+        yield from s.hold(4.0, body_tracked=False)
+        s.mark("end")
+
+    s = run(script)
+    assert ready_motions(s) == 1 and not s.sent and s.note_at("end") == body_control.NO_BODY
+
+
+def test_grips_held_through_the_start_do_not_count(run):
+    def script(s):
+        s.set(**GRIPS)
+        yield from s.start()
+        s.mark("started")
+        yield from s.move(0.5, right_hand=HAND_FORWARD, lean=(0.05, 0.0))
+        yield 0.5
+        s.mark("open")
+        yield from s.hold(0.1, **NO_GRIPS)
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert not s.followed("started", "open") and s.note_at("open") == body_control.SQUEEZE_AGAIN
+    assert s.followed("open") == ALL
+
+
+def test_a_held_through_a_lost_controller_is_one_press(run):
+    def script(s):
+        yield from s.move(0.4, right_hand=(0.6, 0, 0), left_hand=(0.6, 0, 0))
+        yield from s.hold(2.0, right_a=True)
+        yield from s.hold(0.5, right_tracked=False)
+        yield from s.hold(2.0, right_tracked=True)
+
+    s = run(script)
+    assert ready_motions(s) == 1 and not s.robot.events("stream.cancel")
+
+
+@pytest.mark.parametrize("facing", [0, 45, 90, 180])
+def test_forward_is_where_the_operator_faces_at_a(run, facing):
+    def script(s):
+        s.set(body_deg=facing)
+        yield 0.5
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("still")
+        yield 0.2
+        yield from s.move(0.5, lean=(0.08, 0.0))
+        yield from s.move(0.5, chest_pitch_deg=20.0)
+        yield 0.3
+
+    s = run(script)
+    before, after = s.between("still")[0].pose("torso"), s.sent[-1].pose("torso")
+    np.testing.assert_allclose(after[:3, 3] - before[:3, 3], (0.08, 0, 0), atol=2 * STILL)
+    turned = Rotation.from_matrix(after[:3, :3] @ before[:3, :3].T).as_euler("xyz", degrees=True)
+    np.testing.assert_allclose(turned, (0, 20, 0), atol=0.1)
+
+
+# Tracking faults ---------------------------------------------------------------------
+
+
+def lose_body(s, seconds):
+    yield from s.hold(seconds, body_tracked=False)
+    s.set(body_tracked=True)
+
+
+def shift(name):
+    def fault(s):
+        yield from s.hold(1.5, **{name: (0.06, 0.0, 0.0)})
+    return fault
+
+
+def spoil(s):
+    s.set(spoil={"right-arm-upper": [float("nan")] * 7})
+    yield 0.5
+    s.set(spoil={})
+
+
+def freeze(s):
+    yield from s.hold(0.5, frozen=True)
+    s.set(frozen=False)
+
+
+def stretch(s):
+    yield from s.move(1.0, bone_scale=1.3)
+
+
+def cut_link(s):
+    s.link = False
+    yield 0.5
+    s.link = True
+
+
+@pytest.mark.parametrize("fault", [
+    lambda s: lose_body(s, 0.5), lambda s: lose_body(s, 2.0), shift("chest_shift"), shift("shoulder_shift"), spoil,
+    freeze, stretch, cut_link], ids=["0.5 s", "2 s", "chest", "shoulder", "nan", "frozen", "bones", "link"])
+def test_after_a_loss_nothing_moves_without_a_new_squeeze(run, fault):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("fault")
+        yield from fault(s)
+        yield 1.0
+        s.mark("over")
+        yield from s.move(0.5, right_hand=HAND_FORWARD, left_hand=HAND_FORWARD, lean=(0.1, 0.0), neck_deg=30.0)
+        yield 1.0
+        s.mark("open")
+        yield from s.hold(0.1, **NO_GRIPS)
+        yield from s.hold(2.5, **GRIPS)
+
+    s = run(script)
+    assert not s.followed("over", "open")
+    for part in ALL:
+        assert s.moved(part, "over", "open") == pytest.approx((0, 0), abs=1e-9)
+        assert s.moved(part, "fault", "over")[0] < 0.07  # an arm may go on for a second with the last shoulder
+    held_head = tuple(s.between("over")[0].targets.head)
+    assert {tuple(sent.targets.head) for sent in s.between("over", "open")} == {held_head}
+    # After a lost link vr_input.py reports held grips as open.
+    assert s.note_at("open") in (body_control.BODY_LOST, body_control.SQUEEZE_AGAIN) or fault is cut_link
+    assert s.followed("open") == ALL and s.moved("right", "open")[0] > 0.05
+
+
+def test_after_a_loss_the_torso_stops_at_once_and_the_arms_after_a_second(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("lost")
+        yield from s.hold(2.0, body_tracked=False)
+
+    s = run(script)
+
+    def last(part):
+        return max(sent.time for sent in s.sent if part in sent.following) - s.marks["lost"]
+
+    assert last("torso") < 0.25 and last("right") == pytest.approx(ARM_GRACE_S, abs=0.06)
+    assert all("hold" in elbow.calls for elbow in s.mode.elbows.values())
+
+
+def test_a_missing_frame_is_no_loss(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("gap")
+        for _ in range(10):
+            yield from s.hold(1 / 72, body_tracked=False)
+            yield from s.hold(0.1, body_tracked=True)
+        s.mark("lean")
+        yield from s.move(0.5, lean=(0.05, 0.0))
+        yield 0.2
+
+    s = run(script)
+    assert all(sent.following == ALL for sent in s.between("gap"))
+    assert s.moved("torso", "lean")[0] == pytest.approx(0.05, abs=STILL)
+
+
+def test_a_loss_of_the_body_also_counts_while_left_y_is_held(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.hold(0.5, left_y=True)
+        yield from lose_body(s, 0.5)
+        yield 0.5
+        s.mark("back")
+        yield from s.move(0.5, lean=(0.05, 0.0))
+        s.mark("open")
+        yield from s.hold(0.1, left_y=False)
+        yield from s.hold(0.5, left_y=True)
+
+    s = run(script)
+    assert not s.followed("back", "open") and s.followed("open") == {"torso"}
+
+
+def test_one_grip_again_moves_one_arm(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from lose_body(s, 1.5)
+        yield 0.5
+        yield from s.hold(0.1, right_squeeze=0.0)
+        s.mark("right")
+        yield from s.hold(0.5, right_squeeze=1.0)
+        s.mark("left")
+        yield from s.hold(0.1, left_squeeze=0.0)
+        yield from s.hold(0.5, left_squeeze=1.0)
+
+    s = run(script)
+    assert s.followed("right", "left") == {"right"} and s.followed("left") == ALL
+
+
+def test_a_late_loop_needs_a_new_squeeze(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.robot.send_delay_s = 0.7
+        yield 0.5
+        s.robot.send_delay_s = 0.0
+        yield 1.0
+        s.mark("late")
+        yield from s.move(0.5, right_hand=HAND_FORWARD, lean=(0.05, 0.0))
+
+    s = run(script)
+    assert len(s.robot.events("stream.create")) == 2 and s.between("late") and not s.followed("late")
+
+
+def test_a_released_arm_keeps_the_target_that_was_sent_last(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.move(0.4, right_hand=HAND_FORWARD)
+        yield from s.hold(1.0, right_squeeze=0.0)
+
+    s = run(script)
+    last = [i for i, sent in enumerate(s.sent) if "right" in sent.following][-1]
+    for sent in s.sent[last:]:
+        np.testing.assert_array_equal(sent.pose("right"), s.sent[last].pose("right"))
+
+
+# Parts ---------------------------------------------------------------------------------
+
+
+def test_left_y_needs_one_squeeze_of_each_arm_and_then_takes_the_hands_along(run):
+    def script(s):
+        yield from s.start()
+        s.mark("early")
+        yield from s.hold(0.3, left_y=True)
+        s.mark("grips")
+        yield from s.hold(0.1, left_y=False)
+        yield from s.hold(0.3, **GRIPS)
+        yield from s.hold(0.3, **NO_GRIPS)
+        s.mark("y")
+        yield from s.hold(0.1, left_y=True)
+        yield from s.move(0.5, lean=(0.1, 0.0))
+        yield 0.5
+        s.mark("grip")
+        yield from s.hold(0.5, right_squeeze=1.0)
+
+    s = run(script)
+    assert not s.followed("early", "grips") and s.note_at("grips") == body_control.GRIPS_BEFORE_Y
+    assert s.followed("y", "grip") == {"torso"}
+    end = s.between("y", "grip")[-1]
+    assert (end.targets.right_reference, end.targets.left_reference) == ("link_torso_5", "link_torso_5")
+    for part in ALL:
+        assert s.moved(part, "y", "grip")[0] == pytest.approx(0.1, abs=0.005)
+    assert s.sent[-1].targets.right_reference == "base" and s.sent[-1].targets.left_reference == "link_torso_5"
+
+
+@pytest.mark.parametrize("disable, inputs, following", [
+    ({"right_arm", "left_arm"}, GRIPS, set()), ({"right_arm", "left_arm"}, {"left_y": True}, {"torso"}),
+    ({"left_arm"}, {"right_squeeze": 1.0}, {"right", "torso"}), ({"torso"}, GRIPS, {"right", "left"})])
+def test_only_enabled_parts_follow_and_count(run, disable, inputs, following):
+    def script(s):
+        yield from s.start()
+        s.mark("a")
+        yield from s.hold(0.5, **inputs)
+        yield from s.move(0.4, right_hand=HAND_FORWARD, left_hand=HAND_FORWARD, lean=(0.05, 0.0))
+
+    s = run(script, disable=disable)
+    assert s.followed("a") == following
+    assert set(s.mode.elbows) == {"right", "left"} - {part.removesuffix("_arm") for part in disable}
+    for part in {"right", "left", "torso"} - following:
+        if s.sent[-1].targets.torso is s.sent[0].targets.torso:
+            assert s.moved(part, "a")[0] < STILL
+
+
+def test_every_reference_reset_is_sent_once(run):
+    def script(s):
+        yield from s.start()
+        s.mark("a")
+        yield from s.hold(0.5, right_squeeze=1.0)
+        yield from s.hold(0.5, left_squeeze=1.0)
+        for _ in range(5):  # at different phases of the 30 Hz
+            yield from s.hold(0.11, right_squeeze=0.0)
+            yield from s.hold(0.11, right_squeeze=1.0)
+
+    s = run(script)
+    assert s.sent[0].targets.reset_reference == ALL
+    resets = [set(sent.targets.reset_reference) for sent in s.between("a") if sent.targets.reset_reference]
+    assert resets == [{"right"}, {"left", "torso"}] + [{"right", "torso"}] * 5
+
+
+def test_the_head_follows_the_headset_only_while_a_grip_is_held(run):
+    def script(s):
+        yield from s.start()
+        s.mark("open")
+        yield from s.move(0.3, neck_deg=20.0)
+        s.mark("held")
+        yield from s.hold(0.2, right_squeeze=1.0)
+        yield from s.move(0.3, neck_deg=40.0, neck_pitch_deg=-10.0)
+        yield 0.5
+
+    s = run(script)
+    assert np.abs([sent.targets.head for sent in s.between("open", "held")]).max() < 1e-6
+    np.testing.assert_allclose(np.rad2deg(s.sent[-1].targets.head), (20, 10), atol=1.0)
+
+
+@pytest.mark.parametrize("options, expected", [({"no_head": True}, None), ({"disable": {"head"}}, (0.0, 0.0))])
+def test_the_head_can_be_left_alone(run, options, expected):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.2, right_squeeze=1.0)
+        yield from s.move(0.5, neck_deg=40.0)
+
+    s = run(script, **options)
+    heads = {None if sent.targets.head is None else tuple(sent.targets.head) for sent in s.sent}
+    assert heads == {expected}
+
+
+def test_the_elbow_gets_the_hand_target_that_is_sent(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.move(0.3, right_hand=HAND_FORWARD)
+
+    s = run(script)
+    for side, sign in (("right", -1), ("left", 1)):
+        call = s.mode.elbows[side].calls[-1]
+        np.testing.assert_array_equal(call["hand_target"], s.sent[-1].pose(side))
+        np.testing.assert_allclose(call["outward"], (0, sign, 0), atol=1e-6)
+        assert call["engaged"] and call["dt"] == pytest.approx(1 / 30, abs=1e-3)
+        assert call["elbow"][2] < call["shoulder"][2]
+        assert getattr(s.sent[-1].targets, f"{side}_elbow") is not None
+    assert run(script, disable={"elbow"}).sent[-1].targets.right_elbow is None
+
+
+def test_limits_get_what_they_need(run, monkeypatch):
+    monkeypatch.setattr(RecordingLimiter, "out_of_reach", "torso_3 at its limit")
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("end")
+
+    s = run(script, rby1_model="M", torso_max_pitch=30.0)
+    limiter = s.mode.limiter
+    assert limiter.model == "m" and limiter.torso_max_pitch == pytest.approx(np.deg2rad(30))
+    hand = [call for call in limiter.calls if call[0] == "hand"][-1]
+    np.testing.assert_allclose(hand[1], READY_POSES["link_left_arm_0"][:3, 3])
+    assert hand[2] == pytest.approx(np.linalg.norm([0.4, 0, -0.4]))
+    assert [call[0] for call in limiter.calls].count("reset") == 1
+    assert s.note_at("end") == body_control.TORSO_OUT_OF_REACH
+
+
+# Base ------------------------------------------------------------------------------------
+
+
+def base_speeds(s, first, last=None):
+    return np.array([sent.targets.base_velocity for sent in s.between(first, last)])
+
+
+def test_sticks_need_a_grip_and_keep_to_the_base_speed(run):
+    def script(s):
+        yield from s.start()
+        s.mark("open")
+        yield from s.hold(0.5, right_stick=(0.0, 1.0))
+        s.mark("grip")
+        yield from s.hold(1.0, right_squeeze=1.0)
+        yield from s.hold(0.5, right_stick=(1.0, 1.0), left_stick=(1.0, 0.0))
+        s.mark("release")
+        yield from s.hold(0.6, right_squeeze=0.0)
+        s.mark("end")
+
+    s = run(script, base_speed=0.2)
+    assert not base_speeds(s, "open", "grip").any()
+    moving = base_speeds(s, "grip", "release")
+    assert np.linalg.norm(moving[:, :2], axis=1).max() == pytest.approx(0.2, abs=1e-6)
+    assert moving[-1][2] < 0 and not s.sent[-1].targets.base_velocity[0]
+
+
+def test_the_base_repeats_the_operators_steps_while_the_stick_is_clicked(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("click")
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(1.5, xy=(0.3, 0.1))
+        yield 1.5
+        s.mark("end")
+
+    s = run(script)
+    np.testing.assert_allclose(s.robot.odometry[:2, 2], (0.3, 0.1), atol=0.02)
+    assert np.linalg.norm(base_speeds(s, "click")[:, :2], axis=1).max() <= 0.3 + 1e-6
+    assert s.moved("torso", "click", "end")[0] < STILL and "torso" not in s.between("click")[5].following
+
+
+@pytest.mark.parametrize("options", [{}, {"rby1_model": "a"}, {"disable": {"body_drive"}}, {"no_odometry": True}])
+def test_a_stick_that_tilts_with_the_click_moves_nothing(run, options):
+    options = dict(options)
+    no_odometry = options.pop("no_odometry", False)
+
+    def script(s):
+        yield from s.start()
+        if no_odometry:
+            s.robot.odometry = np.full((3, 3), np.nan)
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("click")
+        yield from s.hold(1.0, left_click=True, left_stick=(0.8, 0.0), right_stick=(0.0, 0.9))
+        yield from s.hold(0.5, left_click=False)
+        s.mark("centre")
+        yield from s.hold(0.2, left_stick=(0.0, 0.0), right_stick=(0.0, 0.0))
+        yield from s.hold(0.5, right_stick=(0.0, 0.9))
+
+    s = run(script, **options)
+    assert not base_speeds(s, "click", "centre").any()
+    assert base_speeds(s, "centre").any() == (not no_odometry)
+
+
+def test_model_a_does_not_follow_steps(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("click")
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(0.5, xy=(0.2, 0.0))
+
+    assert not base_speeds(run(script, rby1_model="a"), "click").any()
+
+
+@pytest.mark.parametrize("fault", ["body", "state", "controller"])
+def test_a_base_that_lost_its_reference_waits_for_a_new_click(run, fault):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("click")
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(0.4, xy=(0.15, 0.0))
+        s.mark("fault")
+        if fault == "body":
+            yield from s.hold(0.5, body_tracked=False)
+        elif fault == "controller":
+            yield from s.hold(0.5, left_tracked=False)
+        else:
+            s.robot.publishes = False
+            yield 0.5
+        s.mark("over")
+        s.robot.publishes = True
+        s.set(body_tracked=True, left_tracked=True)
+        yield from s.move(0.5, xy=(0.4, 0.0))
+        yield 0.5
+        s.mark("again")
+        yield from s.hold(0.2, left_click=False, **NO_GRIPS)
+        yield from s.hold(0.4, **GRIPS)
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(0.4, xy=(0.55, 0.0))
+
+    s = run(script)
+    assert base_speeds(s, "click", "fault")[-1].any() and not base_speeds(s, "over", "again").any()
+    assert base_speeds(s, "again").any()
+
+
+def test_a_base_speed_of_zero_leaves_the_base_out(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(0.4, xy=(0.15, 0.0))
+
+    s = run(script, base_speed=0.0)
+    assert s.sent[-1].following == {"right", "left"} | {"torso"}
+    assert not np.any([sent.targets.base_velocity for sent in s.sent])
+
+
+# Stop and reports --------------------------------------------------------------------------
+
+
+def test_right_b_stops_everything_before_the_core_hears_of_it(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
+        core_step = s.mode.core.step
+
+        def step(frame, *arguments):
+            if frame.right is not None and frame.right.secondary:
+                assert s.robot.events("stream.cancel")
+                s.mark("core")
+            return core_step(frame, *arguments)
+
+        s.mode.core.step = step
+        s.mark("b")
+        yield from s.hold(1.0, right_b=True)
+
+    s = run(script)
+    assert s.marks["core"] - s.marks["b"] < 0.05 and s.mode.core.stopped
+    assert all(sent.time - s.marks["b"] < 0.04 for sent in s.between("b"))
+    assert not (s.vr_state.is_right_following or s.vr_state.is_torso_following)
+
+
+def test_a_part_that_the_robot_gave_up_stops_everything_and_is_named(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.robot.finished_parts = [
+            "component_based_command.body_command.body_component_based_command.torso_command"]
+        yield 0.1
+        s.mark("stopped")
+        yield 0.5
+        s.mark("end")
+
+    s = run(script)
+    assert not s.between("stopped") and "torso" in s.note_at("end") and "Press A" in s.note_at("end")
+
+
+def test_the_published_state_has_the_measured_and_the_wanted_poses(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.move(0.5, lean=(0.05, 0.0), right_stick=(0.0, 1.0))
+
+    s = run(script)
+    state, last = s.vr_state, s.sent[-1]
+    assert state.is_right_following and state.is_left_following and state.is_torso_following
+    np.testing.assert_array_equal(state.torso_locked_pose, last.targets.torso)
+    np.testing.assert_array_equal(state.right_hand_locked_pose, last.pose("right"))
+    np.testing.assert_allclose(state.torso_current_pose, last.measured[TORSO], atol=0.02)
+    assert state.mobile_linear_velocity[0] > 0 and not np.allclose(state.right_controller_start_pose, np.eye(4))
+
+
+def test_a_dry_run_prints_the_targets(run, caplog):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.5, **GRIPS)
+
+    with caplog.at_level(logging.INFO):
+        s = run(script, dry_run=True)
+    lines = [record.message for record in caplog.records if "following:" in record.message]
+    assert not s.sent and not ready_motions(s) and "following: left, right, torso | torso x" in lines[-1]
+
+
+# Options -------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arguments", [
+    ["--local_ip", "a", "--meta_quest_ip", "b"], ["--webxr", "--whole_body"], ["--webxr", "--cartesian_position"],
+    ["--webxr", "--torso_all_directions"], ["--webxr", "--torso_max_pitch", "0"],
+    ["--webxr", "--torso_max_pitch", "60"], ["--webxr", "--rby1_model", "ub"], ["--webxr", "--disable", "leg"]])
+def test_options_that_do_not_fit_body_tracking(arguments):
+    with pytest.raises(SystemExit):
+        teleop.parse_args(["--body_tracking", *arguments])
+
+
+def test_options_of_body_tracking():
+    args = teleop.parse_args(["--webxr", "--body_tracking", "--disable", "head,elbow,body_drive"])
+    assert args.torso_max_pitch == 25.0 and args.disable == {"head", "elbow", "body_drive"} and args.base_speed == 0.3
+    assert teleop.select_control_mode(args) is body_control.BodyControl
+    assert teleop.parse_args(["--webxr", "--body_tracking", "--disable", "base"]).base_speed == 0.0
+    with pytest.raises(SystemExit):  # it would silently do nothing
+        teleop.parse_args(["--webxr", "--disable", "head"])
+
+
+@pytest.mark.parametrize("options, asks", [([], False), (["--body_tracking"], True)])
+def test_the_page_asks_for_the_body_only_with_the_option(monkeypatch, options, asks):
+    started = []
+    monkeypatch.setattr(subprocess, "Popen", lambda command, **_: started.append(command))
+    teleop.start_webxr_bridge(teleop.parse_args(["--webxr", *options]))
+    assert ("--body" in started[0]) == asks
+
+
+@pytest.mark.parametrize("version, arm", [("1.0", "1.2"), ("1.1", "1.2"), ("1.2", "1.2"), ("1.3", "1.3"),
+                                          ("v1.2", "1.2"), ("1.3.0", "1.3")])
+def test_known_robot_versions(version, arm):
+    assert arm_version(version) == arm
+
+
+@pytest.mark.parametrize("version", ["", "1.4", "2.0", "1.30", "0.9"])
+def test_an_unknown_robot_is_refused_before_it_is_powered(session, version):
+    robot = FakeRobot()
+    robot.get_robot_info = lambda: types.SimpleNamespace(robot_model_version=version)
+    # Without --webxr no bridge is started; the refusal is the same.
+    s = session(robot=robot, body_tracking=True)
+    s.wait(0.2)
+    assert "supports the robot versions" in s.failures["main"] and not robot.events("power_on")
