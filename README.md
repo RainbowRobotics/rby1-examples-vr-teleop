@@ -108,6 +108,13 @@ range chosen so that the robot does not tip over with up to 3 kg in each hand. L
 **…follow the hands more exactly**: add `--cartesian_position`. By default the arms are compliant: they lag a little
 and give way to a contact. With this option **they do not give way**; the motors push with all the force they have.
 
+**…let the robot follow your whole body** (trial version, **not yet checked on a robot**): on a Quest 3 or 3S add
+`--body_tracking`. The controls change: read [Body tracking](docs/webxr.md#body-tracking) first and begin with `--dry_run`.
+
+```bash
+venv/bin/python python/main.py --webxr --rby1_model m --body_tracking --dry_run
+```
+
 **…start it at every boot of the UPC**, with the same PIN each time:
 
 ```bash
@@ -141,12 +148,14 @@ systemctl --user restart webxr-teleop   # only if it starts at boot; ends a runn
 | Trying it out | |
 | --- | --- |
 | `--dry_run` | read the robot, but never power or move it |
-| `--disable` | parts that must not follow you: `right_arm`, `left_arm`, `torso`, `base`, separated by commas |
+| `--disable` | parts that must not follow you: `right_arm`, `left_arm`, `torso`, `base`, separated by commas. With `--body_tracking` also `head`, `elbow`, `body_drive` |
 | `--base_speed` | base speed at full stick in m/s (default with `--webxr`: 0.3, otherwise 0.7; at most 0.7) |
 
 | How it moves | |
 | --- | --- |
 | `--torso_all_directions` | the torso also follows forward (0.3 m), backward (0.2 m) and sideways (0.2 m) |
+| `--body_tracking` | arms, elbows, torso, head and base follow your body ([Body tracking](docs/webxr.md#body-tracking)). Needs `--webxr` and a Quest 3 or 3S; not with the other options of this table, except `--standard_mode` |
+| `--torso_max_pitch` | with `--body_tracking`: how far the torso leans forward, in degrees from upright (default: 25, at most 45) |
 | `--cartesian_position` | position control instead of impedance: more exact, but does not give way to a contact. Not with `--whole_body` |
 | `--whole_body` | one optimisation for torso and arms together |
 | `--standard_mode` | keep the control manager's joint limit checks on |
@@ -180,7 +189,7 @@ systemctl --user restart webxr-teleop   # only if it starts at boot; ends a runn
 
 | | |
 | --- | --- |
-| [docs/webxr.md](docs/webxr.md) | first run step by step, what stops the robot, security, hotspot, offline installation, your own program |
+| [docs/webxr.md](docs/webxr.md) | first run step by step, body tracking, what stops the robot, security, hotspot, offline installation, your own program |
 | [docs/unity.md](docs/unity.md) | the Unity app instead of the browser |
 | [docs/how-it-works.md](docs/how-it-works.md) | how torso and arms are commanded through the SDK |
 | [tools/stereo_view_test](tools/stereo_view_test/README.md) | judge a 180° stereo camera view in the headset, without a robot |
@@ -188,7 +197,8 @@ systemctl --user restart webxr-teleop   # only if it starts at boot; ends a runn
 **Compatibility**: RB-Y1 Model A and M, [RB-Y1 SDK](https://github.com/RainbowRobotics/rby1-sdk) 0.9.0 or newer,
 Meta Quest 3. Other WebXR headsets with two controllers may work, untested. The Unity app also runs on Quest 2.
 
-**Tests** need neither a robot nor a headset. Without Playwright the browser tests are skipped.
+**Tests** need neither a robot nor a headset. Without Playwright the browser tests are skipped. Some tests download
+the robot model of the RB-Y1 SDK; `RBY1_URDF_DIR` names a local copy of its `models` folder instead.
 
 ```bash
 venv/bin/pip install pytest playwright && venv/bin/playwright install chromium

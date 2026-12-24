@@ -34,7 +34,7 @@ Take the headset off, or open its menu: `input paused` must appear. `input pause
 
 ## Measure body tracking
 
-Body tracking gives the operator's chest, shoulders and elbows. Browsers do not say how good these poses are: they may be seen by the cameras, or only guessed from the head and the hands. This guided measurement finds out. It needs no robot and moves nothing. `main.py` does not use the body yet.
+Body tracking gives the operator's chest, shoulders and elbows. Browsers do not say how good these poses are: they may be seen by the cameras, or only guessed from the head and the hands. This guided measurement finds out. It needs no robot and moves nothing. Do it before you use [`--body_tracking`](#body-tracking) with a robot.
 
 **You need** a Quest 3 or 3S (other models have no cameras for the upper body), its browser in version 40.1 or newer, a phone with an inclinometer app, and best a second person who reads the phone.
 
@@ -89,7 +89,7 @@ adb shell dumpsys activity service com.oculus.bodyapiservice.BodyAPIService | gr
 | "Body not available" | the browser is too old, body tracking was not allowed, or the headset has none |
 | "Body lost" | body tracking works, but not at this moment. Move away from desks and walls |
 
-`--body` also works without `--check`: the packets then contain the body for your own program (see [below](#use-the-bridge-with-your-own-program)). `main.py` will use it later.
+`--body` also works without `--check`: the packets then contain the body for your own program (see [below](#use-the-bridge-with-your-own-program)).
 
 ## First run with a robot
 
@@ -100,6 +100,78 @@ Add one thing at a time, with the emergency stop in your hand:
 3. `--disable torso,base`: both arms.
 4. Everything. `--base_speed` limits the mobile base.
 5. `--torso_all_directions`: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
+
+## Body tracking
+
+With `--body_tracking` the robot follows your body instead of only your hands: shoulders and hands move the arms, elbows
+the arms' posture, the chest the torso, the headset the robot's head, and your steps the base.
+
+> **Not yet checked on a robot, in a simulator or with a real headset's body data**, only in automatic tests with
+> a simulated operator. Keep the emergency stop in your hand and a second person at the robot.
+
+**You need** a Quest 3 or 3S, and an RB-Y1 Model A or M of version 1.0 to 1.3. [Measure body tracking](#measure-body-tracking) first. If shoulders, dropouts, bones or controllers fail, do not use this mode. If only the elbows fail, add `--disable elbow`; if only the chest fails, `--disable torso`.
+
+```bash
+venv/bin/python python/main.py --webxr --rby1_model m --body_tracking
+```
+
+### Start
+
+1. Allow body tracking when the browser asks. Face the way you want to work, 1 m away from desks and walls.
+2. Clear the robot's surroundings. **Stretch both arms straight forward, press right A, and keep them out** until the robot moves, about 1 second. This measures your arms. If the robot does not move, the panel says why.
+3. The robot goes to the ready pose. Bring your hands to where you want to work.
+4. Squeeze a grip. The arm stays where it is, and from there it follows your hand.
+
+### Controls
+
+| Hold or press | The robot |
+| --- | --- |
+| **Right A**, arms stretched forward | measures your arms, moves to the ready pose, then follows you |
+| **Right B** | stops, at any time |
+| **Right grip** / **left grip**, held | that arm goes to where your hand is, seen from your shoulder; its elbow follows yours |
+| **Both grips**, held | the torso also follows your chest: up and down, forward and backward, sideways, leaning and turning |
+| **Left Y**, held | only the torso follows; the hands keep their place in front of the chest. Works after each arm was squeezed once |
+| **A grip**, held, and look around | the robot's head turns with the headset |
+| **A grip**, held, and a **stick** | drives and turns the base. Without a grip the sticks do nothing |
+| **A grip** and a **click of the left stick**, both held | the base follows your steps and turns, the torso holds (Model M only) |
+| **Triggers**, **left X** for 1 second | grippers, **48 V power cut**: as without body tracking |
+
+What is different:
+
+- **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
+- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on, the robot's hands come closer to its chest. Nothing stops them there: take care not to lean over your hands.
+- **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
+- **After your body was lost** ("Body lost"), the torso stops at once and the arms within a second. Release the grips and squeeze again.
+- The torso moves at up to 0.3 m/s and 45°/s, forward to 0.30 m (Model A 0.15 m), less while the base drives. It may not take every posture inside this range: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
+
+### First run
+
+One step after the other, with free hands and nothing in the grippers. Right A always moves the torso, both arms and the head to the ready pose.
+
+| Step | Add to the command | Try |
+| --- | --- | --- |
+| 1 | `--dry_run` | everything. The terminal prints the targets once per second; the robot stays where it is, so they begin there and not at the ready pose. With hanging arms it says "ARM CLOSE TO THE BODY", and the torso's target does not move |
+| 2 | `--disable right_arm,left_arm,elbow,head,base` | left Y: the torso. Right B, and covering the headset's view of your body |
+| 3 | `--disable torso,elbow,head,base` | one arm, then both. Squeeze again with the hand at another place |
+| 4 | `--disable elbow,head,base` | both grips, then left Y |
+| 5 | `--disable base` | head and elbows |
+| 6 | `--base_speed 0.1` | sticks with a grip, then the click of the left stick |
+
+Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
+
+`--body_tracking` cannot be combined with `--whole_body`, `--cartesian_position` or `--torso_all_directions`.
+
+### Messages
+
+| Panel | What to do |
+| --- | --- |
+| "Arm length not measured" | hold both arms straight forward, the controllers in view, and keep them there after right A |
+| "The headset does not see your body" | face forward, step away from walls and desks, press right A again |
+| "Body lost", "Not following" | release the grips, then squeeze again |
+| "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
+| "An arm is close to the robot's body" | move your hands away from your chest |
+| "The torso cannot reach this posture" | lean less, or do not crouch so low |
+| "The robot stopped following: ..." | press right A to start again from the ready pose |
 
 ## Start at boot
 
@@ -120,6 +192,7 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | Right B | control stream ends | stops |
 | Headset off or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
 | Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works |
+| With `--body_tracking`: body not tracked for 0.2 s, or it jumps | torso stops, arms stop within 1 s; both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms stop |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
 
