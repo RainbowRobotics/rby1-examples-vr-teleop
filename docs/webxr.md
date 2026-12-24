@@ -109,9 +109,10 @@ With `--body_tracking` the robot follows your body instead of only your hands: s
 the arms' posture, the chest the torso, the headset the robot's head, and your steps the base.
 
 > **Not yet checked on a robot or with a real headset's body data**, only with a simulated operator: in automatic tests
-> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. The numbers in this section come from there, mostly from a
-> development build of robot software 0.12.0; the section about the [headset around the neck](#headset-around-the-neck)
-> has none from a simulator. Keep the emergency stop in your hand and a second person at the robot.
+> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. The numbers in this section come from there, mostly from
+> a development build of robot software 0.12.0. The released version and a real robot can behave differently. The
+> section about the [headset around the neck](#headset-around-the-neck) has none from a simulator. Keep the emergency
+> stop in your hand and a second person at the robot.
 
 **You need** a Quest 3 or 3S, and an RB-Y1 Model A or M of version 1.0 to 1.3. [Measure body tracking](#measure-body-tracking) first. If shoulders, dropouts, bones or controllers fail, do not use this mode. If only the elbows fail, add `--disable elbow`; if only the chest fails, `--disable torso`.
 
@@ -143,15 +144,18 @@ venv/bin/python python/main.py --webxr --rby1_model m --body_tracking
 What is different:
 
 - **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
-- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. **Keep your hands away from your chest, and do not lean or turn over them.** The program tries to keep the arms 5 cm away from the torso, but this is no protection: with fast, turning hands near a moving torso only 1 to 4 cm were left in the simulator. It knows neither the grippers nor what they hold.
+- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. **Keep your hands away from your chest, and do not lean or turn over them.** The program tries to keep the arms 5 cm away from the torso, but this is no protection: **an arm can touch the torso.** With fast, turning hands near a moving torso only 0.1 cm (Model M) and 0.3 cm (Model A) was left in the simulator. The program knows neither the grippers nor what they hold.
 - **The robot's hand cannot come as close to the shoulder as yours.** It stops where the robot's elbow is bent as far as it goes.
+- **A hand above the shoulder can stay behind yours**, and so can a hand beside the head or behind the body. The robot's elbows stay below its shoulders: with an upper arm that is turned up farther, the robot can come to a posture that it does not allow, and stops itself. The panel then says "A hand stays behind". With versions 1.0 to 1.2 the arms also stay a little more bent than with 1.3 and the hands turn less far, for the same reason.
 - **The two arms can hit each other. Nothing keeps them apart**, because two hands have to be able to work on one thing. With Model M they can touch when its hands are less than about 0.25 m apart, with `--disable elbow` already at 0.4 m. Do not cross your arms.
 - **The robot's hand turns less far than yours**, with version 1.3 much less. At the end of its wrist it keeps its place and stops turning. With your elbow or hand at another place it can turn farther.
 - **When the two arms come close to each other, the elbows stop following yours** and take the robot's own posture, so that they do not push the arms together. The hands go on, but with version 1.3 they can then be up to 3 cm off. At a hand distance of about 0.4 m (version 1.3) or 0.3 m (versions 1.0 to 1.2) about half of your elbow motion is left.
 - **Face the way the robot's chest does when you squeeze.** If your shoulders are turned by more than 30° against it, nothing follows, and the panel says which way to turn. After walking to another place, press right A again.
 - **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
 - **After your body was lost** ("Body lost"), the program stops moving the targets of the torso at once and those of the arms within a second. The robot is behind its targets and comes to rest later: in the simulator 1.4 to 3.3 s after the loss, its hands up to 16 cm farther. Release the grips and squeeze again.
-- **The robot can stop following by itself.** It sometimes ends the command of an arm or of the torso without a reason that the program could see, in the simulator every one to four minutes. Then the program stops everything and the panel says "The robot stopped following: ...". Press right A to start again.
+- **The robot sometimes ends the command of an arm or of the torso by itself**, without a reason in your motion, in the simulator every one to four minutes. The program then opens a new command stream within about 0.1 s, and you can go on. What was more than 10 cm or 30° away from your hand does not go on by itself: squeeze again. After three times within a minute the program stops instead and says "The robot stopped following: ...". Press right A to start again.
+- **The robot can stop itself with a fault**, Model A and Model M alike, for example when an arm comes to a posture that it does not allow ("Singularity"). Then nothing follows any more, and nothing moves until you start again: look at the robot, clear the way, stretch both arms and press right A. This resets the fault, and the robot goes to the ready pose. The program keeps the arms out of such postures, but a robot has other reasons for a fault too.
+- **The arms are soft only while they follow you.** Then they give way to a push. When control ends, by right B, by a fault or because the program ends, the robot holds them stiffly where they are. **A person or an object at the arm can then not push it away.** Keep everybody out of the reach of the arms.
 - The torso's target moves at up to 0.3 m/s and 45°/s (the torso itself can be faster for a moment, up to 0.45 m/s in the simulator), forward to 0.30 m (Model A 0.15 m), less while the base drives. Within this range it still cannot take every posture: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
 
 ### First run
@@ -195,7 +199,11 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
 | "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
-| "The robot stopped following: ..." | the robot itself ended the command of the named part. Press right A to start again from the ready pose |
+| "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest |
+| "An arm is close to a posture in which the robot stops itself" | move that hand back the way it came. It can also appear for a raised, nearly straight arm that is not in danger |
+| "The robot stopped following: ..." | the robot itself ended the command of the named part, for the fourth time within a minute, or all of them at once. Press right A to start again from the ready pose |
+| "Somebody else has ended the control of the robot" | another program or person has taken the robot over. Agree with them, then stretch both arms forward and press right A |
+| "The robot has stopped itself with a fault" | look at the robot, and for what holds an arm. Then stretch both arms forward and press right A: it resets the fault and moves the robot to the ready pose |
 
 ## Headset around the neck
 
@@ -285,7 +293,7 @@ What to know:
 PYTHON=venv/bin/python scripts/install_autostart.sh --rby1_model m   # any main.py options
 ```
 
-The page is then ready after every boot of the UPC, with the same PIN each time. The robot stays unpowered until you log in and press **Start VR**. When the robot loses power or faults, the program starts again on its own: log in and press **Start VR** again. Anyone who knows the PIN and reaches the page can move the robot; delete `~/.rby1_webxr/pin` and restart the service for a new one.
+The page is then ready after every boot of the UPC, with the same PIN each time. The robot stays unpowered until you log in and press **Start VR**. When the robot loses power or faults, the program starts again on its own: log in and press **Start VR** again. (With `--body_tracking` it goes on after a minor fault, which right A resets.) Anyone who knows the PIN and reaches the page can move the robot; delete `~/.rby1_webxr/pin` and restart the service for a new one.
 
 ## With the robot's hotspot
 
@@ -304,12 +312,15 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | Headset around the neck: VR was started again, or its view was reset | hold their pose and follow again only after right A | stops |
 | Another choice of how to wear the headset | hold their pose, and teleoperation ends. Right A starts it again | stops |
 | With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
+| With `--body_tracking`: the robot ends the command of one part by itself | all hold their pose for about 0.1 s and go on ([when not](#controls)). The fourth time within a minute, control ends until right A | stops for a moment, then drives on while the stick is held |
+| With `--body_tracking`: the robot stops itself with a minor fault, for example "Singularity" | hold their pose stiffly until right A | stops |
+| The robot loses its power or its servos, or has any other fault (without `--body_tracking` a minor one too) | the program ends | stops |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
 
 With `--body_tracking` the sticks stop together with the arms that follow. The grip of an arm that is switched off with `--disable` follows nothing: while it is held, the sticks go on moving the base although the body or the headset around the neck is lost. Open that grip to stop, or let go of the sticks.
 
-None of this replaces the emergency stop.
+A soft arm becomes stiff where the control stream ends: a person or an object at the arm can then not push it away. None of this replaces the emergency stop.
 
 ## Security
 

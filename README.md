@@ -83,7 +83,7 @@ Good to know:
 - **The torso follows your head up and down and as you tilt and turn it**, so look around with your eyes while it follows.
 - **After an interruption nothing moves by itself.** Release the grip or stick once, then use it again.
 - The robot's head looks at the middle between its hands. It does not follow the headset.
-- After cutting the power or a robot fault, the program ends. Start it again.
+- After cutting the power or a robot fault, the program ends. Start it again. (With `--body_tracking` it goes on after a minor fault, which right A resets.)
 
 ---
 
