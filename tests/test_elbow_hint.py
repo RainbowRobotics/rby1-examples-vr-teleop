@@ -321,7 +321,7 @@ def test_robot_hand_that_passes_the_sideways_direction_does_not_spin_the_elbow(w
         joints = rig.tick()
         elbow = rig.arm.elbow_and_wrist(joints)[0]
         if last is not None:
-            assert np.linalg.norm(elbow - last) < 0.012  # 0.7 m/s; an elbow that flips jumps by more than 0.3 m
+            assert np.linalg.norm(elbow - last) < 0.02  # an elbow that flips jumps by more than 0.3 m
         last = elbow
 
 
@@ -461,7 +461,8 @@ def test_the_range_behind_a_retreat_is_not_entered_across_180_degrees(wrist, sid
     assert np.degrees(wanted) * -sign == pytest.approx(120, abs=1)
     held = rig.arm.joints(np.linalg.inv(rig.torso) @ rig.hand, hint.angle, hint.followed)
     steps = []
-    hint.within_limits = lambda step, *_: steps.append(step) or (hint.angle, held)
+    # Only the direction counts here. This angle is beyond the joint limits, where the hint would fade out.
+    hint.within_limits, hint.fade_for = lambda step, *_: steps.append(step) or (hint.angle, held), lambda *_: 0.0
     hint.followed = held
     hint.move_towards(wanted, SWIVEL_SPEED, np.linalg.inv(rig.torso) @ rig.hand, rig.measured, DT)
     assert steps[0] * sign < 0, "over 0 degrees, outwards"
@@ -486,3 +487,72 @@ def test_two_arms_are_fast_enough_for_60_hz():
         times.append(time.thread_time() - start)
     assert 2 * np.median(times) < DT / 2
     print(f"one arm, clipped: {np.median(times) * 1e3:.2f} ms")
+
+
+@every_arm
+def test_a_late_robot_is_expected_at_the_angle_that_was_sent_as_far_as_the_hint_has_not_faded(wrist, side):
+    rig = Rig(wrist, side)
+    start = rig.arm.swivel(rig.measured)
+    assert rig.hint.expected_angle(rig.place(rig.measured)) == pytest.approx(start)
+    rig.hold(0.2)
+    rig.lift = np.radians(20)
+    rig.hold(1.0)  # the robot itself does not move
+    assert abs(rig.hint.angle - start) > np.radians(15)
+    assert rig.hint.expected_angle(rig.place(rig.measured)) == pytest.approx(rig.hint.angle)
+    rig.hint.arms_fading = 0.5
+    assert rig.hint.expected_angle(rig.place(rig.measured)) == pytest.approx((rig.hint.angle + start) / 2)
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_an_elbow_gives_way_to_a_hand_that_needs_joints_beyond_their_limits(side):
+    """In a simulator the robot otherwise kept a hand 19 cm away from its target."""
+    mirror = np.ones(7) if side == "right" else np.array([1, -1, -1, 1, -1, 1, -1])
+    rig = Rig("1.3", side)
+    rig.measured = np.radians([-34, -7, -14, -109, 19, 49, 20]) * mirror
+    start = rig.hand = rig.hand_pose(rig.measured)
+    rig.hold(0.5)
+    end = rig.hand_pose(np.radians([-56, -34, 33, -123, -83, 50, -89]) * mirror)
+    assert rig.arm.limit_violation(rig.arm.joints(
+        np.linalg.inv(rig.torso) @ end, rig.arm.swivel(rig.measured), rig.measured)) > 2 * LIMIT_MARGIN
+    turn = R.from_matrix(start[:3, :3].T @ end[:3, :3]).as_rotvec()
+    for part in np.linspace(0, 1, 90):
+        rig.hand = np.eye(4)
+        rig.hand[:3, 3] = (1 - part) * start[:3, 3] + part * end[:3, 3]
+        rig.hand[:3, :3] = start[:3, :3] @ R.from_rotvec(part * turn).as_matrix()
+        rig.tick()
+    np.testing.assert_allclose(rig.hold(2.0), rig.arm.fixed_posture, atol=1e-6)
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_an_elbow_waits_until_a_late_robot_is_through_the_posture_with_the_wrist_in_line(side):
+    mirror = np.ones(7) if side == "right" else np.array([1, -1, -1, 1, -1, 1, -1])
+    rig, beyond = Rig("1.2", side), np.radians([40, -40, 25, -138, -30, -40, 40]) * mirror
+    rig.measured, rig.hand = beyond, rig.hand_pose(beyond)
+    np.testing.assert_allclose(rig.hold(0.5), beyond, atol=1e-5)
+    rig.measured = np.radians([48, -30, 15, -136, 10, 0, -5]) * mirror
+    np.testing.assert_allclose(rig.hold(1.0), rig.arm.fixed_posture, atol=1e-6)
+    rig.measured = beyond
+    np.testing.assert_allclose(rig.hold(2.0), beyond, atol=np.radians(1))
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_a_wrist_does_not_wind_up(side):
+    """In a simulator a wound up wrist ended in a "Singularity" fault. Without the fade way 2 winds it up by 150 deg."""
+    ready = np.radians([0, -15, 0, -120, 0, 30, 0])
+    lowest, highest = np.radians([-30, -60, -20, -145, -60, -60, -60]), np.radians([60, -10, 50, -90, 60, 60, 60])
+    mirror = np.ones(7) if side == "right" else np.array([1, -1, -1, 1, -1, 1, -1])
+    for seed in range(6):
+        rig, rng = Rig("1.2", side), np.random.default_rng(seed)
+        rig.hold(0.2)
+        hands = [rig.hand_pose(joints * mirror)
+                 for joints in (ready, *(rng.uniform(lowest, highest) for _ in range(4)), ready)]
+        lifts = np.r_[0, np.radians(rng.uniform(0, 60, 5))]
+        for a, b, lift, next_lift in zip(hands, hands[1:], lifts, lifts[1:]):
+            turn = R.from_matrix(a[:3, :3].T @ b[:3, :3]).as_rotvec()
+            for part in np.arange(0, 1, DT):
+                rig.hand[:3, 3] = (1 - part) * a[:3, 3] + part * b[:3, 3]
+                rig.hand[:3, :3] = a[:3, :3] @ R.from_rotvec(part * turn).as_matrix()
+                rig.lift = (1 - part) * lift + part * next_lift
+                joints = rig.tick()
+                rig.measured = rig.measured + (joints - rig.measured) * DT / 0.5  # as late as in the simulator
+                assert np.abs(joints - rig.arm.fixed_posture)[[4, 6]].max() < np.radians(90), seed

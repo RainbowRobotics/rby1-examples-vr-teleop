@@ -13,6 +13,7 @@ import time
 from typing import Optional
 
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
 from body_input import SIDES, BodyGuard, body_pose, body_state, body_yaw, controller_state, head_state
@@ -27,10 +28,15 @@ from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.state import RobotState as CoreState
 from rby1_xr_teleop.xr_frame import ControllerState, XRFrame
 from settings import Settings
+from target_posture import TargetPosture
 from vr_control_state import VRControlState
 from vr_input import GRIP_PRESSED, STICK_RELEASED, OperatorInput
 
 CALIBRATION_S = 0.6  # the core takes the arm length from the last 0.5 s before right A
+# The motion to the ready pose ends after its time, also when an arm that gives way is still far behind.
+ARRIVAL_CHECK_S, READY_ATTEMPTS = 0.15, 3
+AT_REST_M, AT_REST_TURN = 0.01, math.radians(3)  # of a hand during the check
+READY_WITHIN_M = 0.05  # of a hand from its place in front of the chest
 TAKE_OVER_TIMEOUT_S = 2.0  # for a fresh state and a visible body after the ready pose
 ARM_GRACE_S = 1.0  # how long an arm goes on without the shoulder it is measured from
 MAX_STATE_AGE_S = 0.2
@@ -142,6 +148,9 @@ class BodyControl(ControlMode):
         self.robot = RobotKinematics(dyn_robot, joint_names)
         self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch))
         self.period_s = self.tick_s * self.send_every  # between two commands
+        self.target_posture = TargetPosture(dyn_robot, joint_names, self.limiter.reach)
+        self._ready = RobotKinematics(dyn_robot, joint_names)
+        self._ready.update(ready_joints(joint_names))
         self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names, self.period_s)
         self.core = XrTeleopCore(core_settings(args), RobotInfo(version=arm_version(robot_version),
                                                                 holonomic=args.rby1_model.lower() != "a"))
@@ -259,7 +268,7 @@ class BodyControl(ControlMode):
             problem = self._measure_arms(read_state, next_operator)
             if problem is None:
                 self.note = None
-                if not move_to_ready_pose():
+                if not self._reach_ready_pose(move_to_ready_pose, read_state, next_operator):
                     self.core.reset(self._measured(read_state()))
                     return False
                 problem = self._take_over(read_state, next_operator)
@@ -284,6 +293,34 @@ class BodyControl(ControlMode):
                 return NO_BODY
             self._step_core(self._frame(next_operator()), read_state())
         return self._press_a(read_state, next_operator, NO_ARM_LENGTH)
+
+    def _reach_ready_pose(self, move_to_ready_pose, read_state, next_operator) -> bool:
+        """The first squeeze ties the operator's hand to the pose of the robot's, so the arms have to be there."""
+        for _ in range(READY_ATTEMPTS):
+            if not move_to_ready_pose():
+                return False
+            if self.args.dry_run:  # the robot stays where it is
+                return True
+            moved_at = time.monotonic()
+            while read_state().received_at <= moved_at and time.monotonic() < moved_at + MAX_STATE_AGE_S:
+                next_operator()  # a state from the motion says nothing about its end
+            before, until = self._measured(read_state()), time.monotonic() + ARRIVAL_CHECK_S
+            while time.monotonic() < until:
+                next_operator()
+            after = self._measured(read_state())
+            changes = [np.linalg.inv(a) @ b for a, b in ((before.right_ee, after.right_ee),
+                                                         (before.left_ee, after.left_ee))]
+            at_rest = all(np.linalg.norm(change[:3, 3]) < AT_REST_M and turn_of(change) < AT_REST_TURN
+                          for change in changes)
+            if at_rest and self._hands_off_ready() < READY_WITHIN_M:
+                return True
+        logging.warning("The arms did not come to rest in the ready pose.")
+        return True
+
+    def _hands_off_ready(self) -> float:
+        """How far a hand is from its place in the ready pose, seen from the chest (m)."""
+        return max(np.linalg.norm((self.robot.pose(hand, TORSO) - self._ready.pose(hand, TORSO))[:3, 3])
+                   for hand in HAND.values())
 
     def _take_over(self, read_state, next_operator) -> Optional[str]:
         """Starts the core again from where the ready pose has left the robot, with the arm length it knows."""
@@ -474,7 +511,11 @@ class BodyControl(ControlMode):
         now = time.monotonic()
         dt = self.period_s if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
         self._commanded_at = now
-        self.limiter.near_collision(self.robot.joint_positions)  # first: every limit below uses the distances
+        # First, because every limit below uses the distances.
+        self.limiter.near_collision(self.robot.joint_positions, self.target_posture.joint_positions(
+            self.robot.joint_positions, self.robot.pose(TORSO), self._sent["torso"],
+            {side: self._sent[side] for side in SIDES},
+            {side: elbow.expected_angle(self.robot.joint_positions) for side, elbow in self.elbows.items()}))
         for side in SIDES:
             self._sent[side] = self._hand_to_send(side, dt)
         self._sent["torso"] = self._torso_to_send(now, dt)
@@ -514,9 +555,10 @@ class BodyControl(ControlMode):
         torso, shoulder = self.robot.pose(TORSO), self.robot.pose(SHOULDER[side])[:3, 3]
         if side in self._following:
             if side in self._resets:  # it has begun since the last command
-                self.limiter.start_hand(side, self.robot.pose(HAND[side]), torso)
+                self.limiter.start_hand(side, self.robot.pose(HAND[side]), self._sent["torso"])
             target = self._target.right_ee if side == "right" else self._target.left_ee
-            self._held[side] = "base", self.limiter.follow_hand(side, target, torso, shoulder, self.robot.reach, dt)
+            self._held[side] = "base", self.limiter.follow_hand(
+                side, target, self._sent["torso"], shoulder, self.robot.reach, dt)
             return self._held[side]
         reference, pose = self._held[side]
         if "torso" in self._following and reference == "base":
@@ -596,6 +638,16 @@ class BodyControl(ControlMode):
         if now - self._warned_at.get(topic, -math.inf) >= WARNING_PERIOD_S:
             self._warned_at[topic] = now
             logging.warning(message)
+
+
+def ready_joints(joint_names: list) -> np.ndarray:
+    names = [f"torso_{i}" for i in range(6)] + [f"{side}_arm_{i}" for side in SIDES for i in range(7)]
+    degrees = dict(zip(names, Settings.ready_pose_deg))
+    return np.deg2rad([degrees.get(name, 0.0) for name in joint_names])
+
+
+def turn_of(pose: np.ndarray) -> float:
+    return float(np.linalg.norm(Rotation.from_matrix(pose[:3, :3]).as_rotvec()))
 
 
 def pitch_deg(pose: np.ndarray) -> float:

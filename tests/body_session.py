@@ -45,6 +45,7 @@ class RecordingLimiter:
     near, out_of_reach = frozenset(), None  # near: the arms that are close to something
     torso_stopped, stopped_hands, torso_goal = False, frozenset(), np.eye(4)
     nearest = ()
+    reach = None  # only TargetPosture uses it
 
     def __init__(self, dyn_robot, joint_names, model, torso_max_pitch):
         self.model, self.torso_max_pitch, self.calls = model, torso_max_pitch, []
@@ -72,7 +73,7 @@ class RecordingLimiter:
         self.head = self.head if target is None else np.array(target)
         return self.head
 
-    def near_collision(self, joint_positions):
+    def near_collision(self, joint_positions, at_targets):
         return bool(self.near)
 
     def near_arms(self):
@@ -83,6 +84,14 @@ class RecordingLimiter:
 
     def unreachable(self, torso_pose):
         return self.out_of_reach
+
+
+class MeasuredPosture:
+    def __init__(self, dyn_robot, joint_names, torso_reach):
+        pass
+
+    def joint_positions(self, measured, torso_measured, torso_target, hands, elbow_angles):
+        return measured
 
 
 class RecordingElbow:
@@ -96,6 +105,9 @@ class RecordingElbow:
 
     def hold(self):
         self.calls.append("hold")
+
+    def expected_angle(self, joint_positions):
+        return 0.0
 
     def update(self, *arguments):
         names = ("shoulder elbow wrist outward hand_target torso_pose joint_positions engaged near_collision nearest "
@@ -212,10 +224,13 @@ class JointedRobot(FollowingRobot):
     """
 
     HAND_GAIN, POSTURE_GAIN = 20.0, 4.0  # 1/s
+    # How late the arms and the torso follow (s). In the MuJoCo simulator, robot software 0.10.6: about 0.5 and 0.25.
+    arm_delay_s = torso_delay_s = 0.0
 
     def __init__(self, clock, model, version):
         super().__init__(clock, version)
-        self.robot_model, self.q, self.postures = model, model.q(), {}
+        self.robot_model, self.q = model, model.q()
+        self.received = []  # (time, targets, the postures of both arms)
         names = model.joint_names
         self.columns = {TORSO: [names.index(f"torso_{i}") for i in range(6)],
                         **{LINKS[side]: [names.index(f"{side}_arm_{i}") for i in range(7)] for side in SIDES}}
@@ -256,25 +271,34 @@ class JointedRobot(FollowingRobot):
         if component.child("set_mobility_command") is None:
             return None
         sent = SentCommand.parse(builder)
-        elbows = {}
+        elbows, postures = {}, {}
         for side in SIDES:
             arm = component.child("set_body_command").child(f"set_{side}_arm_command")
             posture, _, *gains = arm.arguments("set_nullspace_joint_target")
-            self.postures[side] = posture
+            postures[side] = posture
             elbows[f"{side}_elbow"] = posture if tuple(gains) == ELBOW_GAINS else None
-        return BodyTargets(
+        targets = BodyTargets(
             torso=sent.targets[TORSO], right_hand=sent.targets[RIGHT_ARM], left_hand=sent.targets[LEFT_ARM],
             right_reference=sent.references[RIGHT_ARM], left_reference=sent.references[LEFT_ARM],
             head=None if sent.head is None else np.array(sent.head),
             base_velocity=(*sent.base_linear.tolist(), sent.base_angular), **elbows,
             reset_reference=frozenset(part for part, link in LINKS.items() if sent.resets[link]))
+        self.received.append((self.clock.now, targets, postures))
+        return targets
+
+    def _received(self, delay_s):
+        """What was sent so long ago in this stream, or at its beginning."""
+        begin = self.events("stream.create")[-1]
+        stream = [entry for entry in self.received[-60:] if entry[0] >= begin]
+        return ([entry for entry in stream if entry[0] <= self.clock.now - delay_s] or stream[:1])[-1]
 
     def _follow(self, targets, dt):
-        self._reach(TORSO, "base", targets.torso, None, dt)
+        self._reach(TORSO, "base", self._received(self.torso_delay_s)[1].torso, None, dt)
         self._update_poses()
+        _, late, postures = self._received(self.arm_delay_s)
         for side in SIDES:
-            self._reach(LINKS[side], getattr(targets, f"{side}_reference"), getattr(targets, f"{side}_hand"),
-                        self.postures[side], dt)
+            self._reach(LINKS[side], getattr(late, f"{side}_reference"), getattr(late, f"{side}_hand"),
+                        postures[side], dt)
         if targets.head is not None:
             self.q[self.head] += 0.3 * (targets.head - self.q[self.head])
         self._update_poses()
@@ -486,6 +510,7 @@ class BodySession:
             monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)
             monkeypatch.setattr(body_control, "BodyCommandBuilder", PassingBuilder)
             monkeypatch.setattr(body_control, "ElbowHint", RecordingElbow)
+            monkeypatch.setattr(body_control, "TargetPosture", MeasuredPosture)
         create = body_control.BodyControl.create.__func__
 
         def create_and_keep(cls, *args):

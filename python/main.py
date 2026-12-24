@@ -137,10 +137,7 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
         logging.warning("The robot did not become ready. Skipping the ready pose.")
         return True
 
-    ready_pose = np.deg2rad(
-        [0.0, 45.0, -80.0, 45.0, 0.0, 0.0] +
-        [0.0, -15.0, 0.0, -120.0, 0.0, 30.0, 0.0] +
-        [0.0, 15.0, 0.0, -120.0, 0.0, 30.0, 0.0])
+    ready_pose = np.deg2rad(Settings.ready_pose_deg)
     if cartesian_position:
         body_command = rby.JointPositionCommandBuilder()
     else:

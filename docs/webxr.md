@@ -106,8 +106,9 @@ Add one thing at a time, with the emergency stop in your hand:
 With `--body_tracking` the robot follows your body instead of only your hands: shoulders and hands move the arms, elbows
 the arms' posture, the chest the torso, the headset the robot's head, and your steps the base.
 
-> **Not yet checked on a robot, in a simulator or with a real headset's body data**, only in automatic tests with
-> a simulated operator. Keep the emergency stop in your hand and a second person at the robot.
+> **Not yet checked on a robot or with a real headset's body data**, only with a simulated operator: in automatic tests
+> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. All numbers below come from there. Keep the emergency stop
+> in your hand and a second person at the robot.
 
 **You need** a Quest 3 or 3S, and an RB-Y1 Model A or M of version 1.0 to 1.3. [Measure body tracking](#measure-body-tracking) first. If shoulders, dropouts, bones or controllers fail, do not use this mode. If only the elbows fail, add `--disable elbow`; if only the chest fails, `--disable torso`.
 
@@ -140,12 +141,13 @@ What is different:
 
 - **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
 - **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. The arms stop about 5 cm away from the torso. This comes from a simplified model of the robot without the things in its hands, so take care not to lean or turn over your hands.
-- **The two arms are not kept apart from each other.** With Model M the arms can touch when its hands are less than about 0.3 m apart.
-- **When the two arms come close to each other, the elbows stop following yours** and take the robot's own posture, so that they do not push the arms together. The hands go on. At a hand distance of about 0.4 m (version 1.3) or 0.3 m (versions 1.0 to 1.2) about half of your elbow motion is left.
+- **The robot's hand cannot come as close to the shoulder as yours.** It stops where the robot's elbow is bent as far as it goes.
+- **The two arms are not kept apart from each other.** With Model M the arms can touch when its hands are less than about 0.25 m apart, with `--disable elbow` already at 0.4 m.
+- **When the two arms come close to each other, the elbows stop following yours** and take the robot's own posture, so that they do not push the arms together. The hands go on, but with version 1.3 they can then be up to 3 cm off. At a hand distance of about 0.4 m (version 1.3) or 0.3 m (versions 1.0 to 1.2) about half of your elbow motion is left.
 - **Face the way the robot's chest does when you squeeze.** If your shoulders are turned by more than 30° against it, nothing follows, and the panel says which way to turn. After walking to another place, press right A again.
 - **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
 - **After your body was lost** ("Body lost"), the torso stops at once and the arms within a second. Release the grips and squeeze again.
-- The torso moves at up to 0.3 m/s and 45°/s, forward to 0.30 m (Model A 0.15 m), less while the base drives. Within this range it still cannot take every posture: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
+- The torso's target moves at up to 0.3 m/s and 45°/s (the torso itself can be faster for a moment, up to 0.45 m/s in the simulator), forward to 0.30 m (Model A 0.15 m), less while the base drives. Within this range it still cannot take every posture: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
 
 ### First run
 
@@ -173,12 +175,12 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | "Body lost", "Not following" | release the grips, then squeeze again |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
 | "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
-| "No new data from the robot" | check the network to the robot; then release the grips and squeeze again |
+| "No new data from the robot" | check the network to the robot; then release the grips and squeeze again. If the message stays, start the program again |
 | "An arm is close to the robot's body" | move your hands away from your chest, or turn back |
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
 | "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
-| "The robot stopped following: ..." | press right A to start again from the ready pose |
+| "The robot stopped following: ..." | the robot itself ended the command of the named part. Press right A to start again from the ready pose |
 
 ## Start at boot
 

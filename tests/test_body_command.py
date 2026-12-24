@@ -272,6 +272,22 @@ def test_a_hand_with_a_near_arm_only_moves_away_from_the_torso_and_goes_along_wi
     assert pushed[0, 3] - moved[0, 3] == pytest.approx(0.01, abs=1e-6)
 
 
+def test_a_hand_does_not_come_closer_to_the_shoulder_than_the_elbow_bends(robot, hand):
+    _, start, follow_hand = hand
+    shoulder = robot.pose(robot.ready(), "link_right_arm_0")[:3, 3]
+    target = np.array(start)
+    target[:3, 3] = shoulder + [0.05, 0.0, 0.0]
+    for _ in range(90):
+        moved = follow_hand(target)
+    folded = robot.pose(robot.q(right_arm_3=-144), "link_right_arm_6", "link_right_arm_0")
+    assert np.linalg.norm(moved[:3, 3] - shoulder) == pytest.approx(np.linalg.norm(folded[:3, 3]), abs=1e-3)
+    outside = shoulder + 1.5 * (moved[:3, 3] - shoulder)
+    target[:3, 3] = outside
+    for _ in range(30):
+        moved = follow_hand(target)
+    assert moved[:3, 3] == pytest.approx(outside, abs=1e-3), "the way back is free"
+
+
 # Self-collision
 
 FOREARM_AT_CHEST = {"right_arm_0": -20, "right_arm_1": -15, "right_arm_2": 30, "right_arm_3": -130, "left_arm_1": 60}
@@ -322,6 +338,14 @@ def test_torso_may_move_with_a_near_forearm_that_comes_along(model_m):
     for _ in range(30):
         moved = follow(limiter, q, torso(0.30, 0, start[2, 3]), hands_on_chest=frozenset({"right"}))
     assert moved[0, 3] > start[0, 3] + 0.1
+
+
+def test_an_arm_on_its_way_to_the_torso_counts_as_close_but_not_one_on_its_way_to_the_other_arm(model_m):
+    limiter, ready = limiter_at(model_m), model_m.ready()
+    assert not limiter.near_collision(ready, at_targets=model_m.ready(**FOREARM_AT_CHEST))
+    assert limiter.near_arms() == {"right"} and not limiter.near_links()
+    limiter.near_collision(ready, at_targets=model_m.ready(right_arm_2=30, left_arm_2=-30))
+    assert limiter.near_arms() == set()
 
 
 def test_torso_may_move_while_the_hands_are_close_to_each_other(model_m):

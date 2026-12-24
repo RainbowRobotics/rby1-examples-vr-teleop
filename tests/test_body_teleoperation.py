@@ -13,10 +13,11 @@ from scipy.spatial.transform import Rotation
 from body_command import (HAND_SPEED, HAND_TURN_SPEED, HEAD_SPEED, TORSO_ACCELERATION, TORSO_SPEED, TORSO_TURN_SPEED,
                           TORSO_X_MAX_BASE_MOVING, TORSO_X_RANGE, TORSO_Y_RANGE, TORSO_Z_RANGE, SelfDistance, arm_side,
                           lean_and_yaw)
-from body_session import GRIPS, LINKS, NO_GRIPS, SIDES, BodySession, body_control
+from body_session import GRIPS, LINKS, NO_GRIPS, SIDES, BodySession, JointedRobot, body_control
 from elbow_hint import SWIVEL_SPEED, ArmGeometry, ElbowHint
 from fake_robot import RIGHT_ARM, TORSO
 from robot_models import RobotModel
+from rby1_xr_teleop.scripted import HAND_REST
 from settings import Settings
 
 PERIOD_S = 1 / 30
@@ -486,6 +487,40 @@ def test_the_arms_stay_away_from_the_torso(run, model, motion):
     assert yaw == pytest.approx({turn_fast: 40, turn_far: 45, lean_over_the_hands: 0}[motion], abs=1)
     assert body_control.ARM_IS_CLOSE in [status.get("note") for _, status in s.statuses]
     assert (s.note_at("end") == body_control.ARM_IS_CLOSE) == (motion is not turn_fast)
+
+
+def reach_for_the_chest(s):
+    yield from s.move(1.0, right_hand=(0.02, 0.15, -0.25))
+
+
+def snatch_to_the_chest(s):
+    yield from s.move(0.25, right_hand=(0.02, 0.15, -0.25), left_hand=(0.02, -0.15, -0.25))
+
+
+def elbows_out_over_the_lap(s):
+    yield from s.move(2.0, right_hand=np.add(HAND_REST, (-0.05, 0, -0.15)),
+                      left_hand=np.add(HAND_REST, (-0.05, 0, -0.15)))
+    yield 1.5
+    yield from s.move(1.0, lean=(0.2, 0.0), right_hand=np.add(s.op.right_hand, (-0.2, 0, 0)),
+                      left_hand=np.add(s.op.left_hand, (-0.2, 0, 0)), elbow_lift_deg=80)
+
+
+@pytest.mark.parametrize("motion", [reach_for_the_chest, snatch_to_the_chest, turn_fast, lean_over_the_hands,
+                                    elbows_out_over_the_lap])
+def test_the_arms_stay_away_from_the_torso_of_a_robot_that_is_late(run, model, monkeypatch, motion):
+    """An impedance-controlled robot is so far behind that its measured distances come too late for a brake."""
+    monkeypatch.setattr(JointedRobot, "arm_delay_s", 0.5)
+    monkeypatch.setattr(JointedRobot, "torso_delay_s", 0.25)
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("motion")
+        yield from motion(s)
+        yield 3.0
+
+    s = run(model, script)
+    assert 0.03 < arm_to_torso(s, model, "motion") < 0.12
 
 
 def test_only_the_arm_that_is_close_turns_its_elbow(run, model):

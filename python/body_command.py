@@ -34,10 +34,13 @@ BASE_LINEAR_ACCELERATION, BASE_TURN_ACCELERATION = 1.0, 1.0  # m/s^2, rad/s^2
 NEAR_COLLISION_M = 0.05
 NEAREST_PAIRS = 30  # arms at the torso make many pairs, and the two arms must not be missing behind them
 BRAKING_CHECK_M = 0.20  # pairs farther apart are out of reach even at full speed
-# A hand slows down before its arm is near the torso, with an allowance for how far the robot is behind its targets.
-HAND_BRAKING, ROBOT_LAG_S = 5.0, 0.1  # m/s^2, s
+# A hand slows down before its arm is near the torso. How far the robot is behind its targets does not matter here,
+# because the distances are taken at the targets too.
+HAND_BRAKING, HAND_REACTION_S = 5.0, 0.1  # m/s^2, s
 STOPPED_WITHIN_M = 0.01  # farther away the hand only gets slower, which the operator need not be told
 CONTACT_PASSES = 3  # near pairs are handled one by one, and the second may undo a part of the first
+# A hand stops where right_arm_3 is this far from its limit. Beyond, the arm keeps its place and the elbow wanders.
+FOLDED_MARGIN = np.deg2rad(5)
 
 # A limit in a command replaces the robot's own.
 COMMAND_LIMITS = {
@@ -194,10 +197,21 @@ def step_towards(pose: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
     return step
 
 
+def folded_reach(dyn_robot, joint_names: list, limits: dict) -> float:
+    """The distance between shoulder and wrist of an arm that is bent as far as it goes (m)."""
+    joint_names = list(joint_names)
+    state = dyn_robot.make_state(["link_right_arm_0", "link_right_arm_6"], joint_names)
+    folded = np.zeros(len(joint_names))
+    folded[joint_names.index("right_arm_3")] = limits["right_arm_3"][0] + FOLDED_MARGIN
+    state.set_q(folded)
+    dyn_robot.compute_forward_kinematics(state)
+    return float(np.linalg.norm(dyn_robot.compute_transformation(state, 0, 1)[:3, 3]))
+
+
 def closing_speed_allowed(distance: float) -> float:
-    """The speed from which a hand, noticed ROBOT_LAG_S late, still stops NEAR_COLLISION_M away."""
+    """The speed from which a hand, noticed HAND_REACTION_S late, still stops NEAR_COLLISION_M away."""
     room = max(0.0, distance - NEAR_COLLISION_M)
-    return HAND_BRAKING * (np.sqrt(ROBOT_LAG_S**2 + 2 * room / HAND_BRAKING) - ROBOT_LAG_S)
+    return HAND_BRAKING * (np.sqrt(HAND_REACTION_S**2 + 2 * room / HAND_BRAKING) - HAND_REACTION_S)
 
 
 class TargetLimiter:
@@ -208,6 +222,7 @@ class TargetLimiter:
         self.distances = SelfDistance(dyn_robot, joint_names)
         limits = command_limits(dyn_robot, joint_names)
         self.reach = TorsoReach(dyn_robot, joint_names, {name: limits[name] for name in TORSO_JOINTS})
+        self.folded_reach = folded_reach(dyn_robot, joint_names, limits)
 
         ranges = np.array([TORSO_X_RANGE[model], TORSO_Y_RANGE[model], TORSO_Z_RANGE])
         self.torso_position = SmoothFollower(ranges[:, 0], ranges[:, 1], TORSO_SPEED, TORSO_ACCELERATION)
@@ -223,7 +238,8 @@ class TargetLimiter:
         ranges = np.array([limits["head_0"], limits["head_1"]])
         self.head = SmoothFollower(ranges[:, 0] + HEAD_LIMIT_MARGIN, ranges[:, 1] - HEAD_LIMIT_MARGIN,
                                    HEAD_SPEED, HEAD_ACCELERATION)
-        self.nearest: list = []
+        self.nearest: list = []  # pairs at the measured joints
+        self.nearest_at_targets: list = []  # and at those that the robot is on its way to
 
     def reset(self, torso_pose_measured: np.ndarray, head_measured: Optional[np.ndarray] = None) -> None:
         """Targets start from where the robot is, at rest."""
@@ -236,7 +252,7 @@ class TargetLimiter:
         if head_measured is not None:
             # The robot refuses a head target beyond its limits, so here the start does not widen the range.
             self.head.reset(np.clip(head_measured, self.head.lower, self.head.upper))
-        self.nearest = []
+        self.nearest, self.nearest_at_targets = [], []
 
     def limit_torso_pose(self, target: Optional[np.ndarray], dt: float, base_moving: bool = False,
                          hands_on_chest: frozenset = frozenset(), hands_following: frozenset = frozenset()
@@ -277,33 +293,47 @@ class TargetLimiter:
         return within_reach(target, shoulder, reach)
 
     def start_hand(self, side: str, hand: np.ndarray, torso_pose: np.ndarray) -> None:
-        """A hand begins to follow from this pose. Both are measured, in the base frame."""
+        """A measured hand begins to follow, seen from the torso target that was sent last. Both in the base frame."""
         self.hands[side] = hand, np.linalg.inv(torso_pose) @ hand
 
     def follow_hand(self, side: str, target: np.ndarray, torso_pose: np.ndarray, shoulder: np.ndarray, reach: float,
                     dt: float) -> np.ndarray:
-        """The next hand target on the way to `target`: within the speed limits, the reach and away from the torso.
+        """The next hand target on the way to `target`: within the speed limits, the reach and away from the torso and
+        from the shoulder.
 
+        `torso_pose` is the torso target that was sent last. Seen from the measured torso, a hand at rest would move on
+        for as long as the torso is still catching up.
         Where the arm is near the torso, the hand goes along with the chest and may only move away from it. It is not
         kept from the other arm, because two hands have to be able to work on one thing.
         """
         dt = min(dt, SmoothFollower.LONGEST_STEP_S)
         last, on_chest = self.hands[side]
         moved = step_towards(last, self.limit_hand(target, shoulder, reach), dt)
-        hand = self._kept_from_torso(side, torso_pose @ on_chest, moved, dt)
+        hand = self._kept_away(side, torso_pose @ on_chest, moved, shoulder, dt)
         hand = self.limit_hand(hand, shoulder, reach)
         self.hands[side] = hand, np.linalg.inv(torso_pose) @ hand
         return hand
 
-    def _kept_from_torso(self, side: str, carried: np.ndarray, hand: np.ndarray, dt: float) -> np.ndarray:
-        """`hand` without what brings its arm too close to the torso, compared with `carried`, fixed to the chest."""
+    def _kept_away(self, side: str, carried: np.ndarray, hand: np.ndarray, shoulder: np.ndarray, dt: float
+                   ) -> np.ndarray:
+        """`hand` without what brings its arm too close to the torso, compared with `carried`, fixed to the chest, or
+        what bends the arm farther than it can.
+        """
         self.stopped_hands.discard(side)
         pairs = [pair if arm_side(pair.links[0]) else NearPair(pair.links[::-1], pair.points[::-1], pair.distance)
-                 for pair in self.nearest
+                 for pair in self.nearest + self.nearest_at_targets
                  if pair.distance < BRAKING_CHECK_M and {arm_side(link) for link in pair.links} == {side, None}]
         turn = R.from_matrix(hand[:3, :3] @ carried[:3, :3].T).as_rotvec()
         shift = hand[:3, 3] - carried[:3, 3]
-        for pair in pairs * CONTACT_PASSES:
+        from_shoulder = carried[:3, 3] - shoulder
+        distance = max(np.linalg.norm(from_shoulder), 1e-9)
+        from_shoulder /= distance
+        # A target that is too close already, because the shoulder has moved, goes back at the speed of a hand.
+        closer_by = max(distance - self.folded_reach, -HAND_SPEED * dt)
+        for pair in ([None] + pairs) * CONTACT_PASSES:
+            if pair is None:
+                shift = shift + max(0.0, -from_shoulder @ shift - closer_by) * from_shoulder
+                continue
             link, (point, torso_point) = int(pair.links[0][-1]), pair.points
             if link < 3:  # an upper arm stays with its shoulder
                 continue
@@ -320,8 +350,6 @@ class TargetLimiter:
                 shift = shift + excess * away
                 if pair.distance < NEAR_COLLISION_M + STOPPED_WITHIN_M:
                     self.stopped_hands.add(side)
-        if not pairs:
-            return hand
         kept = np.eye(4)
         kept[:3, :3] = R.from_rotvec(turn).as_matrix() @ carried[:3, :3]
         kept[:3, 3] = carried[:3, 3] + shift
@@ -331,12 +359,15 @@ class TargetLimiter:
         """head_0 and head_1 on the way to `target`. None brings the head to rest."""
         return self.head.step(self.head.limit(None if target is None else np.asarray(target, dtype=float)), dt)
 
-    def near_collision(self, joint_positions: np.ndarray) -> bool:
+    def near_collision(self, joint_positions: np.ndarray, at_targets: Optional[np.ndarray] = None) -> bool:
         """Whether an arm is close to the torso or to the other arm. The robot does not prevent self-collisions.
 
         The limits of the torso and the hands use this measurement too, so it comes first in every period.
+        `at_targets` are the joints that the robot is on its way to. The limits need them as well: the arms are up to
+        half a second late, and a target that is stopped by the measured distance alone is already inside the torso.
         """
         self.nearest = self.distances.nearest(joint_positions)
+        self.nearest_at_targets = [] if at_targets is None else self.distances.nearest(at_targets)
         return any(pair.distance < NEAR_COLLISION_M for pair in self.nearest)
 
     def near_links(self) -> list:
@@ -344,8 +375,10 @@ class TargetLimiter:
         return [pair.links for pair in self.nearest if pair.distance < NEAR_COLLISION_M]
 
     def near_arms(self) -> set:
-        """The arms ("right", "left") that are close to anything."""
-        return {arm_side(link) for links in self.near_links() for link in links} - {None}
+        """The arms ("right", "left") that are close to anything, or on their way to the torso."""
+        ahead = [pair.links for pair in self.nearest_at_targets if pair.distance < NEAR_COLLISION_M]
+        to_torso = [links for links in ahead if None in map(arm_side, links)]
+        return {arm_side(link) for links in self.near_links() + to_torso for link in links} - {None}
 
     def unreachable(self, torso_pose: np.ndarray) -> Optional[str]:
         """Why the torso cannot take this pose, or None if it can. For the operator and the log only."""
@@ -355,7 +388,7 @@ class TargetLimiter:
         """Tells for a direction of the chest whether it leads to a contact that is already near."""
         now = np.r_[self.torso_position.value, self.torso_lean.value]
         velocity = np.r_[self.torso_position.velocity, self.torso_lean.velocity]
-        pairs = [pair for pair in self.nearest if pair.distance < BRAKING_CHECK_M]
+        pairs = [pair for pair in self.nearest + self.nearest_at_targets if pair.distance < BRAKING_CHECK_M]
         near = []
         for pair, closing_speed in zip(pairs, self._closing_rates(pairs, now, velocity, hands_on_chest)):
             braking_distance = max(0.0, closing_speed)**2 / (2 * self.torso_position.axis_acceleration)

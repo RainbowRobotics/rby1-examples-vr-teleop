@@ -26,6 +26,9 @@ LIMIT_MARGIN = np.deg2rad(5)  # the robot itself starts to push the joints back 
 ELBOW_OFFSET_HELD, ELBOW_OFFSET_FOLLOWED = 0.05, 0.10  # m
 SIDEWAYS_CONE = np.deg2rad(20)  # an arm along the zero direction has no angle either
 WRIST_FADE = np.deg2rad(15)  # around the wrist posture in which arm_4 and arm_6 turn about the same line
+# arm_4 or arm_6 this far from the fixed posture. A wrist that is wound up farther has to come back through arm_5 = 0,
+# where the robot stops with a "Singularity" fault. Seen in the MuJoCo simulator at 140 deg on version 1.2.
+WOUND_FOLLOWED, WOUND_FADED = np.deg2rad(70), np.deg2rad(90)
 # How fast the joints have to be to follow the hand, as a part of what they can do.
 LOAD_MOVING, LOAD_FOLLOWED, LOAD_FADED = 0.1, 0.3, 0.6
 FADE_BACK_S = 0.5
@@ -127,8 +130,13 @@ class ArmGeometry:
         self.upper = np.asarray(dyn_robot.get_limit_q_upper(state))[self.indices]
         self.fixed_posture = POSTURE[side]  # what the robot gets without a hint
         self.speed = np.asarray(dyn_robot.get_limit_qdot_upper(state))[self.indices]
-        # arm_6 turns link 5 about its own long axis, up to version 1.2: only the hand decides where that link is.
-        self.hand_carries_link_5 = abs(self.axes[4].direction @ self.axes[6].direction) > 0.99
+        # Up to version 1.2, arm_4 and arm_6 turn about the same line at arm_5 = 0.
+        self.wrist_can_align = abs(self.axes[4].direction @ self.axes[6].direction) > 0.99
+
+    @property
+    def hand_carries_link_5(self) -> bool:
+        """With such a wrist arm_6 turns link 5 about its own long axis: only the hand decides where that link is."""
+        return self.wrist_can_align
 
     def elbow_and_wrist(self, joints: np.ndarray) -> tuple:
         rotation = self.axes[0].rotation(joints[0]) @ self.axes[1].rotation(joints[1]) @ self.axes[2].rotation(joints[2])
@@ -170,6 +178,13 @@ class ArmGeometry:
         wrist_turn = (shoulder_turn @ rotation_3).T @ hand[:3, :3]
         return np.concatenate((three_joint_angles(shoulder_turn, self.axes[:3], near[:3]), [arm_3],
                                three_joint_angles(wrist_turn, self.axes[4:], near[4:])))
+
+    def turn_to(self, hand: np.ndarray, joints: np.ndarray) -> float:
+        """The angle by which the hand still has to turn from these joints to this pose."""
+        rotation = np.eye(3)
+        for axis, angle in zip(self.axes, joints):
+            rotation = rotation @ axis.rotation(angle)
+        return math.acos(min(1.0, max(-1.0, (np.sum(rotation * hand[:3, :3]) - 1) / 2)))
 
     def limit_violation(self, joints: np.ndarray) -> float:
         """How far a joint is inside the margin of its limits. The elbow angle does not change arm_3."""
@@ -246,6 +261,13 @@ class ElbowHint:
         self.move_towards(wanted, speed, hand, measured, dt)
         # A hand that the arm cannot take has no joints within the limits. The robot must not be asked to pass them.
         return np.clip(self.joints, self.arm.lower, self.arm.upper)
+
+    def expected_angle(self, joint_positions: np.ndarray) -> float:
+        """The elbow angle of a robot that has caught up: the one sent last, as far as the hint has not faded."""
+        measured = self.arm.swivel(np.asarray(joint_positions, dtype=float)[self.arm.indices])
+        if self.joints is None:
+            return measured
+        return wrapped(measured + (1 - max(self.fading, self.arms_fading)) * wrapped(self.angle - measured))
 
     def visible_body(self, body: tuple, engaged: bool, dt: float) -> tuple | None:
         """The body if the elbow may follow it now."""
@@ -357,7 +379,7 @@ class ElbowHint:
         held = self.arm.joints(hand, self.angle, measured if self.fading else self.followed)
         if held is None:  # out of reach: keep the last target
             return
-        self.fading = max(self.fading - dt / FADE_BACK_S, self.fade_for(held, dt))
+        self.fading = max(self.fading - dt / FADE_BACK_S, self.fade_for(held, hand, measured, dt))
         if self.fading:  # the robot picks the angle now, so go on from where it takes the arm
             self.angle = wrapped(self.angle + self.fading * wrapped(self.arm.swivel(measured) - self.angle))
             held = self.arm.joints(hand, self.angle, measured)
@@ -373,16 +395,25 @@ class ElbowHint:
         most = self.arm.speed * dt
         self.joints = self.joints + np.minimum(most, np.maximum(-most, target - self.joints))
 
-    def fade_for(self, held: np.ndarray, dt: float) -> float:
+    def fade_for(self, held: np.ndarray, hand: np.ndarray, measured: np.ndarray, dt: float) -> float:
         """How much of the hint has to go, from 0 to 1, for the hand to move on with the elbow at the same angle.
 
         When a hand turns arm_5 through 0, a held elbow needs half a turn of arm_4 and arm_6, which are too slow for it.
-        The hand would be pushed off its target. With the fixed posture the elbow gives way and the hand stays exact.
+        Another hand pose needs joints beyond their limits as long as the elbow is held. Both times the hand would be
+        pushed off its target. With the fixed posture the elbow gives way and the hand stays exact.
         """
         load = np.max(np.abs(wrapped(held - self.followed)) / (self.arm.speed * dt))
         for_speed = (load - LOAD_FOLLOWED) / (LOAD_FADED - LOAD_FOLLOWED)
         for_wrist = (1 - self.arm.wrist_freedom(held)) * min(1.0, load / LOAD_MOVING)  # a hand at rest keeps its elbow
-        return min(1.0, max(0.0, for_speed, for_wrist))
+        # A late robot is still in that posture when its target has left it. There it does not turn the hand and pushes
+        # the arm into the torso instead, as seen in the simulator.
+        for_late_wrist = 1 - self.arm.wrist_freedom(measured)
+        if for_late_wrist:
+            for_late_wrist *= min(1.0, self.arm.turn_to(hand, measured) / WRIST_FADE - 1)
+        wound = np.abs(held - self.arm.fixed_posture)[[4, 6]].max() if self.arm.wrist_can_align else 0.0
+        for_winding = (wound - WOUND_FOLLOWED) / (WOUND_FADED - WOUND_FOLLOWED)
+        for_limits = self.arm.limit_violation(held) / LIMIT_MARGIN - 1  # from the limit itself to as far beyond it
+        return min(1.0, max(0.0, for_speed, for_wrist, for_late_wrist, for_winding, for_limits))
 
     def within_limits(self, step: float, held: np.ndarray, hand: np.ndarray, dt: float) -> tuple:
         """As much of the step as keeps every joint out of its margin and below its speed: the angle and its joints."""
