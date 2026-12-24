@@ -17,6 +17,7 @@ import numpy as np
 from webxr_packet import GRIP, controller_pose, parse_pose, parse_wear
 
 REPORT_PERIOD_S = 5.0
+LONGEST_STALL_S = 2.0  # of the network; a headset that is silent for longer has gone to sleep or left VR
 SHORTEST_SLIDE_M = 0.10
 GRIP_HELD = 0.8
 # Pitch and outward yaw of the ray seen from the grip pose, as recorded in Meta's WebXR emulator.
@@ -87,6 +88,10 @@ class NeckCheck:
         for side, share in self._hands.items():
             self._add_hand(side, share, frame, now)
 
+    def is_over(self, now):
+        """Whether a frame that comes now belongs to another try."""
+        return now - self._last_at > LONGEST_STALL_S
+
     def _add_hand(self, side, share, frame, now):
         hand = frame["hands"].get(side)
         if hand is not None:  # a controller that has disappeared is still held
@@ -137,11 +142,10 @@ class HeadsetCheck:
     def event(self, reason):
         """May return a record for --log; body_check.py uses it."""
         self._print(f"input paused: {reason}")
+        if self._neck:  # also when it falls silent: there may be no other message
+            self._print(self._neck.result)
         if reason != "no input":  # a stalled network belongs into the gaps, a pause does not
-            self._last_arrival = None
-            if self._neck:
-                self._print(self._neck.result)
-                self._neck = None
+            self._last_arrival = self._neck = None
         self._slides.clear()
 
     def add(self, frame, now, age):
@@ -150,11 +154,13 @@ class HeadsetCheck:
         self._last_arrival = now
         self._ages.append(age)
         if parse_wear(frame) == "neck":
-            if self._neck is None:
+            if self._neck is None or self._neck.is_over(now):
                 self._neck = NeckCheck()
                 self.message = self._neck.INSTRUCTION
                 self._print(f"around the neck: {self.message}")
             self._neck.add(frame, now)
+        else:
+            self._neck = None
         for side, hand in frame["hands"].items():
             if side in self._angles and hand["tracked"] is True and hand["grip"] is not None:
                 self._add_hand(side, hand)

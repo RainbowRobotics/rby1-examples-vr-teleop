@@ -249,6 +249,51 @@ def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
                      "Robot: teleoperation"]
 
 
+def test_a_neck_session_that_outlived_the_choice_steers_nothing_but_right_b_works(bridge):
+    """main.py was started again without --body_tracking, where the head means something else."""
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a")
+        await stream(page, {"right": hand()}, wear="neck")
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(PRIMARY, GRIP))}, wear="neck"))
+        steered = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(SECONDARY,))}, wear="neck"))
+        stopped = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        robot.announce(state="press_a")
+        task = asyncio.create_task(stream(page, {"right": hand()}))
+        on_the_face = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        return steered, stopped, on_the_face
+
+    steered, stopped, on_the_face = with_http(scenario)
+    assert steered and all(packet == {"hands": {}, "paused": True} for packet in steered)
+    pressed = [packet["hands"]["right"]["buttons"]["secondaryButton"] for packet in stopped if packet["hands"]]
+    assert all(packet["paused"] for packet in stopped) and pressed and all(pressed)
+    assert "paused" not in on_the_face[-1]
+
+
+def test_a_headset_around_the_neck_that_falls_silent_gets_its_result(bridge):
+    server = bridge("--no_pin", "--check")
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        await stream(page, {"right": hand()}, wear="neck")
+        await stream(page, {"right": hand()}, wear="neck")
+        await asyncio.sleep(0.6)  # asleep: the page runs no more, but its connection stays
+
+    with_http(scenario)
+    server.stop()
+    lines = server.process.stdout.read().split("\n")
+    assert lines[lines.index("input paused: no input") + 1].startswith("around the neck: visible for 1 s"), lines
+
+
 def test_the_measurement_labels_the_log(bridge, tmp_path):
     log = tmp_path / "log.jsonl"
     server = bridge("--no_pin", "--check", "--body", "--high_fidelity_flag", "off", "--log", str(log))

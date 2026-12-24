@@ -316,6 +316,27 @@ def test_check_mode_judges_a_headset_around_the_neck():
     assert lines[-1] == "input paused: VR ended"
 
 
+def test_check_mode_begins_again_after_the_headset_has_slept():
+    """A headset that falls asleep sends nothing, not even that VR has ended."""
+    lines = []
+    check = HeadsetCheck(lines.append)
+    for now in (0.0, 0.5, 1.0, 2.5, 3.0):  # a stall of 1.5 s is a gap
+        if now == 2.5:
+            check.event("no input")
+        check.add(neck_frame(now), now, 0.01)
+    check.event("no input")
+    assert lines[-2] == "input paused: no input" and "visible for 3 s, longest gap 1.5 s" in lines[-1]
+    check.add(neck_frame(60.0), 60.0, 0.01)
+    check.add(neck_frame(61.0), 61.0, 0.01)
+    check.event("VR ended")
+    assert "visible for 1 s, longest gap 1.0 s" in lines[-1]
+    check.add(neck_frame(70.0), 70.0, 0.01)
+    check.event("no input")
+    check.add(frame(90.0), 90.0, 0.01)
+    check.event("VR ended")
+    assert lines[-1] == "input paused: VR ended", "on the face there is nothing to say about the neck"
+
+
 def test_check_mode_reports_the_slide_direction():
     lines = []
     check = HeadsetCheck(lines.append)

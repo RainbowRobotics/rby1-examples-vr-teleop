@@ -54,7 +54,7 @@ BODY = """
   });
   const granted = %s, body = new Map(joints);
   const request = navigator.xr.requestSession.bind(navigator.xr);
-  navigator.xr.requestSession = (mode, init) => { fakeBody.requested.push([mode, init]); return request(mode, init); };
+  navigator.xr.requestSession = (mode, init) => { fakeBody.requested.push([mode, init]); return request(mode, init).then((session) => window.vr = session); };
   Object.defineProperty(IWER.XRFrame.prototype, "body", {
     get: () => granted && fakeBody.requested.at(-1)[1].optionalFeatures?.includes("body-tracking") ? body : null });
   const getPose = IWER.XRFrame.prototype.getPose;
@@ -412,10 +412,56 @@ def test_the_operator_chooses_how_to_wear_the_headset(body_bridge):
     assert headset.requested == [["immersive-ar", {"requiredFeatures": ["local-floor"]}]]
     assert page.is_disabled("#around-neck") and page.is_checked("#around-neck")
 
+    headset.run("vr.end()")
+    assert page.is_enabled("#around-neck") and page.is_checked("#on-face"), "it is a new decision every time"
+    assert page.is_hidden("#neck-notes") and page.is_visible("text=with your chest too")
+
+    page.click("text=Around the neck")
     page.reload()
     page.locator("#wear").wait_for()
     assert page.is_checked("#on-face"), "every page load begins with the usual way"
     assert not headset.errors
+
+
+def test_start_vr_and_what_must_be_known_before_it_fit_into_a_small_window(body_bridge):
+    _, headset = body_bridge()
+    page = headset.page
+    page.set_viewport_size({"width": 1280, "height": 720})
+    page.reload()
+    page.click("text=Around the neck")
+    page.locator("#start:enabled").wait_for()
+    warning, start = page.locator("#neck-warning").bounding_box(), page.locator("#start").bounding_box()
+    assert page.evaluate("scrollY") == 0 and start["y"] + start["height"] <= 720
+    assert "tape" in page.inner_text("#neck-warning") and "Press right B before" in page.inner_text("#neck-warning")
+    assert warning["y"] + warning["height"] <= start["y"] < page.locator("#neck-notes").bounding_box()["y"]
+
+
+def test_the_panel_says_that_the_headset_moves_the_torso(body_bridge):
+    line = "Headset around the neck: it moves the torso"
+    server, headset = body_bridge(neck=True)
+    robot = RobotProgram(server, headset).run
+    for state in ("press_a", "ready_pose", "teleoperation"):
+        robot(state=state, note="Stretch both arms")
+        assert line in headset.panel and "Stretch both arms" in headset.panel
+    headset.run("vr.end()")
+    headset.start_vr()
+    robot()
+    assert "TELEOPERATION" in headset.panel and line not in headset.panel and not headset.errors
+
+
+def test_a_program_without_the_choice_ends_the_session_around_the_neck(body_bridge, tmp_path):
+    server, headset = body_bridge(neck=True)
+    server.stop()
+    restarted = BridgeProcess(tmp_path, "--no_pin", "--port", str(server.port))  # the last --port counts
+    try:
+        headset.page.locator("#message", has_text="cannot be used").wait_for(timeout=10000)
+        assert headset.page.is_enabled("#start") and headset.page.is_hidden("#wear")
+        headset.start_vr()
+        robot = RobotProgram(restarted, headset).run
+        assert "wear" not in robot()[-1] and "TELEOPERATION" in headset.panel
+    finally:
+        headset.context.close()
+        restarted.stop()
 
 
 def test_without_body_tracking_there_is_no_choice(teleoperation):

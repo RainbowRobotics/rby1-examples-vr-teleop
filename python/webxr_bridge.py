@@ -208,7 +208,7 @@ class Bridge:
                 self._pause(str(message.get("reason"))[:40])
                 return
             age = operator.clock.age(message, now)
-            fresh = age <= MAX_FRAME_AGE_S
+            fresh = age <= MAX_FRAME_AGE_S and self._offers(parse_wear(message))
             packet = self.converter.convert(message, now) if fresh else self.converter.pause(message)
         except MALFORMED_FRAME as error:
             logging.debug(f"Ignoring a malformed frame: {error!r}")
@@ -220,10 +220,16 @@ class Bridge:
         if parse_wear(message) != operator.wear:
             operator.wear = parse_wear(message)
             logging.info(f"The headset is now {'around the neck' if operator.wear == 'neck' else 'on the face'}")
+            if not self._offers(operator.wear):
+                logging.warning("This needs --body_tracking. The input is ignored, except right B.")
         if self.check:
             self.check.add(message, now, age)
         label = self.check.label if self.check else None
         self._log({"received": now, "age": age, **message, **({"check": label} if label else {})})
+
+    def _offers(self, wear):
+        """A page that outlived a restart of this program may still go on with what the last one offered."""
+        return wear == "head" or bool(self.page_options.get("neck"))
 
     def _log(self, record):
         if self.frame_log and record:

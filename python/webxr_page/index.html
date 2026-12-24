@@ -18,7 +18,7 @@
   #wear label { border-radius: .4em; border: 2px solid #56606e; background: #242a33; }
   #wear label:has(:checked) { border-color: #2f6fde; background: #1d3357; }
   #wear input { width: 1.4em; height: 1.4em; margin: 0 .6em 0 0; vertical-align: middle; }
-  #neck-notes li { margin: .5em 0; }
+  #neck-warning p, #neck-notes li { margin: .4em 0; }
   #body-controls.neck .face, #body-controls:not(.neck) .neck { display: none; }
 </style>
 <h1>RB-Y1 teleoperation</h1>
@@ -33,14 +33,22 @@
   <label><input type="radio" name="wear" id="on-face" autocomplete="off" checked><b>On the face</b>: the robot looks where you look</label>
   <label><input type="radio" name="wear" id="around-neck" autocomplete="off"><b>Around the neck</b>: you look at the robot itself</label>
 </fieldset>
+<!-- What must be known before the click stays above it. The rest is below, or the button would leave the window. -->
+<div id="neck-warning" hidden>
+  <p>Cover the sensor between the lenses with tape, or the headset falls asleep within seconds.
+  <p><b>Taking the headset off does not stop the robot then.</b> Press right B before you take it off.
+</div>
+<p><button id="start" disabled>Start VR</button></p>
 <div id="neck-notes" hidden>
   <ol>
-    <li>Cover the sensor between the lenses with tape, or switch it off in Meta Quest Developer Hub.
-      Otherwise the headset falls asleep within seconds.
-    <li>Press Start VR. Then hang the headset around your neck: tight and upright on the chest, the cameras forward.
+    <li>Press Start VR. Then hang the headset around your neck: high and upright, the strap tight, the cameras forward.
       It must not swing.
-    <li>Look at the robot. Its head stays still. Messages come as sound and vibration, and as text in the PC's terminal.
-    <li><b>Taking the headset off no longer stops the robot.</b> It follows only while you hold a grip. Right B stops it.
+    <li>Stand upright and press right A with both arms stretched straight forward. <b>The robot moves to the ready pose
+      without a grip.</b> Only right B stops that. Afterwards it follows only while you hold a grip or left Y.
+    <li>Look at the robot. Messages come as sound and vibration, and as text in the PC's terminal.
+    <li>Press right B before you take the headset off, and right A after you have hung it up again.
+    <li>Take the tape off when you are done. While the sensor is covered, taking the headset off does not stop the robot,
+      also when you wear it on the face again.
   </ol>
   <table>
     <tr><td>short, long, rising<td>teleoperation has started
@@ -51,7 +59,6 @@
     <tr><td>1 very long, low<td>the motor power is being cut
   </table>
 </div>
-<p><button id="start" disabled>Start VR</button></p>
 <table id="grip-controls">
   <tr><td>Right A<td>move to the ready pose, then start
   <tr><td>Right B<td>stop
@@ -110,6 +117,10 @@ function connect(pin) {
       sessionStorage.setItem("token", message.token);
       Object.assign(link, { admitted: true, retries: 0, body: message.body ?? false, neck: message.neck ?? false,
         sessionType: message.session ?? null });
+      if (session && wear === "neck" && !link.neck) { // restarted without --body_tracking
+        problem = "The PC program has changed and cannot be used with the headset around the neck.";
+        session.end();
+      }
     } else if (message.type === "refused") {
       link.refusal = pin && message.reason === "pin" ? "wrong pin" : message.reason;
     }
@@ -148,7 +159,7 @@ function showPage() {
   const aroundNeck = (session ? wear : chosenWear()) === "neck";
   element("wear").hidden = !link.neck;
   element("wear").disabled = session !== null;
-  element("neck-notes").hidden = !aroundNeck;
+  for (const notes of ["neck-warning", "neck-notes"]) element(notes).hidden = !aroundNeck;
   element("grip-controls").hidden = link.body || aroundNeck;
   element("body-controls").hidden = !link.body;
   element("body-controls").classList.toggle("neck", aroundNeck);
@@ -189,6 +200,8 @@ function panelText() {
   const lines = [...ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
     ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
     "B: stop"]];
+  // For somebody who has chosen it by mistake: with the headset on the face, every look around would move the torso.
+  if (wear === "neck") lines.splice(1, 0, "Headset around the neck: it moves the torso");
   if (robot.note) lines.push(robot.note);
   const title = robot.dry_run ? lines[0] + " (dry run, robot does not move)" : lines[0];
   return [title, ...lines.slice(1), ...bodyProblem()];
@@ -262,7 +275,13 @@ async function startVR() {
   bodyTracking = withBody ? { mode, seen: false, trackedAt: performance.now() } : null;
   const watch = wear === "neck" ? createWatch(signals.play) : null;
   problem = null; // of a second click while this one was pending
-  session.addEventListener("end", () => { pause("VR ended"); watch?.lose(); session = null; showPage(); });
+  session.addEventListener("end", () => {
+    pause("VR ended");
+    watch?.lose();
+    session = null;
+    element("on-face").checked = true; // around the neck is a new decision every time
+    showPage();
+  });
   session.addEventListener("visibilitychange", () => {
     if (session?.visibilityState === "visible") return;
     pause("headset menu or taken off");
@@ -461,13 +480,14 @@ function createPanel(gl) {
   let shown = null, heading = null;
 
   function write([title, ...lines]) {
-    context.clearRect(0, 0, WIDTH, HEIGHT);
-    context.fillStyle = "rgba(15, 18, 23, .8)"; context.fillRect(0, 0, WIDTH, HEIGHT);
+    context.font = "38px system-ui, sans-serif";
+    const parts = lines.flatMap(wrap);
+    canvas.height = Math.max(HEIGHT, 120 + 50 * parts.length); // this also clears it
+    context.fillStyle = "rgba(15, 18, 23, .8)"; context.fillRect(0, 0, WIDTH, canvas.height);
     context.fillStyle = "#fff"; context.textAlign = "center"; context.textBaseline = "middle";
     context.font = "bold 50px system-ui, sans-serif"; context.fillText(title, WIDTH / 2, 60, WIDTH - 40);
     context.font = "38px system-ui, sans-serif";
-    let y = 130;
-    for (const line of lines) for (const part of wrap(line)) { context.fillText(part, WIDTH / 2, y, WIDTH - 40); y += 50; }
+    parts.forEach((part, row) => context.fillText(part, WIDTH / 2, 130 + 50 * row, WIDTH - 40));
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvas);
   }
   function wrap(line) {
@@ -484,7 +504,7 @@ function createPanel(gl) {
     const target = Math.atan2(2 * (q.x * q.z + q.w * q.y), 1 - 2 * (q.x * q.x + q.y * q.y));
     heading ??= target;
     heading += 0.05 * Math.atan2(Math.sin(target - heading), Math.cos(target - heading));
-    const [s, c] = [Math.sin(heading), Math.cos(heading)], height = METRES * HEIGHT / WIDTH;
+    const [s, c] = [Math.sin(heading), Math.cos(heading)], height = METRES * canvas.height / WIDTH;
     return new Float32Array([c * METRES, 0, -s * METRES, 0, 0, height, 0, 0, s, 0, c, 0, p.x - 1.2 * s, p.y - 0.45, p.z - 1.2 * c, 1]);
   }
 
