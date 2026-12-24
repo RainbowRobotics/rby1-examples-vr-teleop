@@ -205,7 +205,7 @@ class Bridge:
             self._fresh_at = None
             logging.info(f"Input paused: {reason}")
             if self.check:
-                self.check.event(reason)
+                self._log(self.check.event(reason))
         self.robot.send(self.converter.pause())
 
     async def run(self):

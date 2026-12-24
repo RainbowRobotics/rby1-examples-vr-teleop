@@ -238,10 +238,11 @@ def test_the_measurement_labels_the_log(bridge, tmp_path):
 
     with_http(scenario)
     server.stop()
-    header, *frames = map(json.loads, log.read_text().splitlines())
+    header, *frames, aborted = map(json.loads, log.read_text().splitlines())
     assert header["high_fidelity_flag"] == "off" and "aiohttp" in header["user_agent"]
     assert "check" not in frames[0]
     assert frames[-1]["check"] == {"run": 1, "test": "calibration", "repeat": 1, "phase": "run"}
+    assert aborted == {"type": "aborted", "check": frames[-1]["check"]}, "the page left during the exercise"
 
 
 @pytest.mark.parametrize("options", [["--high_fidelity_flag", "on"], ["--check", "--high_fidelity_flag", "on"], ["--session", "xr"]])

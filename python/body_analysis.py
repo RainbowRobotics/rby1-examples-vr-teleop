@@ -10,7 +10,7 @@ The orientation of a joint is only compared with an earlier one of the same join
 such: the axes of the torso joints differ between the specification and the headset.
 """
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 import numpy as np
@@ -129,6 +129,23 @@ def make_repeat(samples):
         if all(abs(sample.time - press) >= PRESS_MARGIN_S for press in presses):
             repeat.phases.setdefault(sample.label["phase"], []).append(sample)
     return repeat
+
+
+def without_frozen(samples):
+    """The samples, without the bodies that only repeat an old pose for MAX_BODY_GAP_S or longer.
+
+    A browser may go on returning the last pose after the tracking was lost. A tracked body
+    is not expected to stay equal to the last digit in all joints. Shorter repeats are normal: the
+    page may draw faster than the headset estimates bodies.
+    """
+    result, seen = list(samples), [i for i, sample in enumerate(samples) if sample.body is not None]
+    changed = [n for n, i in enumerate(seen) if n == 0 or not np.array_equal(samples[i].body, samples[seen[n - 1]].body)]
+    for first, following in zip(changed, [*changed[1:], len(seen)]):
+        same = seen[first:following]
+        if samples[same[-1]].time - samples[same[0]].time >= MAX_BODY_GAP_S:
+            for i in same[1:]:
+                result[i] = replace(samples[i], body=None)
+    return result
 
 
 # Measured quantities. NaN where the body was missing for more than half of the time ----------
@@ -324,7 +341,7 @@ def _listed(values, digits=0, unit=""):
 def evaluate(samples, references=None):
     """The table for one run. `references`: {test: change shown by the inclinometer, per repeat}."""
     references = references or {}
-    samples = [sample for sample in samples if sample.label]
+    samples = without_frozen([sample for sample in samples if sample.label])
     repeats = split_repeats(samples)
     valid = {test: [r for r in found if repeat_problem(test, r) is None][:REPEATS] for test, found in repeats.items()}
 

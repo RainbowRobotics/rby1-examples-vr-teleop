@@ -57,6 +57,7 @@ class HeadsetCheck:
         return None
 
     def event(self, reason):
+        """May return a record for --log; body_check.py uses it."""
         self._print(f"input paused: {reason}")
         if reason != "no input":  # a stalled network belongs into the gaps, a pause does not
             self._last_arrival = None

@@ -70,7 +70,7 @@ Body tracking gives the operator's chest, shoulders and elbows. Browsers do not 
 | shoulder: straight arm | stretch both arms forward | 0.45 to 0.85 m from shoulder to controller, at most 3 cm between repeats |
 | elbow | raise the elbow, the hand stays | at least 60 % of the phone |
 
-Every exercise is done three times. The 0.5 s before and after a press of A do not count.
+Every exercise is done three times. The 0.5 s before and after a press of A do not count. A body that does not change at all for 0.2 s counts as missing: a browser may repeat the last pose after the tracking was lost.
 
 Then compare:
 

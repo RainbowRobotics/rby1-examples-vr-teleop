@@ -98,6 +98,9 @@ class Measurement:
             label = self.check.label
             self.log.append(json.dumps({"received": self.now, **message, **({"check": label} if label else {})}))
 
+    def interrupt(self):
+        self.log.append(json.dumps(self.check.event("headset menu or taken off")))
+
     def press(self, *buttons):
         self.show(0.2, pressed=buttons or (PRIMARY,))
 
@@ -119,7 +122,7 @@ class Measurement:
             change((step + 1) / 20)
             self.show(seconds / 20)
 
-    def repeat(self, change):
+    def repeat(self, change, held=1.6):
         self.operator.rest()
         if self.test in ("nod", "arms") or self.test.startswith("elbow"):
             self.operator.reach(0.25, -0.35)
@@ -129,7 +132,7 @@ class Measurement:
         self.move(change)
         self.show(0.6)
         self.press()
-        self.show(1.6)
+        self.show(held)
 
     def timed(self, seconds):
         self.operator.reach(0.3, -0.2)
@@ -244,6 +247,36 @@ def test_dropouts(good, gap, share, longest):
     assert (results["dropouts", "frames with a body"], results["dropouts", "longest gap"]) == (share, longest)
 
 
+@pytest.mark.parametrize("frozen, share, longest", [(0.1, PASS, PASS), (0.4, PASS, FAIL), (5.0, FAIL, FAIL)])
+def test_a_frozen_body_is_a_dropout(good, frozen, share, longest):
+    held = []
+
+    def freeze(body, t):
+        if not 20 <= t < 20 + frozen:
+            return body
+        held.append(body)
+        return held[0].copy()
+
+    results = verdicts(evaluate(samples_of(good, "dropouts", freeze)))
+    assert (results["dropouts", "frames with a body"], results["dropouts", "longest gap"]) == (share, longest)
+
+
+def test_a_body_slower_than_the_page_is_not_frozen(good):
+    held = {}
+    samples = samples_of(good, "dropouts", lambda body, t: held.setdefault(int(t * 10), body).copy())
+    del samples[1000:1100]  # also when the network fails right after a repeated body
+    results = verdicts(evaluate(samples))
+    assert results["dropouts", "frames with a body"] == results["dropouts", "longest gap"] == PASS
+
+
+def test_a_frozen_body_passes_no_exercise(good):
+    runs, _ = body_check.load_log(good.log)
+    for sample in runs[1]:
+        sample.body = runs[1][0].body
+    results = evaluate(runs[1], {test: [30] for test in body_analysis.REFERENCE_TESTS})
+    assert {r.verdict for r in results if r.group in ("dropouts", "chest", "shoulder", "elbow")} == {FAIL, INFO}
+
+
 def test_a_network_gap_is_not_a_tracking_gap(good):
     samples = samples_of(good, "dropouts", lambda body, t: body)
     del samples[1000:1100]
@@ -348,7 +381,7 @@ def test_an_interruption_repeats_the_exercise(monkeypatch):
     measurement.show(0.5)
     measurement.press()
     measurement.show(4)
-    measurement.check.event("headset menu or taken off")
+    measurement.interrupt()
     assert measurement.check.label is None and "again, interrupted" in measurement.check.message
     measurement.timed(body_analysis.STILL_S)
     assert verdicts(measurement.results())["chest", "jitter"] == PASS
@@ -357,6 +390,24 @@ def test_an_interruption_repeats_the_exercise(monkeypatch):
     assert "Lean your back" in measurement.check.message
     measurement.timed(body_analysis.STILL_S)
     assert measurement.log and max(body_check.load_log(measurement.log)[0]) == 2
+
+
+def test_an_attempt_interrupted_late_does_not_count(monkeypatch):
+    measurement = at("lean_head_down", monkeypatch)
+
+    def lean(degrees):
+        return lambda share: setattr(measurement.operator, "lean", degrees * share)
+
+    measurement.repeat(lean(30))
+    measurement.repeat(lean(20), held=1.1)  # long enough to be judged, but not the whole time
+    assert measurement.check.label["phase"] == "end"
+    measurement.interrupt()
+    assert "2/3: again, interrupted" in measurement.check.message
+    measurement.repeat(lean(30))
+    measurement.repeat(lean(30))
+    row = next(r for r in measurement.results() if r.check == "lean, looking down")
+    assert row.value == "30, 30, 30 deg"
+    assert any("30, 30, 30 deg" in line for line in measurement.lines), "the live table has to agree with the log"
 
 
 def test_nothing_starts_without_a_body(monkeypatch):

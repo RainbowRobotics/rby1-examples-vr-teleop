@@ -81,10 +81,16 @@ class BodyCheck:
                 "date": time.strftime("%Y-%m-%d %H:%M:%S")}
 
     def event(self, reason):
+        """Returns what a log needs to leave out the attempt that this ended, or None."""
         self._print(f"input paused: {reason}")
         self._was_marked = True  # a button held since before the pause is not a press
-        if self._phase not in ("ready", "finished"):
-            self._again("interrupted")
+        aborted = self.label
+        if aborted is None:
+            return None
+        # Its pose may have been held long enough to look like a valid repeat.
+        self._samples = without_attempt(self._samples, aborted)
+        self._again("interrupted")
+        return {"type": "aborted", "check": aborted}
 
     def add(self, frame, now, age):
         try:
@@ -222,6 +228,11 @@ def conditions(header, session):
             "high-fidelity flag": header.get("high_fidelity_flag", "unknown")}
 
 
+def without_attempt(samples, label):
+    """The samples of one run without the attempt that this label belongs to."""
+    return [s for s in samples if (s.label["test"], s.label["repeat"]) != (label["test"], label["repeat"])]
+
+
 def load_log(lines):
     """({run: samples}, {run: conditions})"""
     header, runs, run_conditions = {}, {}, {}
@@ -232,6 +243,9 @@ def load_log(lines):
             continue
         if record.get("type") == "measurement":
             header = record
+        elif record.get("type") == "aborted":
+            run = record["check"]["run"]
+            runs[run] = without_attempt(runs.get(run, []), record["check"])
         elif record.get("check"):
             run = record["check"]["run"]
             runs.setdefault(run, []).append(read_sample(record))
