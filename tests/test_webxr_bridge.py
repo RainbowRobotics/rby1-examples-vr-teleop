@@ -1,5 +1,6 @@
 """webxr_bridge.py as a process: login, link supervision and shutdown."""
 import asyncio
+import json
 import re
 import socket
 import stat
@@ -10,7 +11,8 @@ import aiohttp
 import pytest
 
 from fake_robot import PYTHON_DIR
-from test_webxr_packet import GRIP, PRIMARY, SECONDARY, hand
+from test_webxr_packet import GRIP, PRIMARY, SECONDARY, body_rows, hand
+from webxr_bridge import parse_args
 from webxr_certificate import ensure_pin
 from webxr_client import BridgeProcess, RobotSide, ScriptedPage
 
@@ -36,9 +38,9 @@ def with_http(scenario):
     return asyncio.run(run())
 
 
-async def stream(page, hands, seconds=0.4, age=0.0):
+async def stream(page, hands, seconds=0.4, age=0.0, **extra):
     for _ in range(int(seconds * 50)):
-        await page.frame(hands, age)
+        await page.frame(hands, age, **extra)
         await asyncio.sleep(0.02)
 
 
@@ -191,6 +193,67 @@ def test_check_mode_never_sends_to_a_robot_program(bridge):
         return received
 
     assert with_http(scenario) == []
+
+
+@pytest.mark.parametrize("options, expected", [
+    ((), {}), (("--body",), {"body": True}), (("--session", "vr"), {"session": "vr"})])
+def test_the_page_is_told_only_what_was_asked_for(bridge, options, expected):
+    server = bridge("--no_pin", *options)
+
+    async def scenario(http):
+        welcome = await ScriptedPage(http, server.url).connect()
+        assert {k: v for k, v in welcome.items() if k not in ("type", "token")} == expected
+
+    with_http(scenario)
+
+
+def test_body_reaches_the_robot_program(bridge):
+    server = bridge("--no_pin", "--body")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a")
+        await stream(page, {"right": hand()})
+        task = asyncio.create_task(stream(page, {"right": hand()}, body=body_rows()))
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        assert received[-1]["body"]["neck"][:3] == [0.1, 1.2, 0.3]
+
+    with_http(scenario)
+
+
+def test_the_measurement_labels_the_log(bridge, tmp_path):
+    log = tmp_path / "log.jsonl"
+    server = bridge("--no_pin", "--check", "--body", "--high_fidelity_flag", "off", "--log", str(log))
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        await stream(page, {"right": hand()}, body=body_rows())
+        assert page.robot["state"] == "check" and "Stand upright" in page.robot["message"]
+        await stream(page, {"right": hand(pressed=(PRIMARY,))}, body=body_rows())
+        await page.frame({"right": hand()}, body=[1])  # malformed: only the body is missing
+
+    with_http(scenario)
+    server.stop()
+    header, *frames, aborted = map(json.loads, log.read_text().splitlines())
+    assert header["high_fidelity_flag"] == "off" and "aiohttp" in header["user_agent"]
+    assert "check" not in frames[0]
+    assert frames[-1]["check"] == {"run": 1, "test": "calibration", "repeat": 1, "phase": "run"}
+    assert aborted == {"type": "aborted", "check": frames[-1]["check"]}, "the page left during the exercise"
+
+
+@pytest.mark.parametrize("options", [["--high_fidelity_flag", "on"], ["--check", "--high_fidelity_flag", "on"], ["--session", "xr"]])
+def test_options_that_do_not_fit_are_refused(options):
+    with pytest.raises(SystemExit):
+        parse_args(options)
+
+
+def test_a_measurement_is_always_recorded():
+    assert parse_args(["--check", "--body"]).log.startswith("body_check_")
+    assert parse_args(["--check"]).log is None and parse_args(["--body"]).log is None
 
 
 def test_an_http_address_leads_to_https(bridge):

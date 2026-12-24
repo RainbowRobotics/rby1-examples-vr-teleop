@@ -4,6 +4,7 @@
 
 `python main.py --webxr` starts it. It also runs on its own:
     python webxr_bridge.py --check      test headset, network and controller pose without a robot
+    python webxr_bridge.py --check --body    measure the headset's body tracking
     python webxr_bridge.py              serve any program that speaks the Unity app's protocol
 """
 import argparse
@@ -21,6 +22,7 @@ from pathlib import Path
 
 from aiohttp import WSMsgType, web
 
+from body_check import BodyCheck
 from webxr_certificate import ensure_certificate, ensure_pin, new_pin
 from webxr_check import HeadsetCheck
 from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter
@@ -119,8 +121,9 @@ class Operator:
 
 
 class Bridge:
-    def __init__(self, robot, logins, check=None, frame_log=None):
+    def __init__(self, robot, logins, check=None, frame_log=None, page_options=None):
         self.robot, self.logins = robot, logins
+        self.page_options = page_options or {}  # sent with the welcome: "body" and "session"
         self.check, self.frame_log = check, frame_log
         self.converter = PacketConverter()
         self.operator = None
@@ -136,6 +139,8 @@ class Bridge:
         if operator is None:
             return ws
         logging.info(f"Operator connected from {request.remote}")
+        if self.check:
+            self._log(self.check.describe(request.headers.get("User-Agent", "")))
         try:
             async for message in ws:
                 if self.operator is not operator:
@@ -166,7 +171,7 @@ class Bridge:
         self._pause("new connection")
         if current is not None:  # the same page reconnected before its old connection timed out
             asyncio.ensure_future(current.socket.close())
-        await ws.send_json({"type": "welcome", "token": token})
+        await ws.send_json({"type": "welcome", "token": token, **self.page_options})
         return self.operator
 
     def _receive(self, operator, text):
@@ -188,15 +193,19 @@ class Bridge:
         operator.heard = message["time"]
         if self.check:
             self.check.add(message, now, age)
-        if self.frame_log:
-            self.frame_log.write(json.dumps({"received": now, "age": age, **message}) + "\n")
+        label = self.check.label if self.check else None
+        self._log({"received": now, "age": age, **message, **({"check": label} if label else {})})
+
+    def _log(self, record):
+        if self.frame_log and record:
+            self.frame_log.write(json.dumps(record) + "\n")
 
     def _pause(self, reason):
         if self._fresh_at is not None:
             self._fresh_at = None
             logging.info(f"Input paused: {reason}")
             if self.check:
-                self.check.event(reason)
+                self._log(self.check.event(reason))
         self.robot.send(self.converter.pause())
 
     async def run(self):
@@ -332,7 +341,11 @@ async def serve(args):
         # A headset check must not move a robot whose program happens to be started meanwhile.
         lambda: RobotLink(muted=args.check), local_addr=("127.0.0.1", args.handshake_port))
     frame_log = open(args.log, "w") if args.log else None
-    bridge = Bridge(robot, Logins(pin), HeadsetCheck() if args.check else None, frame_log)
+    check = None
+    if args.check:
+        check = BodyCheck(args.high_fidelity_flag, args.log) if args.body else HeadsetCheck()
+    page_options = {**({"body": True} if args.body else {}), **({"session": args.session} if args.session else {})}
+    bridge = Bridge(robot, Logins(pin), check, frame_log, page_options)
 
     async def page(_):
         return web.FileResponse(PAGE, headers=PAGE_HEADERS)
@@ -364,6 +377,13 @@ def parse_args(arguments=None):
     parser.add_argument("--no_pin", action="store_true", help="let anyone on the network move the robot")
     parser.add_argument("--keep_pin", action="store_true", help="use the same PIN every time (~/.rby1_webxr/pin)")
     parser.add_argument("--check", action="store_true", help="report headset, network and pose; no robot needed")
+    parser.add_argument("--body", action="store_true",
+                        help="ask the headset for body tracking. For now only useful with --check, which then measures "
+                             "its quality; main.py will use it later")
+    parser.add_argument("--session", choices=["ar", "vr"],
+                        help="WebXR session type, to compare them with --check (default: ar if the headset has it)")
+    parser.add_argument("--high_fidelity_flag", choices=["on", "off"],
+                        help="with --check --body: the state of the browser's body tracking flag, to be recorded")
     parser.add_argument("--log", metavar="FILE", help="write every received frame as one JSON line")
     parser.add_argument("--cert", metavar="FILE", help="your own certificate instead of the generated one")
     parser.add_argument("--key", metavar="FILE", help="private key for --cert")
@@ -373,6 +393,11 @@ def parse_args(arguments=None):
     args = parser.parse_args(arguments)
     if bool(args.cert) != bool(args.key):
         parser.error("--cert and --key belong together")
+    if args.high_fidelity_flag and not (args.check and args.body):
+        parser.error("--high_fidelity_flag needs --check --body")
+    if args.check and args.body and not args.log:
+        # Ten minutes of the operator's work, and needed again for the inclinometer readings.
+        args.log = time.strftime("body_check_%Y%m%d_%H%M%S.jsonl")
     return args
 
 

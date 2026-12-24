@@ -34,6 +34,10 @@
 // Raw data only: axes, poses and safety rules are the PC's business (webxr_packet.py).
 const [STOP, POWER_OFF] = [5, 4]; // B/Y and A/X of the "xr-standard" gamepad
 const PC_LOST_AFTER_MS = 1000, POWER_OFF_ANSWER_MS = 500;
+// The PC knows them by name too (webxr_packet.py). "left-shoulder" would be the collarbone.
+const BODY_JOINTS = ["hips", "spine-upper", "neck", "left-arm-upper", "left-arm-lower", "left-hand-wrist",
+  "right-arm-upper", "right-arm-lower", "right-hand-wrist"];
+const BODY_LOST_AFTER_MS = 200, BODY_EXPECTED_AFTER_MS = 2000;
 const RETRY_MS = [500, 1000, 2000, 4000, 6000];
 const element = (id) => document.getElementById(id);
 
@@ -42,7 +46,8 @@ let powerOffSince = null, powerOffRequested = false, stopPressed = false, stopSe
 
 // Connection ------------------------------------------------------------------
 
-const link = { socket: null, admitted: false, tick: null, robot: null, powerOff: 0, refusal: null, retries: 0 };
+const link = { socket: null, admitted: false, tick: null, robot: null, powerOff: 0, refusal: null, retries: 0,
+  body: false, sessionType: null }; // what the PC asks for: body tracking, and "ar" or "vr" instead of the best one
 
 function connect(pin) {
   const socket = new WebSocket(`wss://${location.host}/ws`);
@@ -58,7 +63,7 @@ function connect(pin) {
       if (stopSentAt !== null && message.heard >= stopSentAt) [stopPressed, stopSentAt] = [false, null];
     } else if (message.type === "welcome") {
       sessionStorage.setItem("token", message.token);
-      Object.assign(link, { admitted: true, retries: 0 });
+      Object.assign(link, { admitted: true, retries: 0, body: message.body ?? false, sessionType: message.session ?? null });
     } else if (message.type === "refused") {
       link.refusal = pin && message.reason === "pin" ? "wrong pin" : message.reason;
     }
@@ -84,15 +89,17 @@ const REFUSALS = {
   "locked": "Too many wrong PINs. Wait one minute.",
   "busy": "Another operator is connected. Close that page first, then connect again.",
 };
-const mode = !navigator.xr ? null
-  : await navigator.xr.isSessionSupported("immersive-ar") ? "immersive-ar"
-  : await navigator.xr.isSessionSupported("immersive-vr") ? "immersive-vr" : null;
+const modes = []; // the best one first
+for (const mode of ["immersive-ar", "immersive-vr"]) if (await navigator.xr?.isSessionSupported(mode)) modes.push(mode);
+const chosenMode = () => link.sessionType ? modes.find((mode) => mode === `immersive-${link.sessionType}`) : modes[0];
 let session = null, problem = null;
+let bodyTracking = null; // of the running session: { mode, seen, trackedAt }; null if the PC did not ask for it
 
 function showPage() {
   element("login").hidden = !link.refusal;
-  element("start").disabled = !(mode && link.admitted) || session !== null;
-  element("message").textContent = problem ?? (!mode ? "This browser has no WebXR. Open this page in the headset's browser."
+  element("start").disabled = !(chosenMode() && link.admitted) || session !== null;
+  element("message").textContent = problem ?? (!modes.length ? "This browser has no WebXR. Open this page in the headset's browser."
+    : !chosenMode() ? `This browser has no ${link.sessionType.toUpperCase()} session, but the PC asks for one.`
     : link.refusal ? REFUSALS[link.refusal] ?? link.refusal
     : !link.admitted ? "Connecting to the PC…"
     : session ? panelText().join("\n") : "Connected. Press Start VR.");
@@ -114,7 +121,7 @@ function panelText() {
   if (pcLost()) return ["NO CONNECTION TO THE PC", "The PC stops the robot. Reconnecting…"];
   const robot = link.robot;
   if (!robot) return ["Robot program is not running", "Start main.py on the PC"];
-  if (robot.state === "check") return ["HEADSET CHECK, no robot", robot.message];
+  if (robot.state === "check") return ["HEADSET CHECK, no robot", ...robot.message.split("\n"), ...bodyProblem()];
   if (powerOffSince !== null) {
     if (powerOffRequested) return ["MOTOR POWER CUT REQUESTED"];
     // The PC ignores a hold that was interrupted, or that began before the connection.
@@ -126,7 +133,14 @@ function panelText() {
     ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
     "B: stop"]];
   if (robot.note) lines.push(robot.note);
-  return robot.dry_run ? [lines[0] + " (dry run, robot does not move)", ...lines.slice(1)] : lines;
+  const title = robot.dry_run ? lines[0] + " (dry run, robot does not move)" : lines[0];
+  return [title, ...lines.slice(1), ...bodyProblem()];
+}
+
+function bodyProblem() {
+  const missing = bodyTracking ? performance.now() - bodyTracking.trackedAt : 0;
+  if (bodyTracking?.seen) return missing > BODY_LOST_AFTER_MS ? ["Body lost: the headset does not see you"] : [];
+  return missing > BODY_EXPECTED_AFTER_MS ? ["Body not available: old browser or not allowed"] : [];
 }
 
 const values = ({ position: p, orientation: q }) => [p.x, p.y, p.z, q.x, q.y, q.z, q.w];
@@ -144,6 +158,24 @@ function readHand(frame, source, space) {
   };
 }
 
+// null: lost. undefined, which JSON leaves out: this session has not given a body yet.
+function readBody(frame, space) {
+  if (!bodyTracking) return undefined;
+  // session.enabledFeatures is no evidence: Quest browsers give a body without listing the feature.
+  try {
+    if (!frame.body) return bodyTracking.seen ? null : undefined;
+    bodyTracking.seen = true;
+    const body = {};
+    for (const name of BODY_JOINTS) {
+      const pose = frame.getPose(frame.body.get(name), space);
+      if (!pose) return null;
+      body[name] = values(pose.transform).map((value) => Math.round(value * 1e4) / 1e4);
+    }
+    bodyTracking.trackedAt = performance.now();
+    return body;
+  } catch { return null; } // the buttons in this frame must still reach the PC
+}
+
 function readFrame(frame, space) {
   const viewer = frame.getViewerPose(space);
   const hands = {};
@@ -152,7 +184,8 @@ function readFrame(frame, space) {
     if (source.handedness === "none" || source.gamepad?.mapping !== "xr-standard" || source.gamepad.buttons.length <= STOP) continue;
     hands[source.handedness] = readHand(frame, source, space);
   }
-  return { type: "frame", time: performance.now(), tick: link.tick, head: viewer ? values(viewer.transform) : null, hands };
+  return { type: "frame", time: performance.now(), tick: link.tick, head: viewer ? values(viewer.transform) : null, hands,
+    body: readBody(frame, space), session: bodyTracking?.mode };
 }
 
 function pulse(strength, milliseconds) {
@@ -160,7 +193,10 @@ function pulse(strength, milliseconds) {
 }
 
 async function startVR() {
-  session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
+  const mode = chosenMode(), withBody = link.body;
+  // Optional: a refused permission or an older headset must not prevent teleoperation.
+  session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"], ...(withBody && { optionalFeatures: ["body-tracking"] }) });
+  bodyTracking = withBody ? { mode, seen: false, trackedAt: performance.now() } : null;
   problem = null; // of a second click while this one was pending
   session.addEventListener("end", () => { pause("VR ended"); session = null; showPage(); });
   session.addEventListener("visibilitychange", () => session?.visibilityState !== "visible" && pause("headset menu or taken off"));

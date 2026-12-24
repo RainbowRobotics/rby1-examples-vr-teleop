@@ -1,6 +1,8 @@
 """The browser's axes, signs and timing against what vr_input.py and main.py expect."""
 import json
 import math
+import socket
+import time
 
 import numpy as np
 import pytest
@@ -9,8 +11,9 @@ from scipy.spatial.transform import Rotation
 from fake_robot import teleop
 from vr_input import VRInput
 from webxr_check import HeadsetCheck, arm_motion
-from webxr_packet import (GRIP, PRIMARY, SECONDARY, STICK_X, STICK_Y, TRIGGER, FrameClock, PacketConverter,
+from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_X, STICK_Y, TRIGGER, FrameClock, PacketConverter,
                           controller_pose, parse_pose)
+from webxr_client import free_port
 
 LEVEL = Rotation.from_euler("x", 60, degrees=True)  # grip pose of a controller pointing straight ahead
 
@@ -127,6 +130,76 @@ def test_frame_age_needs_no_common_clock():
     assert delay <= age <= 3 * delay
     stalled = {**frame(time=sent - offset), "tick": None}
     assert clock.age(stalled, sent + 0.5) > 0.4
+
+
+def body_rows(position=(0.1, 1.2, -0.3), rotation=LEVEL):
+    return {joint: grip_pose(position, rotation) for joint in BODY_JOINTS}
+
+
+def test_body_arrives_in_robot_axes_and_apart_from_the_published_state():
+    turned = Rotation.from_euler("xyz", [20, 30, -10], degrees=True)
+    head = grip_pose((0.1, 1.2, -0.3), turned)
+    packet = PacketConverter().convert({**frame(head=head), "body": body_rows(rotation=turned)}, 0.0)
+    vr = VRInput()
+    vr.feed(json.dumps(packet))
+    operator = vr.read()
+    assert set(operator.body) == set(BODY_JOINTS) and "body" not in operator.state
+    for pose in operator.body.values():
+        np.testing.assert_allclose(robot_pose(pose), robot_pose(packet["head"]), atol=1e-4)
+
+
+def test_without_a_body_the_packet_is_as_before():
+    plain = PacketConverter().convert(frame(right=hand()), 0.0)
+    assert set(plain) == {"timestamp", "hands"}
+    assert PacketConverter().convert({**frame(right=hand()), "body": None, "session": "immersive-ar"}, 0.0) == plain
+
+
+@pytest.mark.parametrize("body", [
+    [], "body", 1, {}, {"hips": [0] * 7}, {**body_rows(), "neck": None}, {**body_rows(), "neck": [0.0] * 6},
+    {**body_rows(), "neck": [0.0] * 7}, {**body_rows(), "neck": [math.nan] * 7}, {**body_rows(), "neck": ["x"] * 7},
+    {**body_rows(), "neck": [10**400] * 7}, {**body_rows(), "neck": {}}])
+def test_a_malformed_body_costs_neither_the_frame_nor_its_stop_press(body):
+    vr = VRInput()
+    packet = PacketConverter().convert({**frame(right=hand(pressed=(SECONDARY,))), "body": body}, 0.0)
+    assert "body" not in packet
+    # The same from another sender, straight to the robot program.
+    vr.feed(json.dumps({**packet, "body": body}))
+    operator = vr.read()
+    assert operator.stop_pressed and operator.body is None and "right" in operator.state["hands"]
+
+
+def test_body_and_tracked_hands_end_with_an_interruption():
+    vr, converter = VRInput(), PacketConverter()
+    assert vr.read().body is None and vr.read().tracked == frozenset()
+    lost = {**hand(), "tracked": False}
+    for now in (0.0, 0.2):
+        packet = converter.convert({**frame(now, right=hand(), left=lost), "body": body_rows()}, now)
+        vr.feed(json.dumps(packet))
+    operator = vr.read()
+    assert operator.tracked == {"right"} and operator.body is not None
+    vr.feed(json.dumps({k: v for k, v in packet.items() if k != "body"}))
+    assert vr.read().body is None, "a lost body must not live on"
+    vr.feed(json.dumps(packet))
+    vr.feed(json.dumps({**packet, "paused": True}))
+    operator = vr.read()
+    assert operator.body is None and operator.tracked == frozenset()
+
+
+def test_the_largest_packet_arrives():
+    receiver, port = VRInput(), free_port(socket.SOCK_DGRAM)
+    receiver.open("127.0.0.1", port, "127.0.0.1", free_port(socket.SOCK_DGRAM))
+    head = [-1.23456789012345] * 3 + LEVEL.as_quat().tolist()
+    packet = PacketConverter().convert({**frame(head=head, right=hand(pressed=(SECONDARY,)), left=hand()),
+                                        "body": body_rows((-1.2345, -1.2345, -1.2345))}, 0.0)
+    assert len(json.dumps(packet)) < 4096
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.sendto(json.dumps({**packet, "padding": "x" * 8000}).encode(), ("127.0.0.1", port))
+    deadline = time.monotonic() + 2
+    while not receiver.must_stop() or not receiver.is_connected():
+        assert time.monotonic() < deadline
+        time.sleep(0.005)
+    assert receiver.read().stop_pressed
+    receiver.close()
 
 
 def test_check_mode_counts_a_stalled_network_as_a_gap():
