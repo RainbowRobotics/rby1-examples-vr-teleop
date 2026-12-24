@@ -42,7 +42,7 @@ COMMAND_LIMITS = {
 }
 
 # The robot's solver ignores the weak elbow target at the default cost_weight, so that one is higher with it.
-ELBOW_GAINS = (0.02, 0.3, 1e-2)  # k_p, k_d, cost_weight
+ELBOW_GAINS = (0.05, 0.3, 1e-2)  # k_p, k_d, cost_weight
 POSTURE_GAINS = (0.2, 0.3, 1e-3)
 POSTURE_WEIGHT = np.array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5]) * 2
 POSTURE = {"right": np.deg2rad([0.0, -15.0, 0.0, -120.0, 0.0, 40.0, 0.0]),

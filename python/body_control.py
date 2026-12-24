@@ -48,6 +48,7 @@ SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 BODY_LOST = "Body lost. Release the grips, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
 STATE_IS_OLD = "No new data from the robot. The base stops"
+ARM_IS_CLOSE = "An arm is close to the robot's body. The torso does not come closer"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 
 # Links of the dynamics state, by their index.
@@ -158,6 +159,7 @@ class BodyControl(ControlMode):
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
         self._commanded_at = None
         self._out_of_reach: Optional[str] = None
+        self._near_collision = False
         self._reach_checked_at = -math.inf
         self._stop_reason: Optional[str] = None
         self._warned_at = {}
@@ -316,6 +318,7 @@ class BodyControl(ControlMode):
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
+        self._near_collision = False
         self.limiter.reset(self._sent["torso"], self._sent["head"])
 
     # A tick -------------------------------------------------------------------------
@@ -405,6 +408,8 @@ class BodyControl(ControlMode):
         if self._core_state.odometry is None and self.args.base_speed > 0:
             self._warn("state", STATE_IS_OLD)
             return STATE_IS_OLD
+        if self._near_collision and "torso" in self._following:
+            return ARM_IS_CLOSE
         return TORSO_OUT_OF_REACH if self._out_of_reach else None
 
     # A command ----------------------------------------------------------------------
@@ -415,13 +420,13 @@ class BodyControl(ControlMode):
         period = self.tick_s * self.send_every
         dt = period if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
         self._commanded_at = now
-        near_collision = self.limiter.near_collision(self.robot.joint_positions)  # also used by limit_torso_pose()
+        self._near_collision = self.limiter.near_collision(self.robot.joint_positions)  # for limit_torso_pose() too
         for side in SIDES:
             self._sent[side] = self._hand_to_send(side)
         self._sent["torso"] = self._torso_to_send(now, dt)
         self._sent["head"] = self.limiter.limit_head(self._target.head, dt)
         elbows = {side: elbow.update(*self._operator_arm(side), self._hand_in_base(side), self.robot.pose(TORSO),
-                                     self.robot.joint_positions, side in self._following, near_collision, dt)
+                                     self.robot.joint_positions, side in self._following, self._near_collision, dt)
                   for side, elbow in self.elbows.items()}
         targets = BodyTargets(
             torso=self._sent["torso"], head=None if self.args.no_head else self._sent["head"],
@@ -478,11 +483,16 @@ class BodyControl(ControlMode):
     def describe_targets(self) -> str:
         x, y, z = self._sent["torso"][:3, 3]
         hands = [f"{side} hand {np.round(self._hand_in_base(side)[:3, 3], 2).tolist()}" for side in SIDES]
+        elbows = [f"{side} elbow {np.rad2deg(elbow.angle):.0f} deg" for side, elbow in self.elbows.items()
+                  if elbow.angle is not None]
         vx, vy, wz = self._base_velocity
-        return (f"following: {', '.join(sorted(self._following)) or 'nothing'} | "
-                f"torso x {x:.2f} y {y:.2f} z {z:.2f} pitch {pitch_deg(self._sent['torso']):.0f} deg | "
-                f"{' | '.join(hands)} | head {np.rad2deg(self._sent['head']).round().tolist()} deg | "
-                f"base {vx:.2f} {vy:.2f} m/s {wz:.2f} rad/s")
+        warnings = [f"OUT OF REACH: {self._out_of_reach}"] * bool(self._out_of_reach)
+        warnings += ["ARM CLOSE TO THE BODY"] * self._near_collision
+        return " | ".join([
+            f"following: {', '.join(sorted(self._following)) or 'nothing'}",
+            f"torso x {x:.2f} y {y:.2f} z {z:.2f} pitch {pitch_deg(self._sent['torso']):.0f} deg", *hands, *elbows,
+            f"head {np.rad2deg(self._sent['head']).round().tolist()} deg", f"base {vx:.2f} {vy:.2f} m/s {wz:.2f} rad/s",
+            *warnings])
 
     def _publish_following(self) -> None:
         self.vr_state.is_right_following = "right" in self._following

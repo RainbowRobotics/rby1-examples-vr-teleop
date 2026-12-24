@@ -8,6 +8,8 @@ import math
 
 import numpy as np
 
+from body_command import POSTURE
+
 SWIVEL_SPEED = np.deg2rad(60)  # rad/s
 RETREAT_SPEED = np.deg2rad(20)  # rad/s, outwards when parts of the robot come close
 RETREAT_FADE_SPEED = np.deg2rad(5)  # rad/s, how fast the operator gets the inner range back after that
@@ -116,8 +118,7 @@ class ArmGeometry:
         self.outward = np.array([0.0, math.copysign(1.0, self.shoulder[1]), 0.0])
         self.lower = np.asarray(dyn_robot.get_limit_q_lower(state))[self.indices]
         self.upper = np.asarray(dyn_robot.get_limit_q_upper(state))[self.indices]
-        # What the robot gets without a hint. Its arm_1 leans outwards.
-        self.fixed_posture = np.radians([0, 15 * self.outward[1], 0, -120, 0, 40, 0])
+        self.fixed_posture = POSTURE[side]  # what the robot gets without a hint
         self.speed = np.asarray(dyn_robot.get_limit_qdot_upper(state))[self.indices]
 
     def elbow_and_wrist(self, joints: np.ndarray) -> tuple:
@@ -223,7 +224,8 @@ class ElbowHint:
         else:
             wanted, speed = self.wanted_angle(body, near_collision, dt)
         self.move_towards(wanted, speed, hand, measured, dt)
-        return self.joints.copy()
+        # A hand that the arm cannot take has no joints within the limits. The robot must not be asked to pass them.
+        return np.clip(self.joints, self.arm.lower, self.arm.upper)
 
     def visible_body(self, body: tuple, engaged: bool, dt: float) -> tuple | None:
         """The body if the elbow may follow it now."""

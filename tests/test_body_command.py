@@ -402,7 +402,7 @@ def test_elbow_target_is_weak_but_not_ignored(recorder, robot):
     elbow = np.deg2rad([5.0, -30.0, 10.0, -100.0, 0.0, 30.0, 0.0])
     built = parts(build(recorder, robot, right_elbow=elbow))
     position, _, k_p, k_d, cost_weight = built["right_arm"]["set_nullspace_joint_target"]
-    assert np.allclose(position, elbow) and (k_p, k_d, cost_weight) == (0.02, 0.3, 1e-2)
+    assert np.allclose(position, elbow) and (k_p, k_d, cost_weight) == (0.05, 0.3, 1e-2)
     left = built["left_arm"]["set_nullspace_joint_target"]
     assert np.allclose(left[0], np.deg2rad([0, 15, 0, -120, 0, 40, 0])) and left[2:] == (0.2, 0.3, 1e-3)
 

@@ -7,12 +7,13 @@
     s = BodySession(monkeypatch, script)
 
 The operator's motion goes the whole way: WebXR frame, webxr_packet.py, vr_input.py, main.run(), body_control.py. What
-body_command.py and elbow_hint.py do has its own tests: here they are replaced by parts that write down their input.
+body_command.py and elbow_hint.py do has its own tests: here they are replaced by parts that write down their input,
+unless a RobotModel is given. Then everything is real except for the network, and the robot has joints.
 """
 import json
-import sys
+import time
 import types
-from dataclasses import dataclass, field, make_dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pytest
@@ -21,26 +22,18 @@ from scipy.spatial.transform import Rotation, Slerp
 import fake_robot
 import dry_run  # found through the path that fake_robot adds
 import rby1_sdk as rby
-from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, translation
+from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, SentCommand, translation
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST, SEGMENT, Operator
 from rby1_xr_teleop.so3 import quat_from_matrix
 from test_command_trace import ScriptEnded, TracedRobot, VirtualTime, load_main
 from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_CLICK, STICK_X, STICK_Y, PacketConverter)
-
-try:
-    import body_command, elbow_hint  # noqa: E401, F401
-except ImportError:  # the adapter can be tested without them
-    names = ("torso right_hand left_hand right_reference left_reference head base_velocity right_elbow left_elbow "
-             "reset_reference").split()
-    sys.modules.setdefault("body_command", types.SimpleNamespace(
-        BodyTargets=make_dataclass("BodyTargets", names), TargetLimiter=None, BodyCommandBuilder=None))
-    sys.modules.setdefault("elbow_hint", types.SimpleNamespace(ElbowHint=None))
-
-import body_control  # noqa: E402
-import vr_input  # noqa: E402
-from body_input import CORE_JOINTS, ROBOT_FROM_WEBXR  # noqa: E402
+import body_control
+import vr_input
+from body_command import ELBOW_GAINS, BodyTargets
+from body_input import CORE_JOINTS, ROBOT_FROM_WEBXR
 
 FRAME_S = 1 / 72
+SIDES = ("right", "left")
 LINKS = {"torso": TORSO, "right": RIGHT_ARM, "left": LEFT_ARM}
 GRIPS = {"right_squeeze": 1.0, "left_squeeze": 1.0}
 NO_GRIPS = {"right_squeeze": 0.0, "left_squeeze": 0.0}
@@ -79,6 +72,8 @@ class RecordingLimiter:
 
 
 class RecordingElbow:
+    angle = None
+
     def __init__(self, dyn_robot, joint_names, side):
         self.side, self.calls = side, []
 
@@ -139,13 +134,12 @@ class FollowingRobot(TracedRobot):
 
     def start_state_update(self, callback, rate):
         self.state_rate = rate
-        joints = len(self.model().robot_joint_names)
 
         def publish(_):
-            self._follow(1 / rate)
-            self.history.append(dict(self.poses))
-            q = np.zeros(joints)
-            q[0] = len(self.history) - 1  # how TracedDynamics finds the poses
+            if self.following is not None:
+                self._follow(self.following, 1 / rate)
+                self._drive(self.following, 1 / rate)
+            q = self._measure()
             if self.publishes:
                 callback(types.SimpleNamespace(position=q, center_of_mass=np.zeros(3), odometry=self.odometry.copy()))
 
@@ -155,8 +149,18 @@ class FollowingRobot(TracedRobot):
         self.note("stream.create")
         return self
 
+    def _measure(self):
+        self.history.append(dict(self.poses))
+        q = np.zeros(len(self.model().robot_joint_names))
+        q[0] = len(self.history) - 1  # how TracedDynamics finds the poses
+        return q
+
+    def _targets(self, builder):
+        """None for the ready pose."""
+        return getattr(builder.child("set_command"), "targets", None)
+
     def send_command(self, builder, timeout_ms=None):
-        targets = getattr(builder.child("set_command"), "targets", None)
+        targets = self._targets(builder)
         if targets is None:
             self.note("ready.start")
             return fake_robot.FakeReadyMotion(self)
@@ -168,10 +172,7 @@ class FollowingRobot(TracedRobot):
     def cancel(self):
         self.note("stream.cancel")
 
-    def _follow(self, dt):
-        targets = self.following
-        if targets is None:
-            return
+    def _follow(self, targets, dt):
         poses = dict(self.poses)
         goals = {TORSO: targets.torso,
                  **{LINKS[side]: poses[TORSO if getattr(targets, f"{side}_reference") == TORSO else "base"]
@@ -182,8 +183,102 @@ class FollowingRobot(TracedRobot):
             moved[:3, 3] = 0.7 * poses[link][:3, 3] + 0.3 * goal[:3, 3]
             poses[link] = moved
         self.poses = poses
+
+    def _drive(self, targets, dt):
         vx, vy, wz = np.multiply(targets.base_velocity, dt)
         self.odometry = self.odometry @ [[np.cos(wz), -np.sin(wz), vx], [np.sin(wz), np.cos(wz), vy], [0, 0, 1]]
+
+
+class JointedRobot(FollowingRobot):
+    """Has the kinematics and joint limits of a robot model, and reads its targets from the commands of the SDK.
+
+    It solves for its joints step by step, as the robot does, and independently of the closed forms in python/.
+    It has no mass: nothing about forces or balance can be learned from it.
+    """
+
+    HAND_GAIN, POSTURE_GAIN = 20.0, 4.0  # 1/s
+
+    def __init__(self, clock, model, version):
+        super().__init__(clock, version)
+        self.robot_model, self.q, self.postures = model, model.q(), {}
+        names = model.joint_names
+        self.columns = {TORSO: [names.index(f"torso_{i}") for i in range(6)],
+                        **{LINKS[side]: [names.index(f"{side}_arm_{i}") for i in range(7)] for side in SIDES}}
+        self.head = [names.index(f"head_{i}") for i in range(2)]
+        self.links = ["base", TORSO, RIGHT_ARM, LEFT_ARM, "link_right_arm_0", "link_left_arm_0"]
+        self.state = model.dynamics.make_state(self.links, names)
+        dynamics = model.dynamics
+        self.lower, self.upper, self.speed = (np.array(limit(self.state)) for limit in (
+            dynamics.get_limit_q_lower, dynamics.get_limit_q_upper, dynamics.get_limit_qdot_upper))
+        self.joint_history = []  # (time, joint positions)
+        self._update_poses()
+
+    def model(self):
+        return {"a": rby.Model_A, "m": rby.Model_M}[self.robot_model.name]()
+
+    def get_dynamics(self):
+        return self.robot_model.dynamics
+
+    def note(self, event):
+        super().note(event)
+        if event == "ready.done":
+            self.q = self.robot_model.ready()
+            self._update_poses()
+
+    def _update_poses(self):
+        self.state.set_q(self.q)
+        self.robot_model.dynamics.compute_forward_kinematics(self.state)
+        self.robot_model.dynamics.compute_diff_forward_kinematics(self.state)
+        self.poses = {link: np.array(self.robot_model.dynamics.compute_transformation(self.state, 0, index))
+                      for index, link in enumerate(self.links)}
+
+    def _measure(self):
+        self.joint_history.append((self.clock.now, self.q.copy()))
+        return self.q.copy()
+
+    def _targets(self, builder):
+        component = builder.child("set_command")
+        if component.child("set_mobility_command") is None:
+            return None
+        sent = SentCommand.parse(builder)
+        elbows = {}
+        for side in SIDES:
+            arm = component.child("set_body_command").child(f"set_{side}_arm_command")
+            posture, _, *gains = arm.arguments("set_nullspace_joint_target")
+            self.postures[side] = posture
+            elbows[f"{side}_elbow"] = posture if tuple(gains) == ELBOW_GAINS else None
+        return BodyTargets(
+            torso=sent.targets[TORSO], right_hand=sent.targets[RIGHT_ARM], left_hand=sent.targets[LEFT_ARM],
+            right_reference=sent.references[RIGHT_ARM], left_reference=sent.references[LEFT_ARM],
+            head=None if sent.head is None else np.array(sent.head),
+            base_velocity=(*sent.base_linear.tolist(), sent.base_angular), **elbows,
+            reset_reference=frozenset(part for part, link in LINKS.items() if sent.resets[link]))
+
+    def _follow(self, targets, dt):
+        self._reach(TORSO, "base", targets.torso, None, dt)
+        self._update_poses()
+        for side in SIDES:
+            self._reach(LINKS[side], getattr(targets, f"{side}_reference"), getattr(targets, f"{side}_hand"),
+                        self.postures[side], dt)
+        if targets.head is not None:
+            self.q[self.head] += 0.3 * (targets.head - self.q[self.head])
+        self._update_poses()
+
+    def _reach(self, link, reference, goal, posture, dt):
+        """One step of inverse kinematics from the measured pose, with the posture in the nullspace of the hand."""
+        columns = self.columns[link]
+        pose = np.linalg.inv(self.poses[reference]) @ self.poses[link]
+        turn = Rotation.from_matrix(goal[:3, :3] @ pose[:3, :3].T).as_rotvec() * self.HAND_GAIN
+        shift = (goal[:3, 3] - pose[:3, 3]) * self.HAND_GAIN
+        jacobian = np.array(self.robot_model.dynamics.compute_space_jacobian(
+            self.state, self.links.index(reference), self.links.index(link)))[:, columns]
+        # A space Jacobian gives the velocity of the point at the origin.
+        inverse = jacobian.T @ np.linalg.inv(jacobian @ jacobian.T + 1e-6 * np.eye(6))
+        velocity = inverse @ np.r_[turn, shift - np.cross(turn, pose[:3, 3])]
+        if posture is not None:
+            velocity += (np.eye(7) - inverse @ jacobian) @ (posture - self.q[columns]) * self.POSTURE_GAIN
+        velocity /= max(1.0, np.max(np.abs(velocity) / self.speed[columns]))
+        self.q[columns] = np.clip(self.q[columns] + velocity * dt, self.lower[columns], self.upper[columns])
 
 
 @dataclass
@@ -193,6 +288,7 @@ class ScriptedOperator(Operator):
     left_click: bool = False
     chest_shift: tuple = (0.0, 0.0, 0.0)  # an error of the chest alone
     shoulder_shift: tuple = (0.0, 0.0, 0.0)
+    elbow_lift_deg: float = 0.0  # both elbows away from the chest, the hands stay
     bone_scale: float = 1.0  # the elbows move away from the shoulders
     chest_pitch_deg: float = 0.0  # bending forwards
     spoil: dict = field(default_factory=dict)  # joint -> pose to send instead
@@ -200,9 +296,12 @@ class ScriptedOperator(Operator):
 
 
 class BodySession:
-    def __init__(self, monkeypatch, script, version="1.3", **options):
-        self.clock, self.op, self.link = VirtualTime(), ScriptedOperator(), True
-        self.robot, self.converter = FollowingRobot(self.clock, version), PacketConverter()
+    def __init__(self, monkeypatch, script, version="1.3", model=None, **options):
+        """`model` is a RobotModel, for a session with the real limits, commands and elbows."""
+        self.clock, self.op, self.link, self.model = VirtualTime(), ScriptedOperator(), True, model
+        self.robot = FollowingRobot(self.clock, version) if model is None else JointedRobot(self.clock, model, version)
+        self.converter = PacketConverter()
+        self.tick_seconds = []  # what each step() with its command() really took
         self.sent, self.statuses, self.marks, self.failure = [], [], {}, None
         self._script, self._resume_at, self._frozen_body, self._frames = script(self), 0.4, None, 0
         self.robot.on_command = self._record
@@ -317,7 +416,8 @@ class BodySession:
                 side = name.split("-")[0]
                 shoulder = body.positions[int(CORE_JOINTS[f"{side}-arm-upper"])]
                 wrist = body.positions[int(CORE_JOINTS[f"{side}-hand-wrist"])]
-                position = rigid_elbow(shoulder, wrist, self.op.bone_scale * SEGMENT) + noise
+                position = rigid_elbow(shoulder, wrist, self.op.bone_scale * SEGMENT,
+                                       self.op.elbow_lift_deg * (1 if side == "left" else -1)) + noise
             joints[name] = webxr_values(position, pitch if name == "spine-upper" else body.orientations[index])
         self._frozen_body = {**joints, **self.op.spoil}
         return self._frozen_body
@@ -326,6 +426,22 @@ class BodySession:
 
     def _record(self, targets):
         self.sent.append(Sent(self.clock.now, targets, frozenset(self.mode._following), dict(self.robot.poses)))
+
+    def _measure_time(self, mode):
+        step, command = mode.step, mode.command
+
+        def timed_step(*arguments):
+            start = time.perf_counter()
+            step(*arguments)
+            self.tick_seconds.append(time.perf_counter() - start)
+
+        def timed_command():
+            start = time.perf_counter()
+            result = command()
+            self.tick_seconds[-1] += time.perf_counter() - start
+            return result
+
+        mode.step, mode.command = timed_step, timed_command
 
     def _run(self, monkeypatch, options):
         session, clock, main = self, self.clock, load_main()
@@ -351,29 +467,32 @@ class BodySession:
         main.time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
         for user in (fake_robot, vr_input, dry_run, body_control):
             monkeypatch.setattr(user, "time", main.time)
-        monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)
-        monkeypatch.setattr(body_control, "BodyCommandBuilder", PassingBuilder)
-        monkeypatch.setattr(body_control, "ElbowHint", RecordingElbow)
+        if self.model is None:
+            monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)
+            monkeypatch.setattr(body_control, "BodyCommandBuilder", PassingBuilder)
+            monkeypatch.setattr(body_control, "ElbowHint", RecordingElbow)
         create = body_control.BodyControl.create.__func__
 
         def create_and_keep(cls, *args):
             session.mode = create(cls, *args)
+            session._measure_time(session.mode)
             return session.mode
 
         monkeypatch.setattr(body_control.BodyControl, "create", classmethod(create_and_keep))
         args = main.parse_args(["--webxr", "--body_tracking", "--no_gripper"])
-        vars(args).update(options)
+        vars(args).update({"rby1_model": self.model.name} if self.model else {}, **options)
         self.vr_state = main.SystemContext.vr_state
         with pytest.raises(ScriptEnded):
             main.main(args)
 
 
-def rigid_elbow(shoulder, wrist, segment):
+def rigid_elbow(shoulder, wrist, segment, swivel_deg):
     """The core's operator has an elbow below the middle of the arm, which changes the length of the bones."""
     axis = (wrist - shoulder) / np.linalg.norm(wrist - shoulder)
     down = np.array([0.0, 0.0, -1.0]) - axis * -axis[2]
     half = np.linalg.norm(wrist - shoulder) / 2
-    return shoulder + half * axis + np.sqrt(segment**2 - half**2) * down / np.linalg.norm(down)
+    offset = np.sqrt(segment**2 - half**2) * down / np.linalg.norm(down)
+    return shoulder + half * axis + Rotation.from_rotvec(axis * np.deg2rad(swivel_deg)).apply(offset)
 
 
 def webxr_values(position, orientation):
