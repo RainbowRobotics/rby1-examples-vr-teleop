@@ -5,21 +5,24 @@
 <link rel="icon" href="data:,">
 <title>RB-Y1 teleoperation</title>
 <style>
-  body { font: 20px/1.5 system-ui, sans-serif; max-width: 34em; margin: 2em auto; padding: 0 1em; background: #14171c; color: #eef1f5; }
+  body { font: 20px/1.5 system-ui, sans-serif; max-width: 34em; margin: 1em auto; padding: 0 1em; background: #14171c; color: #eef1f5; }
+  h1 { font-size: 1.5em; line-height: 1.2; margin: 0; }
+  p { margin: .6em 0; }
   button, input { font: inherit; padding: .5em 1em; border-radius: .4em; border: 1px solid #56606e; background: #242a33; color: inherit; }
   button#start { background: #2f6fde; border-color: #2f6fde; font-size: 1.3em; }
   button:disabled { opacity: .4; }
   input { width: 7em; letter-spacing: .2em; }
-  #message { min-height: 3em; white-space: pre-line; }
+  #message { white-space: pre-line; }
   td { padding: .1em 1em .1em 0; } td:first-child { color: #9fc0ff; white-space: nowrap; }
-  fieldset { border: 0; margin: 1em 0; padding: 0; }
+  fieldset { border: 0; margin: .6em 0; padding: 0; }
   fieldset:disabled { opacity: .5; }
-  #wear label { display: block; margin: .6em 0; padding: 1em; cursor: pointer; }
+  #wear label { display: block; margin: .4em 0; padding: .7em; cursor: pointer; }
   #wear label { border-radius: .4em; border: 2px solid #56606e; background: #242a33; }
   #wear label:has(:checked) { border-color: #2f6fde; background: #1d3357; }
   #wear input { width: 1.4em; height: 1.4em; margin: 0 .6em 0 0; vertical-align: middle; }
   #neck-warning p, #neck-notes li { margin: .4em 0; }
   #body-controls.neck .face, #body-controls:not(.neck) .neck { display: none; }
+  #neck-warning.check .robot, #neck-warning:not(.check) .check { display: none; }
 </style>
 <h1>RB-Y1 teleoperation</h1>
 <p id="message">Connecting…</p>
@@ -36,15 +39,19 @@
 <!-- What must be known before the click stays above it. The rest is below, or the button would leave the window. -->
 <div id="neck-warning" hidden>
   <p>Cover the sensor between the lenses with tape, or the headset falls asleep within seconds.
-  <p><b>Taking the headset off does not stop the robot then.</b> Press right B before you take it off.
+  <p class="robot"><b>Taking the headset off does not stop the robot then.</b> Press right B before you take it off.
+  <p class="robot"><b>First read the steps below:</b> the robot also moves without a grip.
+  <p class="check">There is no robot in this check. Press Start VR, hang the headset around your neck, hold both grips
+    and move your hands through the range in which you want to work. The PC's terminal shows the result.
 </div>
 <p><button id="start" disabled>Start VR</button></p>
 <div id="neck-notes" hidden>
   <ol>
     <li>Press Start VR. Then hang the headset around your neck: high and upright, the strap tight, the cameras forward.
       It must not swing.
-    <li>Stand upright and press right A with both arms stretched straight forward. <b>The robot moves to the ready pose
-      without a grip.</b> Only right B stops that. Afterwards it follows only while you hold a grip or left Y.
+    <li>Stand upright and press right A with both arms stretched straight forward, your hands as far apart as your
+      shoulders. <b>The robot moves to the ready pose without a grip.</b> Only right B stops that. Afterwards it follows
+      only while you hold a grip or left Y. Begin with both grips and a small bow: the robot has to bow forward too.
     <li>Look at the robot. Messages come as sound and vibration, and as text in the PC's terminal.
     <li>Press right B before you take the headset off, and right A after you have hung it up again.
     <li>Take the tape off when you are done. While the sensor is covered, taking the headset off does not stop the robot,
@@ -52,7 +59,7 @@
   </ol>
   <table>
     <tr><td>short, long, rising<td>teleoperation has started
-    <tr><td>1 long, falling<td>stopped
+    <tr><td>1 long, falling<td>stopped, or not started after the ready pose
     <tr><td>3 short<td>a message: something is refused, or you have to do something
     <tr><td>3 long, low<td>connection or tracking lost
     <tr><td>1 short<td>it is back: release the grips, then squeeze again
@@ -99,7 +106,7 @@ let powerOffSince = null, powerOffRequested = false, stopPressed = false, stopSe
 
 const link = { socket: null, admitted: false, tick: null, robot: null, powerOff: 0, refusal: null, retries: 0,
   // What the PC asks for: body tracking, a choice of how to wear the headset, and "ar" or "vr" instead of the best one.
-  body: false, neck: false, sessionType: null };
+  body: false, neck: false, sessionType: null, check: false };
 
 function connect(pin) {
   const socket = new WebSocket(`wss://${location.host}/ws`);
@@ -116,11 +123,8 @@ function connect(pin) {
     } else if (message.type === "welcome") {
       sessionStorage.setItem("token", message.token);
       Object.assign(link, { admitted: true, retries: 0, body: message.body ?? false, neck: message.neck ?? false,
-        sessionType: message.session ?? null });
-      if (session && wear === "neck" && !link.neck) { // restarted without --body_tracking
-        problem = "The PC program has changed and cannot be used with the headset around the neck.";
-        session.end();
-      }
+        sessionType: message.session ?? null, check: message.check ?? false });
+      endWithoutTheChoice();
     } else if (message.type === "refused") {
       link.refusal = pin && message.reason === "pin" ? "wrong pin" : message.reason;
     }
@@ -152,14 +156,25 @@ const chosenMode = () => link.sessionType ? modes.find((mode) => mode === `immer
 let session = null, problem = null;
 let wear = "head"; // in the running session: "head" or, around the neck, "neck"
 const chosenWear = () => link.neck && element("around-neck").checked ? "neck" : "head";
+let origin = null; // of the poses, as a number: right A holds only as long as it stays the same
 let bodyTracking = null; // of the running session: { mode, seen, trackedAt }; null if the PC did not ask for it
+
+// The PC program may be started again without --body_tracking, also while the browser asks for permission.
+function endWithoutTheChoice() {
+  if (!session || wear !== "neck" || link.neck) return false;
+  problem = "The PC program has changed and cannot be used with the headset around the neck.";
+  session.end();
+  return true;
+}
 
 function showPage() {
   element("login").hidden = !link.refusal;
   const aroundNeck = (session ? wear : chosenWear()) === "neck";
   element("wear").hidden = !link.neck;
   element("wear").disabled = session !== null;
-  for (const notes of ["neck-warning", "neck-notes"]) element(notes).hidden = !aroundNeck;
+  element("neck-warning").hidden = !aroundNeck;
+  element("neck-warning").classList.toggle("check", link.check);
+  element("neck-notes").hidden = !aroundNeck || link.check;
   element("grip-controls").hidden = link.body || aroundNeck;
   element("body-controls").hidden = !link.body;
   element("body-controls").classList.toggle("neck", aroundNeck);
@@ -256,7 +271,7 @@ function readFrame(frame, space) {
   }
   // Around the neck the headset's position moves the torso and stands for the shoulders: a guess of it will not do.
   const headLost = !viewer || wear === "neck" && viewer.emulatedPosition;
-  return { type: "frame", time: performance.now(), tick: link.tick, wear, head: headLost ? null : values(viewer.transform), hands,
+  return { type: "frame", time: performance.now(), tick: link.tick, wear, ...(wear === "neck" && { origin }), head: headLost ? null : values(viewer.transform), hands,
     body: readBody(frame, space), session: bodyTracking?.mode };
 }
 
@@ -270,10 +285,11 @@ async function startVR() {
   if (worn === "neck") signals.allowSound(); // before anything that waits: it has to belong to the click
   // Optional: a refused permission or an older headset must not prevent teleoperation.
   session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"], ...(withBody && { optionalFeatures: ["body-tracking"] }) });
-  wear = worn;
+  [wear, origin] = [worn, Date.now()];
   element(wear === "neck" ? "around-neck" : "on-face").checked = true; // it was not locked while the browser asked
   bodyTracking = withBody ? { mode, seen: false, trackedAt: performance.now() } : null;
-  const watch = wear === "neck" ? createWatch(signals.play) : null;
+  const watch = wear === "neck" ? createWatch(tell) : null;
+  signals.forget();
   problem = null; // of a second click while this one was pending
   session.addEventListener("end", () => {
     pause("VR ended");
@@ -287,12 +303,13 @@ async function startVR() {
     pause("headset menu or taken off");
     watch?.lose();
   });
+  if (endWithoutTheChoice()) return;
   const gl = document.createElement("canvas").getContext("webgl", { xrCompatible: true });
   await gl.makeXRCompatible();
   session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) });
   const space = await session.requestReferenceSpace("local-floor");
   // The origin moved under the hands: their poses before and after do not compare.
-  space.addEventListener("reset", () => pause("view reset"));
+  space.addEventListener("reset", () => { origin = Date.now(); pause("view reset"); });
   const panel = createPanel(gl);
   let wasLost = pcLost();
   showPage();
@@ -334,6 +351,8 @@ const SIGNALS = {
   powerOff: [[330, 1, 1500]],
 };
 const signals = createSignals();
+// The PC's terminal has the messages in words, but it does not know what only this page notices.
+const tell = (name, event = name) => { signals.play(name); send({ type: "signal", event }); };
 
 function createSignals() {
   const waiting = [], vibrations = [];
@@ -374,7 +393,10 @@ function createSignals() {
     }
     while (vibrations[0]?.[0] <= now) pulse(...vibrations.shift().slice(1));
   }
-  return { allowSound, play, update };
+  function forget() { // what is left over from the last session
+    waiting.length = vibrations.length = silentAt = 0;
+  }
+  return { allowSound, play, update, forget };
 }
 
 // Decides what the operator has to be told, from the same data as the panel.
@@ -439,8 +461,8 @@ function createWatch(signal) {
   }
 
   function update(data) {
-    const answer = powerOffRequested ? "powerOff" : powerOffIgnored() ? "note" : null;
-    if (answer !== powerOff && (powerOff = answer)) signal(answer);
+    const answer = powerOffRequested ? "powerOff" : powerOffIgnored() ? "powerOffIgnored" : null;
+    if (answer !== powerOff && (powerOff = answer)) signal(answer === "powerOff" ? answer : "note", answer);
     watchGrips(data.hands);
     watchTracking(data);
     if (pcLost() || !link.robot || !tracked) return lose();

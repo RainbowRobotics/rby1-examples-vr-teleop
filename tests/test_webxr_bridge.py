@@ -197,7 +197,7 @@ def test_check_mode_never_sends_to_a_robot_program(bridge):
 
 @pytest.mark.parametrize("options, expected", [
     ((), {}), (("--body",), {"body": True, "neck": True}), (("--session", "vr"), {"session": "vr"}),
-    (("--check",), {"neck": True}), (("--check", "--body", "--log", "/dev/null"), {"body": True})])
+    (("--check",), {"neck": True, "check": True}), (("--check", "--body", "--log", "/dev/null"), {"body": True})])
 def test_the_page_is_told_only_what_was_asked_for(bridge, options, expected):
     server = bridge("--no_pin", *options)
 
@@ -241,12 +241,14 @@ def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
         received = await asyncio.to_thread(robot.packets, 0.3)
         await task
         assert received[-1]["wear"] == "neck"
+        for event in ("lost", "started", ["lost"], None):  # only what the state above does not say
+            await page.socket.send_json({"type": "signal", "event": event})
 
     with_http(scenario)
     server.stop()
     lines = [line.split(" - ")[-1].strip() for line in server.process.stdout if "Robot: " in line or "headset" in line]
     assert lines == ["The headset is now around the neck", "Robot: ready, right A starts. Stretch both arms",
-                     "Robot: teleoperation"]
+                     "Robot: teleoperation", "Robot: connection or tracking lost"]
 
 
 def test_a_neck_session_that_outlived_the_choice_steers_nothing_but_right_b_works(bridge):

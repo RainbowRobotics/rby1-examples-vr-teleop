@@ -423,16 +423,20 @@ def test_the_operator_chooses_how_to_wear_the_headset(body_bridge):
     assert not headset.errors
 
 
-def test_start_vr_and_what_must_be_known_before_it_fit_into_a_small_window(body_bridge):
+# The Quest browser opens a page in 1280x670 and lets the operator make it smaller.
+@pytest.mark.parametrize("width, height", [(1280, 670), (1024, 600), (980, 560)])
+def test_start_vr_and_what_must_be_known_before_it_fit_into_a_small_window(body_bridge, width, height):
     _, headset = body_bridge()
     page = headset.page
-    page.set_viewport_size({"width": 1280, "height": 720})
+    page.set_viewport_size({"width": width, "height": height})
     page.reload()
     page.click("text=Around the neck")
     page.locator("#start:enabled").wait_for()
     warning, start = page.locator("#neck-warning").bounding_box(), page.locator("#start").bounding_box()
-    assert page.evaluate("scrollY") == 0 and start["y"] + start["height"] <= 720
-    assert "tape" in page.inner_text("#neck-warning") and "Press right B before" in page.inner_text("#neck-warning")
+    assert page.evaluate("scrollY") == 0 and start["y"] + start["height"] <= height
+    text = page.inner_text("#neck-warning")
+    assert "tape" in text and "Press right B before" in text and "First read the steps below" in text
+    assert "no robot" not in text
     assert warning["y"] + warning["height"] <= start["y"] < page.locator("#neck-notes").bounding_box()["y"]
 
 
@@ -464,6 +468,24 @@ def test_a_program_without_the_choice_ends_the_session_around_the_neck(body_brid
         restarted.stop()
 
 
+def test_a_program_that_withdraws_the_choice_while_the_browser_asks_ends_the_session(any_bridge, tmp_path):
+    asks = """
+      const ask = navigator.xr.requestSession.bind(navigator.xr);
+      const answer = new Promise((allow) => { window.allow = allow; });
+      navigator.xr.requestSession = (...options) => answer.then(() => ask(...options));"""
+    server, headset = any_bridge("--body", neck=True, script=asks)
+    server.stop()
+    restarted = BridgeProcess(tmp_path, "--no_pin", "--port", str(server.port))  # the last --port counts
+    try:
+        headset.page.locator("#wear").wait_for(state="hidden", timeout=10000)
+        headset.run("allow()")
+        headset.page.locator("#message", has_text="cannot be used").wait_for(timeout=3000)
+        assert headset.page.is_enabled("#start") and not headset.errors[1:], "only the lost connection"
+    finally:
+        headset.context.close()
+        restarted.stop()
+
+
 def test_without_body_tracking_there_is_no_choice(teleoperation):
     _, headset = teleoperation
     headset.start_vr()
@@ -483,6 +505,29 @@ def test_around_the_neck_no_body_and_no_guessed_head_is_sent(body_bridge):
     packets()
     assert "head" not in packets()[-1]
     assert not headset.errors
+
+
+def test_another_origin_of_the_poses_has_another_number(body_bridge):
+    server, headset = body_bridge(neck=True)
+    packets = RobotProgram(server, headset).run
+
+    def origin():
+        packets()  # what is still on its way
+        [number] = {packet["origin"] for packet in packets() if "paused" not in packet}
+        return number
+
+    first = origin()
+    assert first == origin()
+    headset.run("device.recenter()")
+    second = origin()
+    headset.run("vr.end()")
+    headset.page.click("text=Around the neck")
+    headset.start_vr()
+    assert len({first, second, origin()}) == 3
+    headset.run("vr.end()")
+    headset.start_vr()
+    packets()
+    assert "origin" not in packets()[-1] and not headset.errors
 
 
 @pytest.fixture
@@ -580,6 +625,39 @@ def test_the_end_of_the_connection_and_of_the_motor_power_are_signalled(around_t
     assert headset.signals == ["lost"]
 
 
+def test_the_terminal_says_what_only_the_page_notices(around_the_neck):
+    server, headset, robot = around_the_neck()
+    headset.run("headLost = true", wait=0)
+    robot(1.0, state="press_a")
+    headset.run("headLost = false", wait=0)
+    robot(1.0, state="press_a")
+    headset.press("left", "x-button", wait=0.3)
+    headset.run(STALL, wait=0.8)
+    robot(0.4, state="press_a")
+    headset.press("left", "x-button", 0)
+    headset.press("left", "x-button", wait=0)
+    robot(1.6, state="press_a")
+    signals = ["lost", "back", *headset.signals]  # around_the_neck() has read the first two
+    server.stop()
+    said = [line.split("Robot: ")[1].strip() for line in server.process.stdout if "Robot: " in line]
+    words = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
+             "note": "the motor power is not cut. Release X, then hold it again",
+             "power off": "the motor power is being cut"}
+    assert set(signals) == set(words)
+    # The other lines are the robot's state.
+    assert [line for line in said if line in words.values()] == [words[signal] for signal in signals]
+
+
+def test_a_session_does_not_begin_with_the_signals_of_the_last_one(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.2)
+    headset.run("vr.end()", wait=1.0)
+    headset.page.evaluate("pulses.length = 0")
+    headset.start_vr()  # now on the face, where these signals have no meaning
+    robot(1.2)
+    assert headset.page.evaluate("pulses") == [] and not headset.errors
+
+
 def test_signals_need_no_sound(around_the_neck):
     _, headset, robot = around_the_neck(script="delete window.AudioContext;")
     robot(1.2)
@@ -598,6 +676,8 @@ def test_on_the_face_the_panel_is_enough(body_bridge):
 def test_check_mode_measures_a_headset_around_the_neck(any_bridge):
     server, headset = any_bridge("--check", neck=True)
     assert headset.page.is_hidden("#grip-controls") and headset.page.is_hidden("#body-controls")
+    assert headset.page.is_hidden("#neck-notes") and headset.page.is_hidden("text=the robot also moves")
+    assert "tape" in headset.page.inner_text("#neck-warning") and headset.page.is_visible("text=There is no robot")
     headset.press("right", "squeeze", wait=1.0)
     assert "HEADSET CHECK" in headset.panel and "Hold both grips" in headset.panel
     headset.run("device.updateVisibilityState('hidden')", wait=0.5)

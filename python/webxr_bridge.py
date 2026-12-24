@@ -35,6 +35,10 @@ LOGIN_TIMEOUT_S = 10.0
 REPORT_PERIOD_S = 1.0
 ROBOT_STATES = {"starting": "robot is starting", "ready_pose": "moving to the ready pose",
                 "press_a": "ready, right A starts"}
+# What the page signals and the robot's state does not say.
+SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
+           "powerOff": "the motor power is being cut",
+           "powerOffIgnored": "the motor power is not cut. Release X, then hold it again"}
 MALFORMED_FRAME = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
                    RecursionError)
 PAGE_HEADERS = {
@@ -128,6 +132,11 @@ class RobotReport:
             logging.info(f"Robot: {line}")
 
     @staticmethod
+    def signal(event):
+        if event in SIGNALS:
+            logging.info(f"Robot: {SIGNALS[event]}")
+
+    @staticmethod
     def describe(status):
         if not isinstance(status, dict):
             return "its program is not running"
@@ -148,7 +157,7 @@ class Operator:
 class Bridge:
     def __init__(self, robot, logins, check=None, frame_log=None, page_options=None):
         self.robot, self.logins = robot, logins
-        self.page_options = page_options or {}  # sent with the welcome: "body", "neck" and "session"
+        self.page_options = page_options or {}  # sent with the welcome: "body", "neck", "check" and "session"
         self.check, self.frame_log = check, frame_log
         self.converter = PacketConverter()
         self.robot_report = RobotReport()
@@ -206,6 +215,10 @@ class Bridge:
             message = json.loads(text)
             if message["type"] == "paused":
                 self._pause(str(message.get("reason"))[:40])
+                return
+            if message["type"] == "signal":
+                if not self.check:
+                    self.robot_report.signal(message["event"])
                 return
             age = operator.clock.age(message, now)
             fresh = age <= MAX_FRAME_AGE_S and self._offers(parse_wear(message))
@@ -359,6 +372,8 @@ def page_options(args):
     options = {"body": True} if args.body else {}
     if args.body != args.check:  # the measurement of --check --body needs the headset on the face
         options["neck"] = True
+        if args.check:  # the page tells how to drive the robot otherwise
+            options["check"] = True
     if args.session:
         options["session"] = args.session
     return options
