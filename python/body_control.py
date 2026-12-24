@@ -481,7 +481,8 @@ class BodyControl(ControlMode):
         self._sent["head"] = self.limiter.limit_head(self._target.head, dt)
         near_arms = self.limiter.near_arms()
         elbows = {side: elbow.update(*self._operator_arm(side), self._hand_in_base(side), self.robot.pose(TORSO),
-                                     self.robot.joint_positions, side in self._following, side in near_arms, dt)
+                                     self.robot.joint_positions, side in self._following, side in near_arms,
+                                     self.limiter.nearest, dt)
                   for side, elbow in self.elbows.items()}
         targets = BodyTargets(
             torso=self._sent["torso"], head=None if self.args.no_head else self._sent["head"],

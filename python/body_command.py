@@ -32,7 +32,7 @@ HAND_SPEED, HAND_TURN_SPEED = 1.0, 3.0  # m/s, rad/s, as in the core once its ra
 BASE_LINEAR_ACCELERATION, BASE_TURN_ACCELERATION = 1.0, 1.0  # m/s^2, rad/s^2
 
 NEAR_COLLISION_M = 0.05
-NEAREST_PAIRS = 10
+NEAREST_PAIRS = 30  # arms at the torso make many pairs, and the two arms must not be missing behind them
 BRAKING_CHECK_M = 0.20  # pairs farther apart are out of reach even at full speed
 # A hand slows down before its arm is near the torso, with an allowance for how far the robot is behind its targets.
 HAND_BRAKING, ROBOT_LAG_S = 5.0, 0.1  # m/s^2, s

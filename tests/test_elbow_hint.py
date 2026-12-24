@@ -7,8 +7,9 @@ from scipy.spatial.transform import Rotation as R
 
 import arm_model
 from arm_model import SIGN
-from elbow_hint import (LIMIT_MARGIN, RETREAT_SPEED, SHORT_GAP_S, SWIVEL_SPEED, ArmGeometry, ElbowHint, swivel_angle,
-                        swivel_axes, unit, wrapped)
+from body_command import NearPair
+from elbow_hint import (ARMS_FADED, ARMS_FOLLOWED, LIMIT_MARGIN, RETREAT_SPEED, SHORT_GAP_S, SWIVEL_SPEED, ArmGeometry, ElbowHint,
+                        swivel_angle, swivel_axes, unit, wrapped)
 from grip_control import T_conv, pose_to_se3
 from webxr_packet import to_unity_axes
 
@@ -34,6 +35,7 @@ class Rig:
         self.bend = 0.2  # m, of the elbow from the line shoulder-wrist
         self.lift = 0.0  # rad, of the elbow outwards from its start below the arm
         self.engaged, self.near, self.visible = True, False, True
+        self.nearest = []
         # Nothing in this model can collide, so a test says how the distance depends on the elbow.
         self.near_what, self.hint.distances = lambda lifted: lifted, self
 
@@ -71,7 +73,8 @@ class Rig:
 
     def tick(self, dt=DT):
         body = self.operator() if self.visible else (None,) * 4
-        return self.hint.update(*body, self.hand, self.torso, self.place(self.measured), self.engaged, self.near, dt)
+        return self.hint.update(*body, self.hand, self.torso, self.place(self.measured), self.engaged, self.near,
+                                self.nearest, dt)
 
     def hold(self, seconds):
         for _ in range(round(seconds / DT)):
@@ -375,6 +378,69 @@ def test_near_collision_turns_the_elbow_only_where_that_helps(wrist, side):
         assert np.degrees(rig.lifted(rig.hold(6))) == pytest.approx(20, abs=0.2)
 
 
+def between_arms(distance, link=4):
+    return [NearPair(tuple(f"link_{side}_arm_{link}" for side in ("right", "left")), (np.zeros(3),) * 2, distance)]
+
+
+@every_arm
+def test_arms_that_are_close_get_the_fixed_posture_and_later_the_operator_back(wrist, side):
+    rig = Rig(wrist, side)
+    rig.nearest = between_arms(ARMS_FOLLOWED)
+    rig.hold(0.2)
+    rig.lift = np.radians(30)
+    joints = rig.hold(1.5)
+    assert np.degrees(rig.lifted(joints)) == pytest.approx(30, abs=0.2)
+    for distance, seconds, expected in ((ARMS_FADED, 3.0, rig.arm.fixed_posture), (ARMS_FOLLOWED, 4.0, joints)):
+        rig.nearest, last = between_arms(distance), rig.hint.joints
+        for _ in range(round(seconds / DT)):
+            now = rig.tick()
+            assert np.abs(now - last).max() <= SWIVEL_SPEED * DT + 1e-9
+            last = now
+        np.testing.assert_allclose(last, expected, atol=1e-3)
+
+
+@every_arm
+def test_halfway_between_near_and_apart_half_of_the_hint_is_left(wrist, side):
+    rig = Rig(wrist, side)
+    rig.hold(0.2)
+    rig.nearest = between_arms((ARMS_FADED + ARMS_FOLLOWED) / 2)
+    np.testing.assert_allclose(rig.hold(3.0), (rig.measured + rig.arm.fixed_posture) / 2, atol=1e-3)
+
+
+def test_arms_that_close_in_fast_give_way_before_they_are_near():
+    rig, still = Rig(), Rig()
+    for each in (rig, still):
+        each.hold(0.2)
+        each.nearest = between_arms(0.4)
+        each.tick()
+    for distance in np.arange(0.4, 0.25, -0.5 * DT):
+        rig.nearest = between_arms(distance)
+        rig.tick()
+    still.nearest = between_arms(0.25)
+    still.tick()
+    assert rig.hint.arms_fading > 0.2 and still.hint.arms_fading < 0.1
+
+
+@pytest.mark.parametrize("wrist, fades", [("1.2", False), ("1.3", True)])
+def test_the_front_of_two_hands_counts_only_where_the_elbow_moves_it(wrist, fades):
+    rig = Rig(wrist)
+    rig.nearest = between_arms(0.0, link=5)
+    rig.hold(3.0)
+    assert rig.hint.arms_fading == pytest.approx(float(fades))
+
+
+@pytest.mark.parametrize("stop", [{"engaged": False}, {"visible": False}], ids=["released", "no body"])
+@pytest.mark.parametrize("start", [ARMS_FOLLOWED, (ARMS_FADED + ARMS_FOLLOWED) / 2], ids=["apart", "half faded"])
+def test_the_other_arm_moves_no_elbow_without_a_grip_and_a_body(stop, start):
+    rig = Rig()
+    rig.nearest = between_arms(start)
+    joints = rig.hold(3.0)
+    vars(rig).update(stop)
+    for distance in (0.0, 0.5):
+        rig.nearest = between_arms(distance)
+        np.testing.assert_allclose(rig.hold(2.0), joints, atol=1e-6)
+
+
 @pytest.mark.parametrize("stop", [{"engaged": False}, {"visible": False}], ids=["released", "no body"])
 def test_near_collision_moves_no_elbow_without_a_grip_and_a_body(stop):
     rig = Rig()
@@ -416,7 +482,7 @@ def test_two_arms_are_fast_enough_for_60_hz():
     times = []
     for _ in range(300):
         start = time.thread_time()
-        rig.hint.update(*body, hand, torso, measured, True, False, DT)
+        rig.hint.update(*body, hand, torso, measured, True, False, [], DT)
         times.append(time.thread_time() - start)
     assert 2 * np.median(times) < DT / 2
     print(f"one arm, clipped: {np.median(times) * 1e3:.2f} ms")

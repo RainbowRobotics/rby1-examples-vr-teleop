@@ -522,6 +522,31 @@ def test_a_retreat_never_takes_the_arms_closer_to_each_other(run, model_m, monke
     assert (retreating >= holding - 2e-3).all()
 
 
+@pytest.mark.parametrize("lift", [-30.0, 45.0])
+def test_the_elbows_never_bring_the_arms_closer_than_the_fixed_posture(run, model, lift):
+    """Two hands come together from far apart, in steps, as for one object."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        for inwards in (0.05, 0.10, 0.15, 0.20):
+            yield from s.move(1.0, right_hand=(0.35, inwards, -0.2), left_hand=(0.35, -inwards, -0.2),
+                              elbow_lift_deg=lift)
+            yield 3.0
+            s.mark(inwards)
+
+    def at_marks(s):
+        measure = SelfDistance(model.dynamics, model.joint_names)
+        joints = [[q for t, q in s.robot.joint_history if t <= time][-1] for time in s.marks.values()]
+        return np.array([min(pair.distance for pair in measure.nearest(q)
+                             if set(map(arm_side, pair.links)) == {"right", "left"}) for q in joints])
+
+    hint = at_marks(run(model, script, disable={"torso"}))
+    fixed = at_marks(run(model, script, disable={"torso", "elbow"}))
+    near = np.minimum(hint, fixed) < 0.05
+    assert near.any(), "the arms never came close"
+    assert (hint >= fixed - 0.01)[near].all(), (hint, fixed)
+
+
 def test_a_wild_operator_never_breaks_a_limit(run, model):
     """Random motions, buttons and faults. assert_safe() checks every command."""
     rng = np.random.default_rng(3)

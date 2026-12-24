@@ -44,6 +44,7 @@ class RecordingLimiter:
 
     near, out_of_reach = frozenset(), None  # near: the arms that are close to something
     torso_stopped, stopped_hands, torso_goal = False, frozenset(), np.eye(4)
+    nearest = ()
 
     def __init__(self, dyn_robot, joint_names, model, torso_max_pitch):
         self.model, self.torso_max_pitch, self.calls = model, torso_max_pitch, []
@@ -97,7 +98,8 @@ class RecordingElbow:
         self.calls.append("hold")
 
     def update(self, *arguments):
-        names = "shoulder elbow wrist outward hand_target torso_pose joint_positions engaged near_collision dt".split()
+        names = ("shoulder elbow wrist outward hand_target torso_pose joint_positions engaged near_collision nearest "
+                 "dt").split()
         self.calls.append(dict(zip(names, arguments, strict=True)))
         return np.full(7, 0.1) if arguments[7] else None
 

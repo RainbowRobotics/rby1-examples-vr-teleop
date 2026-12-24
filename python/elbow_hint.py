@@ -8,13 +8,18 @@ import math
 
 import numpy as np
 
-from body_command import POSTURE, SelfDistance
+from body_command import POSTURE, SelfDistance, arm_side
 
 SWIVEL_SPEED = np.deg2rad(60)  # rad/s
 RETREAT_SPEED = np.deg2rad(20)  # rad/s, when the arm is close to another part of the robot
 # A retreat has to pay: turning the elbow by RETREAT_PROBE must take the arm this much farther from what it is close to.
 RETREAT_PROBE, RETREAT_GAIN_M = np.deg2rad(2), 0.001
 RETREAT_FADE_SPEED = np.deg2rad(5)  # rad/s, how fast the operator gets the range behind it back
+# Between two arms this far apart the hint gives way to the fixed posture. Two hands on one thing need no elbows apart,
+# and with the wrist of version 1.3 an elbow that is held can turn the front of one hand into the other.
+ARMS_FOLLOWED, ARMS_FADED = 0.20, 0.10  # m
+ARMS_LOOKAHEAD_S = 0.5  # the elbow is slower than the hands, so it starts early when the arms close in
+ARMS_FADE_BACK_S = 2.0  # slow, or the arms would swing: the fixed posture itself takes them apart
 SMOOTHING_S = 0.1  # tracked elbows are noisy
 LIMIT_MARGIN = np.deg2rad(5)  # the robot itself starts to push the joints back here
 # The distance of the operator's elbow from the line shoulder-wrist. A straight arm has no elbow direction.
@@ -122,6 +127,8 @@ class ArmGeometry:
         self.upper = np.asarray(dyn_robot.get_limit_q_upper(state))[self.indices]
         self.fixed_posture = POSTURE[side]  # what the robot gets without a hint
         self.speed = np.asarray(dyn_robot.get_limit_qdot_upper(state))[self.indices]
+        # arm_6 turns link 5 about its own long axis, up to version 1.2: only the hand decides where that link is.
+        self.hand_carries_link_5 = abs(self.axes[4].direction @ self.axes[6].direction) > 0.99
 
     def elbow_and_wrist(self, joints: np.ndarray) -> tuple:
         rotation = self.axes[0].rotation(joints[0]) @ self.axes[1].rotation(joints[1]) @ self.axes[2].rotation(joints[2])
@@ -197,6 +204,8 @@ class ElbowHint:
         self.joints = None  # as sent
         self.followed = None  # exactly for the hand and the angle, before fading and the limits of speed
         self.fading = 0.0  # 1: only the fixed posture is left
+        self.arms_fading = 0.0  # the same because of the other arm
+        self.arm_gap, self.closing_speed = math.inf, 0.0
         self.offset = None  # robot angle - operator angle
         self.elbow_direction = None
         # How far the angle may be from outwards, and how far it has to be: a retreat closes one side for a while.
@@ -209,11 +218,13 @@ class ElbowHint:
         self.waits_for_squeeze = True
 
     def update(self, shoulder, elbow, wrist, chest_outward, hand_target: np.ndarray, torso_pose: np.ndarray,
-               joint_positions: np.ndarray, engaged: bool, near_collision: bool, dt: float) -> np.ndarray | None:
+               joint_positions: np.ndarray, engaged: bool, near_collision: bool, nearest: list, dt: float
+               ) -> np.ndarray | None:
         """Seven joint targets for the nullspace of this hand target, or None to keep the fixed posture.
 
         The four body vectors are in robot axes. `chest_outward` points from the chest to this arm's side. None or
-        a non-finite value means that the body is lost. `near_collision` is about this arm.
+        a non-finite value means that the body is lost. `near_collision` is about this arm, `nearest` are the pairs of
+        SelfDistance.
         The poses are base -> link_*_arm_6 and base -> link_torso_5.
         """
         dt = max(dt, 1e-3)  # speeds are divided by it
@@ -223,11 +234,12 @@ class ElbowHint:
         if self.joints is None:
             if not engaged or body is None or not self.begin(hand, measured):
                 return None
+        self.watch_other_arm(nearest, may_fade=body is not None, dt=dt)
         if self.arm.is_sideways(hand):
             self.keep_direction(hand)
             wanted, speed = self.angle, 0.0
         else:
-            if near_collision:
+            if near_collision and self.arms_fading < 1:
                 wanted, speed = self.retreat(hand, joint_positions) if body else (self.angle, 0.0)
             else:
                 wanted, speed = self.wanted_angle(body, dt)
@@ -261,6 +273,29 @@ class ElbowHint:
         if self.elbow_direction is not None:
             zero, quarter = swivel_axes(unit(hand[:3, 3] - self.arm.shoulder), self.arm.outward)
             self.angle = math.atan2(self.elbow_direction @ quarter, self.elbow_direction @ zero)
+
+    def watch_other_arm(self, nearest: list, may_fade: bool, dt: float) -> None:
+        """Sets how much of the hint has to go because the arms are close or will be soon.
+
+        A distance between the hands would not do: how far apart the arms are depends on how the hands are turned, and
+        a hand can come to the other forearm. No elbow moves without a grip and a body.
+        """
+        gap = min((pair.distance for pair in nearest if {"right", "left"} == set(map(arm_side, pair.links))
+                   and not (self.arm.hand_carries_link_5 and all(link.endswith("_arm_5") for link in pair.links))),
+                  default=math.inf)
+        if math.isfinite(gap) and math.isfinite(self.arm_gap):
+            closing_speed = max(0.0, (self.arm_gap - gap) / dt)
+            self.closing_speed += (closing_speed - self.closing_speed) * (1 - math.exp(-dt / SMOOTHING_S))
+        else:
+            self.closing_speed = 0.0
+        self.arm_gap = gap
+        if not may_fade:
+            return
+        expected_gap = gap - self.closing_speed * ARMS_LOOKAHEAD_S
+        wanted = min(1.0, max(0.0, (ARMS_FOLLOWED - expected_gap) / (ARMS_FOLLOWED - ARMS_FADED)))
+        way = max(1e-6, np.abs(self.arm.fixed_posture - self.followed).max())
+        step = SWIVEL_SPEED * dt / way  # no joint target turns faster for it than the elbow may
+        self.arms_fading += min(step, max(-min(step, dt / ARMS_FADE_BACK_S), wanted - self.arms_fading))
 
     def retreat(self, hand: np.ndarray, joint_positions: np.ndarray) -> tuple:
         """The angle to go to, and the speed for it, when this arm is close to something.
@@ -333,7 +368,8 @@ class ElbowHint:
         step = way * (1 - math.exp(-dt / SMOOTHING_S))
         self.angle, self.followed = self.within_limits(min(longest_step, max(-longest_step, step)), held, hand, dt)
         self.elbow_direction = self.arm.elbow_and_wrist(self.followed)[0] - self.arm.shoulder
-        target = self.followed + self.fading * (self.arm.fixed_posture - self.followed)
+        # The arms may be apart again soon, so for them only the target gives way and the angle stays.
+        target = self.followed + max(self.fading, self.arms_fading) * (self.arm.fixed_posture - self.followed)
         most = self.arm.speed * dt
         self.joints = self.joints + np.minimum(most, np.maximum(-most, target - self.joints))
 
