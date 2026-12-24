@@ -79,7 +79,7 @@ class ScriptedPage:
         await self.socket.send_json(hello)
         return await self.socket.receive_json(timeout=3)
 
-    async def frame(self, hands, age=0.0):
+    async def frame(self, hands, age=0.0, **extra):
         """Reads the ticks so far, then sends one frame that is `age` seconds old."""
         while True:
             try:
@@ -89,4 +89,4 @@ class ScriptedPage:
             if message["type"] == "tick":
                 self.tick, self.robot = [message["id"], time.monotonic() * 1000], message["robot"]
         await self.socket.send_json({"type": "frame", "time": (time.monotonic() - age) * 1000, "tick": self.tick,
-                                     "head": None, "hands": hands})
+                                     "head": None, "hands": hands, **extra})

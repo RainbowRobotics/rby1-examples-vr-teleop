@@ -34,7 +34,15 @@ def ray_angles(grip, ray):
     return np.degrees([np.arctan2(y, -z), np.arctan2(-x, np.hypot(y, z))])
 
 
+def ray_fits(pitch, yaw):
+    """True for the pose of the Quest Touch controllers."""
+    return (abs(pitch - TOUCH_RAY_PITCH_DEG) < RAY_TOLERANCE_DEG
+            and abs(abs(yaw) - TOUCH_RAY_YAW_DEG) < RAY_TOLERANCE_DEG)
+
+
 class HeadsetCheck:
+    label = None  # what --log adds to a frame; body_check.py uses it
+
     def __init__(self, print_line=print):
         self.message = "Squeeze a grip, move the hand 30 cm forward, release."
         self._print = print_line
@@ -43,6 +51,10 @@ class HeadsetCheck:
         self._slides = {}
         self._next_report = None
         self._last_arrival = None
+
+    def describe(self, user_agent):
+        """What --log records about a connection."""
+        return None
 
     def event(self, reason):
         self._print(f"input paused: {reason}")
@@ -93,8 +105,6 @@ class HeadsetCheck:
         for side, angles in self._angles.items():
             if angles:
                 pitch, yaw = np.median(angles, axis=0)
-                fits = (abs(pitch - TOUCH_RAY_PITCH_DEG) < RAY_TOLERANCE_DEG
-                        and abs(abs(yaw) - TOUCH_RAY_YAW_DEG) < RAY_TOLERANCE_DEG)
-                line += f" | {side} pose {'OK' if fits else 'UNEXPECTED'} (ray {pitch:+.1f}, {yaw:+.1f} deg)"
+                line += f" | {side} pose {'OK' if ray_fits(pitch, yaw) else 'UNEXPECTED'} (ray {pitch:+.1f}, {yaw:+.1f} deg)"
         self._print(line)
         self._arrivals, self._ages = [], []

@@ -5,7 +5,8 @@ Both the Unity app and webxr_bridge.py send this JSON:
      "hands": {"right"|"left": {position, rotation, "buttons": {...}}}}
 Poses use Unity axes (x right, y up, z forward), rotations are [x, y, z, w].
 The bridge adds two optional keys: "paused": true when the operator cannot see the
-robot, and "tracked": false on a hand whose pose is only the last known one.
+robot, and "tracked": false on a hand whose pose is only the last known one. With body
+tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS.
 
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
@@ -21,8 +22,11 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
+
+from webxr_packet import BODY_JOINTS
 
 STALE_AFTER_S = 0.2
 BUTTON_EXPIRES_AFTER_S = 0.3
@@ -34,6 +38,7 @@ MAX_HAND_SPEED = 6.0  # m/s
 MAX_HAND_TURN_RATE = 40.0  # rad/s
 SHORTEST_FRAME_S = 1 / 90  # frames may arrive closer together than they were sampled
 HANDSHAKE_PERIOD_S = 0.5
+LARGEST_DATAGRAM = 65535  # a truncated packet is lost as a whole, with its stop button
 
 
 @dataclass(frozen=True)
@@ -47,6 +52,11 @@ class OperatorInput:
     released: frozenset = frozenset()
     start_pressed: bool = False
     stop_pressed: bool = False
+    # {joint: {"position", "rotation"}} in the axes of `state`, not filtered; None without a complete
+    # body. Not a part of `state`, which main.py publishes.
+    body: Optional[dict] = None
+    # Hands whose pose in `state` is measured. The others keep their last known pose there.
+    tracked: frozenset = frozenset()
 
 
 class PoseFilter:
@@ -94,6 +104,8 @@ class VRInput:
         self.on_power_off = on_power_off
         self._lock = threading.Lock()
         self._state = {"hands": {}}
+        self._body = None
+        self._tracked = frozenset()
         self._last_packet = None
         self._paused = True
         # Controls that must be seen released before they count again.
@@ -128,7 +140,9 @@ class VRInput:
                 released=frozenset(self._released),
                 start_pressed=not interrupted and self._start_pressed_at is not None
                 and now - self._start_pressed_at <= BUTTON_EXPIRES_AFTER_S,
-                stop_pressed=self._stop_pressed)
+                stop_pressed=self._stop_pressed,
+                body=self._body,
+                tracked=self._tracked)
             self._released.clear()
             self._start_pressed_at = None
             self._stop_pressed = False
@@ -168,7 +182,7 @@ class VRInput:
         with self._socket:
             while not self._closed:
                 try:
-                    data, sender = self._socket.recvfrom(4096)
+                    data, sender = self._socket.recvfrom(LARGEST_DATAGRAM)
                 except socket.timeout:
                     continue
                 except OSError as error:  # Windows reports an unreachable headset here
@@ -212,6 +226,7 @@ class VRInput:
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
             self._warn("packet", f"Ignoring an invalid packet: {error!r}")
             return
+        body = self._read_body(packet.get("body"))
         now = time.monotonic()
         with self._lock:
             if paused or self._is_stale(now):
@@ -221,10 +236,19 @@ class VRInput:
             power_off = self._update_buttons(hands, paused, now)
             if not paused:
                 self._update_state(hands, head, timestamp)
+                self._body = body
         if power_off and self.on_power_off is not None:
             # Not a daemon: main.py may exit on the stream error this causes, and the
             # request must still go out.
             threading.Thread(target=self._power_off, name="power_off").start()
+
+    def _read_body(self, data):
+        """A malformed body costs only the body: the packet may carry a press of the stop button."""
+        try:
+            return _parse_body(data)
+        except (ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
+            self._warn("body", f"Ignoring an invalid body: {error!r}")
+            return None
 
     def _warn(self, topic, message):
         """At most once per second and topic: packets arrive at the headset frame rate."""
@@ -247,6 +271,8 @@ class VRInput:
 
     def _interrupt(self):
         self._state = {"hands": {}}
+        self._body = None
+        self._tracked = frozenset()
         self._arm_release_gate()
         self._start_pressed_at = None
         self._release("right", "left", "head")
@@ -332,6 +358,7 @@ class VRInput:
         else:
             state["head"] = self._filters["head"].update(*head)
         self._state = state
+        self._tracked = frozenset(side for side, (_, _, tracked) in hands.items() if tracked)
 
 
 def _finite(value):
@@ -351,6 +378,17 @@ def _parse_pose(data):
     if position.shape != (3,) or not 0.5 < norm < 2.0:
         raise ValueError("malformed pose")
     return position, rotation / norm
+
+
+def _parse_body(data):
+    """None for a missing body. A body without one of its joints is an error."""
+    if data is None:
+        return None
+    body = {}
+    for joint in BODY_JOINTS:
+        position, rotation = _parse_pose({"position": data[joint][:3], "rotation": data[joint][3:]})
+        body[joint] = {"position": position.tolist(), "rotation": rotation.tolist()}
+    return body
 
 
 def _parse_hand(data):

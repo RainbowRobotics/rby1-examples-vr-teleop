@@ -2,13 +2,15 @@
 
 Needs `pip install playwright && playwright install chromium`; skipped without it.
 """
+import json
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
 from fake_robot import LEFT_ARM, RIGHT_ARM, FakeRobot
-from webxr_client import BridgeProcess, free_port
+from webxr_client import BridgeProcess, RobotSide, free_port
+from webxr_packet import BODY_JOINTS
 
 pytest.importorskip("playwright.sync_api")
 
@@ -34,10 +36,30 @@ QUEST_3 = """
 """ % tuple(level_ray(yaw) for yaw in (7, -7))
 
 
+# The emulator has no body tracking. "listed" is false like in Quest browsers that give a body
+# without naming it among the session's features.
+BODY = """
+  window.fakeBody = { tracked: true, requested: [] };
+  const joints = %s.map((name, i) => {
+    const space = new IWER.XRSpace(device.globalSpace, new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.123456, 1 + 0.1 * i, -0.2, 1]));
+    return [name, Object.assign(space, { jointName: name })];
+  });
+  const granted = %s, body = new Map(joints);
+  const request = navigator.xr.requestSession.bind(navigator.xr);
+  navigator.xr.requestSession = (mode, init) => { fakeBody.requested.push([mode, init]); return request(mode, init); };
+  Object.defineProperty(IWER.XRFrame.prototype, "body", {
+    get: () => granted && fakeBody.requested.at(-1)[1].optionalFeatures?.includes("body-tracking") ? body : null });
+  const getPose = IWER.XRFrame.prototype.getPose;
+  IWER.XRFrame.prototype.getPose = function (space, base) {
+    return space.jointName && !fakeBody.tracked ? null : getPose.call(this, space, base);
+  };
+"""
+
+
 class Headset:
     """The browser and the emulated device in it."""
 
-    def __init__(self, chromium, iwer, url):
+    def __init__(self, chromium, iwer, url, body_granted=True):
         self.context = chromium.new_context(ignore_https_errors=True)
         self.page = self.context.new_page()
         self.requests, self.errors = [], []
@@ -45,7 +67,7 @@ class Headset:
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
         self.page.add_init_script(path=iwer)
-        self.page.add_init_script(QUEST_3)
+        self.page.add_init_script(QUEST_3 + BODY % (json.dumps(BODY_JOINTS), json.dumps(body_granted)))
         self.page.goto(url)
 
     def start_vr(self):
@@ -67,6 +89,11 @@ class Headset:
           }
         }""", [side, [x / frames, y / frames, z / frames], frames])
         self.page.wait_for_timeout(300)
+
+    @property
+    def requested(self):
+        """[mode, options] of every session the page asked for."""
+        return self.page.evaluate("fakeBody.requested")
 
     @property
     def panel(self):
@@ -98,6 +125,7 @@ def test_operator_drives_the_robot(teleoperation):
     assert not running.robot.events("connect"), "the robot must not be powered before the operator is there"
     begin(running, headset)
     assert "TELEOPERATION" in headset.panel
+    assert headset.requested == [["immersive-ar", {"requiredFeatures": ["local-floor"]}]]
 
     headset.press("right", "squeeze")
     before = running.last
@@ -222,3 +250,84 @@ def test_check_mode_accepts_the_emulated_quest_3(chromium, iwer, tmp_path):
     server.stop()
     output = server.process.stdout.read()
     assert "left pose OK" in output and "right pose OK" in output and not headset.errors, output
+
+
+@pytest.fixture
+def body_bridge(chromium, iwer, tmp_path):
+    """webxr_bridge.py with --body and the operator in VR."""
+    running = []
+
+    def start(*options, body_granted=True):
+        server = BridgeProcess(tmp_path, "--no_pin", "--body", *options)
+        headset = Headset(chromium, iwer, server.url, body_granted)
+        running.append((server, headset))
+        headset.start_vr()
+        headset.page.wait_for_timeout(500)
+        return server, headset
+
+    yield start
+    for server, headset in running:
+        headset.context.close()
+        server.stop()
+
+
+def test_body_is_sent_and_its_loss_is_shown(body_bridge):
+    server, headset = body_bridge()
+    robot = RobotSide(server.handshake_port)
+
+    def packets():
+        """The connection is alive only while the program announces itself."""
+        robot.announce(state="teleoperation")
+        headset.page.wait_for_timeout(400)  # the page runs only while Playwright does
+        robot.socket.setblocking(False)
+        received = []
+        while True:
+            try:
+                received.append(json.loads(robot.socket.recv(8192)))
+            except BlockingIOError:
+                return received
+
+    mode, options = headset.requested[0]
+    assert mode == "immersive-ar" and options == {"requiredFeatures": ["local-floor"], "optionalFeatures": ["body-tracking"]}
+    body = packets()[-1]["body"]
+    assert list(body) == list(BODY_JOINTS)
+    np.testing.assert_allclose(body["neck"], [0.1235, 1.2, 0.2, 0, 0, 0, 1], atol=1e-6)
+    assert "Body" not in headset.panel
+
+    headset.run("fakeBody.tracked = false", wait=0.5)
+    packets()
+    assert "body" not in packets()[-1] and "TELEOPERATION" in headset.panel and "Body lost" in headset.panel
+    headset.run("fakeBody.tracked = true")
+    assert "body" in packets()[-1] and "Body" not in headset.panel
+    assert not headset.errors
+
+
+def test_a_refused_body_does_not_prevent_teleoperation(body_bridge):
+    server, headset = body_bridge(body_granted=False)
+    robot = RobotSide(server.handshake_port)
+    headset.run("", wait=2.0)
+    robot.announce(state="teleoperation")
+    headset.run("", wait=0.3)
+    assert "TELEOPERATION" in headset.panel and "Body not available" in headset.panel
+    robot.announce(state="press_a")
+    headset.run("", wait=0.3)
+    assert headset.panel.splitlines()[0] == "Ready" and headset.panel.count("Body not available") == 1
+    assert not headset.errors
+
+
+def test_the_pc_chooses_the_session_type(body_bridge):
+    _, headset = body_bridge("--session", "vr")
+    assert headset.requested[0][0] == "immersive-vr"
+
+
+def test_guided_measurement_in_the_headset(body_bridge, tmp_path):
+    log = tmp_path / "log.jsonl"
+    _, headset = body_bridge("--check", "--log", str(log))
+    assert "1/11 Upright" in headset.panel and "Stand upright" in headset.panel
+    headset.press("right", "a-button")
+    headset.press("right", "a-button", 0, wait=0.8)
+    assert "Go on for" in headset.panel
+    headset.run("device.updateVisibilityState('hidden')", wait=0.6)
+    headset.run("device.updateVisibilityState('visible')")
+    assert "again, interrupted" in headset.panel
+    assert not headset.errors

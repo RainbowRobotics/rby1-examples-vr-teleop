@@ -192,3 +192,5 @@ cython_debug/
 #  refer to https://docs.cursor.com/context/ignore-files
 .cursorignore
 .cursorindexingignore
+# Measurements of a person's movements (webxr_bridge.py --check --body)
+body_check_*.jsonl

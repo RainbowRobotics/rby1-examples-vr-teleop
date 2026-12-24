@@ -32,6 +32,65 @@ Take the headset off, or open its menu: `input paused` must appear. `input pause
 
 `--log FILE` writes every frame as one JSON line, for a closer look.
 
+## Measure body tracking
+
+Body tracking gives the operator's chest, shoulders and elbows. Browsers do not say how good these poses are: they may be seen by the cameras, or only guessed from the head and the hands. This guided measurement finds out. It needs no robot and moves nothing. `main.py` does not use the body yet.
+
+**You need** a Quest 3 or 3S (other models have no cameras for the upper body), its browser in version 40.1 or newer, a phone with an inclinometer app, and best a second person who reads the phone.
+
+**The room**: stand at least 1 m away from desks and walls, in good light. Only one exercise uses a wall to lean on. Stand upright when the measurement begins: the headset estimates your height in the first seconds. If the body looks wrong, press the Meta button twice to reset it.
+
+1. Browser 154.0 added a flag for high-fidelity body tracking. Open `chrome://flags` in the headset's browser, search for "body tracking", set it, and restart the browser.
+2. Start the measurement and say how the flag is set. It uses an `ar` session as teleoperation does, unless you add `--session vr`.
+
+   ```bash
+   venv/bin/python python/webxr_bridge.py --check --body --high_fidelity_flag on
+   ```
+
+3. Open the address, allow body tracking when the browser asks, and press **Start VR**. The panel shows one exercise after the other: take the pose, press **A**, hold still until the next text appears. An exercise that was not done as shown is asked for again.
+4. Tie the phone to the chest for "Lean", and to the upper arm for "elbow". The terminal says when to read it. Note the change from start to end for each repeat.
+5. The table appears in the terminal, and all frames are in `body_check_<date>.jsonl`. That file records a person's movements: do not publish it. Stop the program and print the table again with the phone's values:
+
+   ```bash
+   venv/bin/python python/body_check.py body_check_<date>.jsonl \
+     --reference lean_head_down=31,30,29 --reference lean_gaze_ahead=28,30,30 \
+     --reference elbow_right=42,40,41 --reference elbow_left=40,41,43
+   ```
+
+| Check | Exercise | Limit (proposed) |
+| --- | --- | --- |
+| controllers | press every button, push both sticks; tracking while operating | all seen, pose as without body tracking, tracked in 99 % of the frames |
+| dropouts | operate for 1 minute | body in 99 % of the frames, longest gap below 0.2 s |
+| bones | all | upper arm and forearm length change by 10 % at most |
+| chest: jitter | lean against a wall for 10 s | 5 mm and 1° around the 1 s average |
+| chest: nodding | tilt only the head | chest tilts less than 5° |
+| chest: reaching | reach forward, trunk still | chest moves less than 3 cm and tilts less than 5° |
+| chest: lean | lean forward by about 30°, looking down and looking ahead | within 7° of the phone |
+| shoulder: reaching | the same as chest: reaching | shoulder moves less than 5 cm |
+| shoulder: straight arm | stretch both arms forward | 0.45 to 0.85 m from shoulder to controller, at most 3 cm between repeats |
+| elbow | raise the elbow, the hand stays | at least 60 % of the phone |
+
+Every exercise is done three times. The 0.5 s before and after a press of A do not count.
+
+Then compare:
+
+- the flag `on` and `off`, and `--session ar` and `--session vr`. Only `ar` decides, because in `vr` the operator does not see the robot;
+- `ar` three times, each with VR started anew;
+- after 20 minutes of use, and after taking the headset off and on. Press **A** on the last panel to measure again in the same session. `--run N` of `body_check.py` chooses one of several measurements in a file.
+
+In developer mode, note this line for each measurement as well. It should show whether the headset uses its cameras (IOBT) for the body. Whether it also does so for the browser is not confirmed.
+
+```bash
+adb shell dumpsys activity service com.oculus.bodyapiservice.BodyAPIService | grep IOBT
+```
+
+| Panel | Meaning |
+| --- | --- |
+| "Body not available" | the browser is too old, body tracking was not allowed, or the headset has none |
+| "Body lost" | body tracking works, but not at this moment. Move away from desks and walls |
+
+`--body` also works without `--check`: the packets then contain the body for your own program (see [below](#use-the-bridge-with-your-own-program)). `main.py` will use it later.
+
 ## First run with a robot
 
 Add one thing at a time, with the emergency stop in your hand:
@@ -103,4 +162,4 @@ venv/bin/pip install --no-index --find-links wheels -r python/requirements.txt
 
 ## Use the bridge with your own program
 
-`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`. Without a state it shows teleoperation. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
+`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.

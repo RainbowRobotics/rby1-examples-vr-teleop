@@ -6,6 +6,8 @@ A frame: {"type": "frame", "time": ms, "tick": [id, received at ms] or null,
           "head": pose or null, "hands": {"right"|"left": {"grip": pose or null,
           "ray": pose or null, "tracked": bool, "buttons": [[pressed, value], ...],
           "axes": [...]}}}        pose = [x, y, z, qx, qy, qz, qw]
+With body tracking also "body": {joint: pose} of BODY_JOINTS, or null while the headset loses the
+body; without the key the browser gives none. "session" is then the WebXR session mode.
 """
 import math
 from collections import deque
@@ -28,6 +30,13 @@ STICK_X, STICK_Y = 2, 3
 UNITY_FROM_GRIP_ROTATION = Rotation.from_euler("x", -60, degrees=True)
 UNITY_FROM_GRIP_POSITION = np.array([0.0, -0.01964, -0.04598])
 
+# Names of the WebXR Body Tracking module. "left-shoulder" would be the collarbone: the shoulder
+# joint is "left-arm-upper". By name, because the numbering has changed between browser versions.
+BODY_JOINTS = ("hips", "spine-upper", "neck", "left-arm-upper", "left-arm-lower", "left-hand-wrist",
+               "right-arm-upper", "right-arm-lower", "right-hand-wrist")
+# to_unity_axes() for [x, y, z, qx, qy, qz, qw].
+UNITY_FROM_WEBXR_POSE = np.array([1, 1, -1, -1, -1, 1, 1])
+
 RELEASED_BUTTONS = {"primaryButton": False, "secondaryButton": False, "trigger": 0.0, "grip": 0.0,
                     "thumbstickButton": False, "thumbstickAxis": [0.0, 0.0]}
 NEUTRAL_POSE = {"position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0]}
@@ -37,6 +46,21 @@ def parse_pose(values):
     if len(values) != 7 or not all(math.isfinite(v) for v in values):
         raise ValueError("malformed pose")
     return np.array(values[:3], dtype=float), Rotation.from_quat(values[3:])
+
+
+def parse_body(body):
+    """One row [x, y, z, qx, qy, qz, qw] per joint of BODY_JOINTS, or None without a usable body."""
+    try:
+        poses = np.array([body[joint] for joint in BODY_JOINTS], dtype=float)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return None
+    if poses.shape != (len(BODY_JOINTS), 7) or not np.isfinite(poses).all():
+        return None
+    norms = np.linalg.norm(poses[:, 3:], axis=1)
+    if not ((0.5 < norms) & (norms < 2.0)).all():
+        return None
+    poses[:, 3:] /= norms[:, None]
+    return poses
 
 
 def controller_pose(grip):
@@ -127,6 +151,10 @@ class PacketConverter:
         for side in ("right", "left"):
             if side in frame["hands"]:
                 packet["hands"][side] = self._convert_hand(side, frame["hands"][side], now)
+        # Never an error: the same frame may carry a press of the stop button.
+        body = parse_body(frame.get("body"))
+        if body is not None:
+            packet["body"] = dict(zip(BODY_JOINTS, (body * UNITY_FROM_WEBXR_POSE).round(5).tolist()))
         if "left" not in packet["hands"]:
             self._power_off.interrupt()
         return packet
