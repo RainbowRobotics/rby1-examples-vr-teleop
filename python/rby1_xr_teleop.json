@@ -1,0 +1,27 @@
+{
+  "repository": "https://github.com/RainbowRobotics/rby1-lerobot",
+  "commit": "3d320ed542c1532469d53298d005de0427fe7e88",
+  "date": "2026-12-16T14:34:04+09:00",
+  "license": "Apache-2.0",
+  "files": {
+    "python/rby1_xr_teleop/__init__.py": "055bb7107126dc768d2f321788f1a73dccdd6367727cb5742946d9eb0734fb20",
+    "python/rby1_xr_teleop/absolute_ee.py": "ba4250dd7fef1f6f160902fc02deec157f1547841d79f70e09940afa4f15fdf5",
+    "python/rby1_xr_teleop/arm_retargeter.py": "e522f83c74d5aad67016f94755ff2af60809d8a07cc474af716f087bb8d40100",
+    "python/rby1_xr_teleop/clutch.py": "de1229cf213236af57b9c1473518acb9e09e90c4e9c7bfaa74b763e7463ca657",
+    "python/rby1_xr_teleop/command.py": "fc129bb0bb294d4f65da72252f0db51c30f4a3517869bfb731cfc75395851c71",
+    "python/rby1_xr_teleop/core.py": "2ad6968c19eae90dde4cf3b05196fb40415dc04905a153ac8f063c8ee5df43f5",
+    "python/rby1_xr_teleop/gating.py": "a69372cd718b3c7c4314db7e73365546237dc8e76b89c7c11d37377d3e696f0c",
+    "python/rby1_xr_teleop/isaac_io.py": "eaba23978f4456ac8e59a56f97a95b52940bda6017937eccee9eee91df23db1d",
+    "python/rby1_xr_teleop/operator_frame.py": "ba93d980bc19bb834b2011bcce5ebea5f871e5ee895b829b85f3ae2e6fdec8df",
+    "python/rby1_xr_teleop/retargeters.py": "e03f264866767f652d18dc75853a57d77ebecd6fb260069f6053dbba78e067a1",
+    "python/rby1_xr_teleop/scripted.py": "dde4a4d31c5538b984872ccf762697623ab0cee4488e6b51f845765eea99dff2",
+    "python/rby1_xr_teleop/settings.py": "b074d0d5f5714182b192e82259d53740f3b5ec94640f29b17912a9396c732505",
+    "python/rby1_xr_teleop/so3.py": "15e0e9e950f6224701fcee5842b97249baf91b9586cf29ad1a997a558f11ac27",
+    "python/rby1_xr_teleop/state.py": "0f4ef1b374535f0b422fe1c89390d837a38c02f47b2cec84ff2a3308c7e065cf",
+    "python/rby1_xr_teleop/xr_frame.py": "67c0a2b615d809e3f4f1d0e8ccdff705d32f187c255b471cc5e257f61d96c4d9",
+    "tests/snapshots/isaac_scenario_trace.json": "e665591acecfae15c1a09b6f46769f131030ac740e369c7042eac7e9c8877e95",
+    "tests/xr_core/scenario.py": "5da99c1a42e9f7ae97699d198b099d495bb2db8aa51734c2172a06fd02e69afd",
+    "tests/xr_core/test_core_scenario.py": "30ac8077741ce4d68595c614483f0143345104deb1d77930b2096c36372cec9f",
+    "tests/xr_core/test_shoulder_source.py": "49ab098f608fd65c5cad8b04bceaba9bd2600b4162e9c6321223d0256a279e05"
+  }
+}
