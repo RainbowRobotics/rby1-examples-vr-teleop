@@ -222,3 +222,20 @@ def test_check_mode_accepts_the_emulated_quest_3(chromium, iwer, tmp_path):
     server.stop()
     output = server.process.stdout.read()
     assert "left pose OK" in output and "right pose OK" in output and not headset.errors, output
+
+
+def test_the_operator_reads_why_the_robot_did_not_start(teleoperation, monkeypatch):
+    running, headset = teleoperation
+    note = "Stretch both arms forward, then press A"
+
+    def refuse(self, *_):
+        self.note = note
+        return False
+
+    monkeypatch.setattr("main.GripControl.start", refuse)
+    headset.start_vr()
+    headset.page.locator("#message", has_text="Ready").wait_for(timeout=5000)
+    assert note not in headset.panel
+    headset.press("right", "a-button")
+    assert "Ready" in headset.panel and note in headset.panel
+    assert not running.robot.events("ready.start") and not headset.errors

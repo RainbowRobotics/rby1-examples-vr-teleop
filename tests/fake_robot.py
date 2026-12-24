@@ -218,6 +218,7 @@ class FakeRobot:
         return True
 
     def start_state_update(self, callback, rate):
+        self.state_rate = rate
         count = len(self.model().robot_joint_names)
 
         def publish():
