@@ -56,6 +56,9 @@ KEEP_ARMS_STRETCHED = "Keep both arms stretched forward"
 NO_ARM_LENGTH = "Arm length not measured. " + STRETCH_ARMS
 NO_BODY = "The headset does not see your body. Face forward, then press A"
 NO_START = "The robot did not start following. " + STRETCH_ARMS
+ARMS_STILL_MOVE = "The arms do not come to rest in the ready pose. Look at the robot. " + STRETCH_ARMS
+ARMS_NOT_READY = ("An arm stays away from the ready pose. Look at the robot. To start from where the arms are, "
+                  "stretch both arms straight forward and press A again")
 SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 BODY_LOST = "Body lost. Release the grips, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
@@ -187,6 +190,7 @@ class BodyControl(ControlMode):
         self._out_of_reach: Optional[str] = None
         self._reach_checked_at = -math.inf
         self._stop_reason: Optional[str] = None
+        self._told_arms_not_ready = False
         self._warned_at = {}
 
     @classmethod
@@ -281,10 +285,8 @@ class BodyControl(ControlMode):
             problem = self._measure_arms(read_state, next_operator)
             if problem is None:
                 self.note = None
-                if not self._reach_ready_pose(move_to_ready_pose, read_state, next_operator):
-                    self.core.reset(self._measured(read_state()))
-                    return False
-                problem = self._take_over(read_state, next_operator)
+                problem = (self._reach_ready_pose(move_to_ready_pose, read_state, next_operator)
+                           or self._take_over(read_state, next_operator))
         except StartCancelled:
             self.note = None
             raise
@@ -307,13 +309,20 @@ class BodyControl(ControlMode):
             self._step_core(self._frame(next_operator()), read_state())
         return self._press_a(read_state, next_operator, NO_ARM_LENGTH)
 
-    def _reach_ready_pose(self, move_to_ready_pose, read_state, next_operator) -> bool:
-        """The first squeeze ties the operator's hand to the pose of the robot's, so the arms have to be there."""
+    def _reach_ready_pose(self, move_to_ready_pose, read_state, next_operator) -> Optional[str]:
+        """Returns why teleoperation may not begin: the first squeeze ties the operator's hand to the pose of the
+        robot's, so the arms have to be there.
+
+        Something in the way or in the hand can keep them off for good. Then the operator has to know it, and the next
+        right A starts from where they are.
+        """
+        told, self._told_arms_not_ready = self._told_arms_not_ready, False
         for _ in range(READY_ATTEMPTS):
             if not move_to_ready_pose():
-                return False
+                self.core.reset(self._measured(read_state()))
+                raise StartCancelled
             if self.args.dry_run:  # the robot stays where it is
-                return True
+                return None
             moved_at = time.monotonic()
             while read_state().received_at <= moved_at and time.monotonic() < moved_at + MAX_STATE_AGE_S:
                 next_operator()  # a state from the motion says nothing about its end
@@ -326,9 +335,14 @@ class BodyControl(ControlMode):
             at_rest = all(np.linalg.norm(change[:3, 3]) < AT_REST_M and turn_of(change) < AT_REST_TURN
                           for change in changes)
             if at_rest and self._hands_off_ready() < READY_WITHIN_M:
-                return True
-        logging.warning("The arms did not come to rest in the ready pose.")
-        return True
+                return None
+        if not at_rest:
+            return ARMS_STILL_MOVE
+        if not told:
+            self._told_arms_not_ready = True
+            return ARMS_NOT_READY
+        logging.warning("An arm is still away from the ready pose. Teleoperation starts from where the arms are.")
+        return None
 
     def _hands_off_ready(self) -> float:
         """How far a hand is from its place in the ready pose, seen from the chest (m)."""

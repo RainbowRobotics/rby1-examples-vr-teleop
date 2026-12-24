@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
-from rby1_xr_teleop.scripted import HAND_REST
+from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 
 ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
 
@@ -121,23 +121,69 @@ def test_the_ready_pose_is_repeated_while_an_arm_is_still_on_its_way(run):
     np.testing.assert_allclose(s.between("squeeze")[0].pose("right"), READY_POSES[RIGHT_ARM], atol=STILL)
 
 
-def test_the_ready_pose_is_repeated_when_an_arm_stops_far_from_it(run, monkeypatch, caplog):
+def test_the_ready_pose_is_repeated_when_an_arm_stops_far_from_it(run, monkeypatch):
     """A simulated robot that starts with hanging arms is still 15 cm below when the motion ends, and stays there."""
     off = iter([0.15, 0.02])
     monkeypatch.setattr(body_control.BodyControl, "_hands_off_ready", lambda mode: next(off))
-    s = run(lambda s: s.start())
-    assert ready_motions(s) == 2 and "did not come to rest" not in caplog.text
+
+    def script(s):
+        yield from s.start()
+        yield 1.0
+
+    s = run(script)
+    assert ready_motions(s) == 2 and s.statuses[-1][1]["state"] == "teleoperation"
 
 
-def test_an_arm_that_never_gets_to_the_ready_pose_is_reported(run, monkeypatch, caplog):
+def test_an_arm_that_stays_away_from_the_ready_pose_is_reported_before_anything_follows(run, monkeypatch):
+    """The operator sees the panel and not the terminal. Only a right A after the message starts with such arms."""
+    monkeypatch.setattr(body_control.BodyControl, "_hands_off_ready", lambda mode: 0.15)
+
+    def script(s):
+        for attempt in ("first", "second"):
+            yield from s.start()
+            yield 2.0
+            yield from s.hold(0.5, **GRIPS)
+            s.mark(attempt)
+            yield from s.hold(0.2, **NO_GRIPS)
+
+    s = run(script)
+    assert s.note_at("first") == body_control.ARMS_NOT_READY and ready_motions(s) == 2 * body_control.READY_ATTEMPTS
+    assert [status for t, status in s.statuses if t <= s.marks["first"]][-1]["state"] == "press_a"
+    assert min(sent.time for sent in s.sent) > s.marks["first"] and s.followed("first") == ALL
+    np.testing.assert_allclose(s.between("first")[0].pose("right"), READY_POSES[RIGHT_ARM], atol=STILL)
+
+
+def test_a_right_b_after_that_message_starts_from_the_beginning(run, monkeypatch):
     monkeypatch.setattr(body_control.BodyControl, "_hands_off_ready", lambda mode: 0.15)
 
     def script(s):
         yield from s.start()
         yield 2.0
+        yield from s.move(0.4, right_hand=HAND_OUT, left_hand=HAND_OUT)
+        yield from s.press_a()
+        yield 0.7
+        yield from s.hold(0.1, right_b=True)
+        yield from s.hold(0.5, right_b=False)
+        yield from s.start()
+        yield 2.0
+        s.mark("end")
 
     s = run(script)
-    assert ready_motions(s) == body_control.READY_ATTEMPTS and "did not come to rest" in caplog.text
+    assert not s.sent and s.note_at("end") == body_control.ARMS_NOT_READY
+
+
+def test_arms_that_never_come_to_rest_do_not_start(run):
+    def script(s):
+        s.clock.every(0.01, 0.001, lambda _: s.robot.poses.update(
+            {RIGHT_ARM: translation(0.002, 0, 0) @ s.robot.poses[RIGHT_ARM]}))
+        for attempt in ("first", "second"):
+            yield from s.start()
+            yield from s.hold(3.0, **GRIPS)
+            s.mark(attempt)
+            yield from s.hold(0.2, **NO_GRIPS)
+
+    s = run(script)
+    assert not s.sent and s.note_at("first") == s.note_at("second") == body_control.ARMS_STILL_MOVE
 
 
 def test_b_during_the_ready_pose_stops_and_a_starts_again(run):
