@@ -512,7 +512,7 @@ class BodyControl(ControlMode):
         dt = self.period_s if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
         self._commanded_at = now
         # First, because every limit below uses the distances.
-        self.limiter.near_collision(self.robot.joint_positions, self.target_posture.joint_positions(
+        self.limiter.near_collision(self.robot.joint_positions, *self.target_posture.on_the_way(
             self.robot.joint_positions, self.robot.pose(TORSO), self._sent["torso"],
             {side: self._sent[side] for side in SIDES},
             {side: elbow.expected_angle(self.robot.joint_positions) for side, elbow in self.elbows.items()}))
@@ -558,7 +558,8 @@ class BodyControl(ControlMode):
                 self.limiter.start_hand(side, self.robot.pose(HAND[side]), self._sent["torso"])
             target = self._target.right_ee if side == "right" else self._target.left_ee
             self._held[side] = "base", self.limiter.follow_hand(
-                side, target, self._sent["torso"], shoulder, self.robot.reach, dt)
+                side, target, self._sent["torso"], shoulder, self.robot.reach, dt,
+                lambda hand: self.target_posture.turned_back(side, hand, self.robot.joint_positions, torso))
             return self._held[side]
         reference, pose = self._held[side]
         if "torso" in self._following and reference == "base":

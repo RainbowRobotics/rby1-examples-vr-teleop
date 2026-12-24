@@ -2,7 +2,7 @@
 import numpy as np
 import pytest
 
-from body_command import TORSO_JOINTS, command_limits
+from body_command import TORSO_JOINTS, command_limits, pose_from
 from fake_robot import translation
 from robot_models import RobotModel
 from target_posture import TargetPosture
@@ -44,6 +44,48 @@ def test_an_elbow_goes_to_the_angle_that_was_sent(robot, posture):
     assert robot.pose(joints, "link_right_arm_6") == pytest.approx(robot.pose(now, "link_right_arm_6"), abs=1e-3)
     others = [i for i in range(len(now)) if i not in arm.indices]
     assert joints[others] == pytest.approx(now[others], abs=1e-3)
+
+
+def test_the_hands_can_arrive_before_the_torso(robot, posture):
+    now = robot.ready()
+    later = robot.ready(torso_1=50, torso_2=-85, torso_3=50, right_arm_1=-20, left_arm_3=-110)
+    hands = hands_at(robot, later, "base")
+    at_targets, hands_first = posture.on_the_way(now, robot.pose(now), robot.pose(later), hands, {})
+    assert robot.pose(at_targets) == pytest.approx(robot.pose(later), abs=1e-3)
+    assert robot.pose(hands_first) == pytest.approx(robot.pose(now), abs=1e-6)
+    for side, (_, hand) in hands.items():
+        assert robot.pose(hands_first, f"link_{side}_arm_6") == pytest.approx(hand, abs=1e-3)
+
+
+@pytest.mark.parametrize("shift, turn_deg, late", [(0.005, 0.5, False), (0.02, 0.0, True), (0.0, 3.0, True)])
+def test_a_torso_that_is_nearly_there_is_not_late(robot, posture, shift, turn_deg, late):
+    """The second posture costs time in every command."""
+    q = robot.ready()
+    target = robot.pose(q) @ pose_from([shift, 0, 0, 0, 0, np.deg2rad(turn_deg)])
+    assert (posture.on_the_way(q, robot.pose(q), target, hands_at(robot, q, "base"), {})[1] is not None) == late
+    on_the_chest = hands_at(robot, q, "link_torso_5")
+    assert posture.on_the_way(q, robot.pose(q), target, on_the_chest, {})[1] is None, "they come with the torso"
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+def test_a_hand_that_turns_too_far_keeps_its_place(robot, posture, side):
+    q, arm = robot.ready(), posture.arms[side]
+    end = 50 if robot.name == "m" else 110  # of arm_5
+    wanted = robot.pose(robot.ready(**{f"{side}_arm_5": end + 30}), f"link_{side}_arm_6")
+    turned = posture.turned_back(side, wanted, q, robot.pose(q))
+    assert turned[:3, 3] == pytest.approx(wanted[:3, 3])
+    joints = posture.joint_positions(q, robot.pose(q), robot.pose(q), {side: ("base", turned)}, {})
+    assert robot.pose(joints, f"link_{side}_arm_6") == pytest.approx(turned, abs=1e-3)
+    assert np.rad2deg(joints[arm.indices][5]) == pytest.approx(end - 2, abs=0.1)
+    within = robot.pose(robot.ready(**{f"{side}_arm_5": end - 5}), f"link_{side}_arm_6")
+    assert posture.turned_back(side, within, q, robot.pose(q)) is within
+
+
+def test_a_hand_that_is_at_the_end_of_its_range_may_stay_there(robot, posture):
+    end = 50 if robot.name == "m" else 110
+    q = robot.ready(right_arm_5=end - 0.5)
+    hand = robot.pose(q, "link_right_arm_6")
+    assert posture.turned_back("right", hand, q, robot.pose(q)) == pytest.approx(hand, abs=1e-6)
 
 
 def test_a_part_that_cannot_reach_its_target_keeps_its_measured_joints(robot, posture):

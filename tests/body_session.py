@@ -66,14 +66,14 @@ class RecordingLimiter:
     def start_hand(self, side, hand, torso_pose):
         self.calls.append(("start", side))
 
-    def follow_hand(self, side, target, torso_pose, shoulder, reach, dt):
-        return self.limit_hand(target, shoulder, reach)
+    def follow_hand(self, side, target, torso_pose, shoulder, reach, dt, turned_back):
+        return turned_back(self.limit_hand(target, shoulder, reach))
 
     def limit_head(self, target, dt):
         self.head = self.head if target is None else np.array(target)
         return self.head
 
-    def near_collision(self, joint_positions, at_targets):
+    def near_collision(self, joint_positions, at_targets, with_late_torso):
         return bool(self.near)
 
     def near_arms(self):
@@ -90,8 +90,11 @@ class MeasuredPosture:
     def __init__(self, dyn_robot, joint_names, torso_reach):
         pass
 
-    def joint_positions(self, measured, torso_measured, torso_target, hands, elbow_angles):
-        return measured
+    def on_the_way(self, measured, torso_measured, torso_target, hands, elbow_angles):
+        return measured, None
+
+    def turned_back(self, side, hand, measured, torso_measured):
+        return hand
 
 
 class RecordingElbow:
@@ -328,6 +331,7 @@ class ScriptedOperator(Operator):
     chest_shift: tuple = (0.0, 0.0, 0.0)  # an error of the chest alone
     shoulder_shift: tuple = (0.0, 0.0, 0.0)
     elbow_lift_deg: float = 0.0  # both elbows away from the chest, the hands stay
+    hands_down_deg: float = 0.0  # both hands turned downwards in place
     bone_scale: float = 1.0  # the elbows move away from the shoulders
     chest_pitch_deg: float = 0.0  # bending forwards
     spoil: dict = field(default_factory=dict)  # joint -> pose to send instead
@@ -424,10 +428,12 @@ class BodySession:
             state = getattr(frame, side)
             pressed = {PRIMARY: inputs["primary"], SECONDARY: inputs["secondary"], GRIP: inputs["squeeze"] > 0.5,
                        STICK_CLICK: side == "left" and self.op.left_click}
+            turn = Rotation.from_euler("y", self.op.hands_down_deg, degrees=True)
             axes = [0.0] * 4
             axes[STICK_X], axes[STICK_Y] = inputs["thumb"][0], -inputs["thumb"][1]
             hands[side] = {
-                "grip": webxr_values(state.position, state.orientation) if state else None,
+                "grip": webxr_values(state.position, (Rotation.from_quat(state.orientation) * turn).as_quat())
+                if state else None,
                 "tracked": state is not None,
                 "axes": axes, "buttons": [[bool(pressed.get(i)), inputs["squeeze"] if i == GRIP else 0.0]
                                           for i in range(7)]}

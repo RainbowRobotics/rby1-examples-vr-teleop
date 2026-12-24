@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-from body_command import POSTURE, SelfDistance, arm_side
+from body_command import POSTURE, SelfDistance, arm_side, cross
 
 SWIVEL_SPEED = np.deg2rad(60)  # rad/s
 RETREAT_SPEED = np.deg2rad(20)  # rad/s, when the arm is close to another part of the robot
@@ -22,6 +22,8 @@ ARMS_LOOKAHEAD_S = 0.5  # the elbow is slower than the hands, so it starts early
 ARMS_FADE_BACK_S = 2.0  # slow, or the arms would swing: the fixed posture itself takes them apart
 SMOOTHING_S = 0.1  # tracked elbows are noisy
 LIMIT_MARGIN = np.deg2rad(5)  # the robot itself starts to push the joints back here
+# A hand stops turning this far before a wrist joint ends: late enough for the hint to see the need for another elbow.
+WRIST_MARGIN = np.deg2rad(2)
 # The distance of the operator's elbow from the line shoulder-wrist. A straight arm has no elbow direction.
 ELBOW_OFFSET_HELD, ELBOW_OFFSET_FOLLOWED = 0.05, 0.10  # m
 SIDEWAYS_CONE = np.deg2rad(20)  # an arm along the zero direction has no angle either
@@ -36,9 +38,7 @@ SHORT_GAP_S = 0.2
 CLIP_HALVINGS = 5  # the angle stops within 1/32 of one step of the limit
 
 
-def cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """np.cross() takes ten times as long for one pair of vectors."""
-    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
+IDENTITY = np.eye(3)
 
 
 def wrapped(angle):
@@ -78,7 +78,7 @@ class JointAxis:
         self.skew_squared = self.skew @ self.skew
 
     def rotation(self, angle: float) -> np.ndarray:
-        return np.eye(3) + math.sin(angle) * self.skew + (1 - math.cos(angle)) * self.skew_squared
+        return IDENTITY + math.sin(angle) * self.skew + (1 - math.cos(angle)) * self.skew_squared
 
     def angle_between(self, start: np.ndarray, end: np.ndarray) -> float | None:
         """The turn that takes one vector to the other, or None when they lie on the axis."""
@@ -92,23 +92,33 @@ class JointAxis:
         return math.atan2(sine, rotation[0, 0] + rotation[1, 1] + rotation[2, 2] - 1)
 
 
-def three_joint_angles(rotation: np.ndarray, axes: list, near: np.ndarray) -> np.ndarray:
-    """Three consecutive joints that make this rotation: of the two solutions, the one closer to `near`."""
-    first, second, third = axes
-    # first . rotation . third depends on the second joint alone: constant + a cos + b sin.
-    constant = (first.direction @ second.direction) * (second.direction @ third.direction)
-    a = first.direction @ third.direction - constant
-    b = first.direction @ (second.skew @ third.direction)
-    turned = rotation @ third.direction
-    spread = math.acos(min(1.0, max(-1.0, (first.direction @ turned - constant) / math.hypot(a, b))))
-    solutions = []
-    for q1 in (math.atan2(b, a) + spread, math.atan2(b, a) - spread):
-        q0 = first.angle_between(second.rotation(q1) @ third.direction, turned)
-        if q0 is None:  # the first and the third axis are parallel: only their sum matters
-            q0 = near[0]
-        q2 = third.angle_of((first.rotation(q0) @ second.rotation(q1)).T @ rotation)
-        solutions.append(near + wrapped(np.array([q0, q1, q2]) - near))
-    return min(solutions, key=lambda q: np.abs(q - near).max())
+class ThreeJoints:
+    """Three consecutive joints whose axes meet in one point: the shoulder or the wrist."""
+
+    def __init__(self, axes: list):
+        self.first, self.second, self.third = first, second, third = axes
+        # first . rotation . third depends on the second joint alone: constant + a cos + b sin.
+        self.constant = (first.direction @ second.direction) * (second.direction @ third.direction)
+        a = first.direction @ third.direction - self.constant
+        b = first.direction @ (second.skew @ third.direction)
+        self.size, self.middle = math.hypot(a, b), math.atan2(b, a)
+
+    def rotation(self, angles: np.ndarray) -> np.ndarray:
+        return self.first.rotation(angles[0]) @ self.second.rotation(angles[1]) @ self.third.rotation(angles[2])
+
+    def angles(self, rotation: np.ndarray, near: np.ndarray) -> np.ndarray:
+        """The joints that make this rotation: of the two solutions, the one closer to `near`."""
+        turned = rotation @ self.third.direction
+        spread = math.acos(min(1.0, max(-1.0, (self.first.direction @ turned - self.constant) / self.size)))
+        solutions = []
+        for q1 in (self.middle + spread, self.middle - spread):
+            second = self.second.rotation(q1)
+            q0 = self.first.angle_between(second @ self.third.direction, turned)
+            if q0 is None:  # the first and the third axis are parallel: only their sum matters
+                q0 = near[0]
+            q2 = self.third.angle_of((self.first.rotation(q0) @ second).T @ rotation)
+            solutions.append(near + wrapped(np.array([q0, q1, q2]) - near))
+        return min(solutions, key=lambda q: np.abs(q - near).max())
 
 
 class ArmGeometry:
@@ -125,6 +135,7 @@ class ArmGeometry:
         self.upper_arm, self.forearm = elbow - self.shoulder, wrist - elbow
         jacobian = np.asarray(dyn_robot.compute_space_jacobian(state, 0, 7))
         self.axes = [JointAxis(unit(jacobian[:3, index])) for index in self.indices]
+        self.shoulder_joints, self.wrist_joints = ThreeJoints(self.axes[:3]), ThreeJoints(self.axes[4:])
         self.outward = np.array([0.0, math.copysign(1.0, self.shoulder[1]), 0.0])
         self.lower = np.asarray(dyn_robot.get_limit_q_lower(state))[self.indices]
         self.upper = np.asarray(dyn_robot.get_limit_q_upper(state))[self.indices]
@@ -139,7 +150,7 @@ class ArmGeometry:
         return self.wrist_can_align
 
     def elbow_and_wrist(self, joints: np.ndarray) -> tuple:
-        rotation = self.axes[0].rotation(joints[0]) @ self.axes[1].rotation(joints[1]) @ self.axes[2].rotation(joints[2])
+        rotation = self.shoulder_joints.rotation(joints[:3])
         elbow = self.shoulder + rotation @ self.upper_arm
         return elbow, elbow + rotation @ self.axes[3].rotation(joints[3]) @ self.forearm
 
@@ -176,8 +187,26 @@ class ArmGeometry:
         shoulder_turn = (np.column_stack((axis, elbow, cross(axis, elbow)))
                          @ np.column_stack((rest_axis, rest_elbow, cross(rest_axis, rest_elbow))).T)
         wrist_turn = (shoulder_turn @ rotation_3).T @ hand[:3, :3]
-        return np.concatenate((three_joint_angles(shoulder_turn, self.axes[:3], near[:3]), [arm_3],
-                               three_joint_angles(wrist_turn, self.axes[4:], near[4:])))
+        return np.concatenate((self.shoulder_joints.angles(shoulder_turn, near[:3]), [arm_3],
+                               self.wrist_joints.angles(wrist_turn, near[4:])))
+
+    def turned_back(self, hand: np.ndarray, swivel: float, near: np.ndarray) -> np.ndarray:
+        """The hand in the same place, turned only as far as arm_4 to arm_6 can turn it with this elbow angle.
+
+        The axes of these joints meet in the wrist, so the place does not depend on them. A robot that is asked for more
+        keeps the rotation and gives up the place: up to 40 cm in the simulator, with the 50 degrees of arm_5 of
+        version 1.3. `near` are the joints that the arm has. Where they are beyond the margin they may stay.
+        """
+        joints = self.joints(hand, swivel, near)
+        if joints is None:
+            return hand
+        wrist = np.minimum(np.maximum(joints[4:], np.minimum(self.lower + WRIST_MARGIN, near)[4:]),
+                           np.maximum(self.upper - WRIST_MARGIN, near)[4:])
+        if np.array_equal(wrist, joints[4:]):
+            return hand
+        turned = np.array(hand)
+        turned[:3, :3] = hand[:3, :3] @ self.wrist_joints.rotation(joints[4:]).T @ self.wrist_joints.rotation(wrist)
+        return turned
 
     def turn_to(self, hand: np.ndarray, joints: np.ndarray) -> float:
         """The angle by which the hand still has to turn from these joints to this pose."""

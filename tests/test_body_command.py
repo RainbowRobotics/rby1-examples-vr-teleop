@@ -272,6 +272,49 @@ def test_a_hand_with_a_near_arm_only_moves_away_from_the_torso_and_goes_along_wi
     assert pushed[0, 3] - moved[0, 3] == pytest.approx(0.01, abs=1e-6)
 
 
+def in_front_of_the_chest(hand, distance):
+    """A pair of the chest and the right hand in this pose."""
+    point = hand[:3, 3]
+    return body_command.NearPair(("link_torso_5", "link_right_arm_5"), (point - [0.2, 0, 0], point), distance)
+
+
+def test_a_hand_does_not_come_back_with_the_chest_while_the_late_torso_is_in_the_way(robot, hand):
+    limiter, start, follow_hand = hand
+    chest, back = robot.pose(robot.ready()), translation(-0.05, 0, 0)
+    limiter.nearest_to_late_torso = [in_front_of_the_chest(start, 0.05)]
+    waiting = follow_hand(back @ start, torso_pose=back @ chest)
+    assert distance(waiting, start)[0] < 1e-6 and limiter.stopped_hands == {"right"}
+    limiter.nearest_to_late_torso = []  # it has arrived
+    for _ in range(5):
+        moved = follow_hand(back @ start, torso_pose=back @ chest)
+    assert distance(moved, back @ start)[0] < 1e-6
+
+
+def test_a_late_torso_blocks_neither_a_hand_that_moves_away_nor_a_bow(robot, hand):
+    limiter, start, follow_hand = hand
+    limiter.nearest_to_late_torso = [in_front_of_the_chest(start, 0.03)]
+    for _ in range(5):
+        moved = follow_hand(translation(0.1, 0.05, 0) @ start)
+    assert moved[:3, 3] - start[:3, 3] == pytest.approx([0.1, 0.05, 0], abs=5e-3)
+    chest = limiter.limit_torso_pose(None, DT)
+    for _ in range(30):
+        bowed = limiter.limit_torso_pose(translation(0.04, 0, 0) @ chest, DT)
+    assert bowed[0, 3] - chest[0, 3] == pytest.approx(0.04, abs=1e-3)
+
+
+@pytest.mark.parametrize("where", ["nearest_at_targets", "nearest_to_late_torso"])
+def test_a_hand_target_that_is_too_near_goes_back_to_the_limit(hand, where):
+    """The operator's hand is still. The chest has turned to the hand, or the elbow has moved the forearm."""
+    limiter, start, follow_hand = hand
+    moved, gaps = start, []
+    for _ in range(60):
+        gaps.append(0.02 + moved[0, 3] - start[0, 3])
+        setattr(limiter, where, [in_front_of_the_chest(moved, gaps[-1])])
+        moved = follow_hand(start)
+    assert np.diff(gaps).max() <= 0.3 * DT + NO_LIMIT and gaps[15] > 0.045
+    assert gaps[-1] == pytest.approx(0.05, abs=1e-3)
+
+
 def test_a_hand_does_not_come_closer_to_the_shoulder_than_the_elbow_bends(robot, hand):
     _, start, follow_hand = hand
     shoulder = robot.pose(robot.ready(), "link_right_arm_0")[:3, 3]

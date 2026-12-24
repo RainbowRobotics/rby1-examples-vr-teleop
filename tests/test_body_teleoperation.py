@@ -10,9 +10,9 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from body_command import (HAND_SPEED, HAND_TURN_SPEED, HEAD_SPEED, TORSO_ACCELERATION, TORSO_SPEED, TORSO_TURN_SPEED,
-                          TORSO_X_MAX_BASE_MOVING, TORSO_X_RANGE, TORSO_Y_RANGE, TORSO_Z_RANGE, SelfDistance, arm_side,
-                          lean_and_yaw)
+from body_command import (HAND_SPEED, HAND_TURN_SPEED, HEAD_SPEED, NEAR_COLLISION_M, TORSO_ACCELERATION, TORSO_SPEED,
+                          TORSO_TURN_SPEED, TORSO_X_MAX_BASE_MOVING, TORSO_X_RANGE, TORSO_Y_RANGE, TORSO_Z_RANGE,
+                          SelfDistance, arm_side, lean_and_yaw)
 from body_session import GRIPS, LINKS, NO_GRIPS, SIDES, BodySession, JointedRobot, body_control
 from elbow_hint import SWIVEL_SPEED, ArmGeometry, ElbowHint
 from fake_robot import RIGHT_ARM, TORSO
@@ -195,6 +195,33 @@ def test_the_elbows_follow_and_the_hands_stay(run, model, lift, side_sign):
 
 
 # Torso, head, base ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("options", [{}, {"disable": {"elbow"}}], ids=["elbows follow", "fixed posture"])
+def test_a_hand_that_turns_too_far_is_not_asked_for_and_comes_back(run, model, options):
+    """This robot keeps the hand in its place. A real controller may keep the rotation and give up the place."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("turn")
+        yield from s.move(1.0, hands_down_deg={"a": 100.0, "m": 50.0}[model.name])
+        yield 2.0
+        s.mark("back")
+        yield from s.move(1.0, hands_down_deg=0.0)
+        yield 2.0
+
+    s = run(model, script, **options)
+    turned = [sent for sent in s.sent if sent.time <= s.marks["back"]][-1]
+    joints = {name: [q for t, q in s.robot.joint_history if t <= time][-1] for name, time in s.marks.items()}
+    for side in SIDES:
+        arm, now = s.mode.target_posture.arms[side], joints["back"]
+        needed = arm.joints(np.linalg.inv(turned.measured[TORSO]) @ turned.pose(side), arm.swivel(now[arm.indices]),
+                            now[arm.indices])
+        assert (needed >= arm.lower - 1e-3).all() and (needed <= arm.upper + 1e-3).all(), np.rad2deg(needed)
+        start = model.pose(joints["turn"], LINKS[side])
+        shift, turn = distance(model.pose(now, LINKS[side]), start)
+        assert shift < 5e-3 and turn > 20
+        assert_close(model.pose(s.robot.joint_history[-1][1], LINKS[side]), start, 5e-3, 1.0)
 
 
 def test_the_torso_follows_the_chest_and_stops_at_its_range(run, model):
@@ -386,7 +413,8 @@ def test_nothing_moves_without_a_grip_or_a_body_also_when_an_arm_is_close(run, m
         yield 5.0
 
     s = run(model, script)
-    assert not s.followed("rest") and s.mode.limiter.near_links()
+    # A hand that went too near its own chest has been taken back to the limit.
+    assert not s.followed("rest") and s.mode.limiter.nearest[0].distance < NEAR_COLLISION_M + 0.001
     motion = joint_motion(s, "rest")
     assert max(motion.values()) < 0.5, motion
 
@@ -521,6 +549,30 @@ def test_the_arms_stay_away_from_the_torso_of_a_robot_that_is_late(run, model, m
 
     s = run(model, script)
     assert 0.03 < arm_to_torso(s, model, "motion") < 0.12
+
+
+def lean_back_with_the_hands(s):
+    yield from s.move(1.5, lean=(0.2, 0.0), right_hand=(0.16, 0.10, -0.30), left_hand=(0.16, -0.10, -0.30))
+    yield 1.5
+    s.mark("motion")
+    yield from s.move(0.7, lean=(-0.1, 0.0))
+
+
+def test_the_hands_wait_for_a_torso_that_is_later_than_the_arms(run, model, monkeypatch):
+    """Next to where the torso will be there is room, but it is still in the way."""
+    monkeypatch.setattr(JointedRobot, "arm_delay_s", 0.1)
+    monkeypatch.setattr(JointedRobot, "torso_delay_s", 0.5)
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from lean_back_with_the_hands(s)
+        yield 3.0
+
+    s = run(model, script)
+    assert 0.03 < arm_to_torso(s, model, "motion") < 0.06
+    torso = [sent.targets.torso[0, 3] for sent in s.between("motion")]
+    assert torso[0] - torso[-1] > {"a": 0.09, "m": 0.2}[model.name]
 
 
 def test_only_the_arm_that_is_close_turns_its_elbow(run, model):

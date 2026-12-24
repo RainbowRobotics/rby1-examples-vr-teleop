@@ -8,8 +8,8 @@ from scipy.spatial.transform import Rotation as R
 import arm_model
 from arm_model import SIGN
 from body_command import NearPair
-from elbow_hint import (ARMS_FADED, ARMS_FOLLOWED, LIMIT_MARGIN, RETREAT_SPEED, SHORT_GAP_S, SWIVEL_SPEED, ArmGeometry, ElbowHint,
-                        swivel_angle, swivel_axes, unit, wrapped)
+from elbow_hint import (ARMS_FADED, ARMS_FOLLOWED, LIMIT_MARGIN, RETREAT_SPEED, SHORT_GAP_S, SWIVEL_SPEED, ArmGeometry,
+                        ElbowHint, swivel_angle, swivel_axes, unit, wrapped)
 from grip_control import T_conv, pose_to_se3
 from webxr_packet import to_unity_axes
 
@@ -321,7 +321,9 @@ def test_robot_hand_that_passes_the_sideways_direction_does_not_spin_the_elbow(w
         joints = rig.tick()
         elbow = rig.arm.elbow_and_wrist(joints)[0]
         if last is not None:
-            assert np.linalg.norm(elbow - last) < 0.02  # an elbow that flips jumps by more than 0.3 m
+            # An elbow that flips jumps by more than 0.3 m. On the way the hint gives way to a wrist of version 1.2 that
+            # winds up: the elbow goes to the fixed posture and back as fast as the joints can, 19 mm in a tick.
+            assert np.linalg.norm(elbow - last) < 0.02
         last = elbow
 
 
