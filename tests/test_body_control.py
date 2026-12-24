@@ -593,6 +593,45 @@ def test_sticks_need_a_grip_and_keep_to_the_base_speed(run):
     assert moving[-1][2] < 0 and not s.sent[-1].targets.base_velocity[0]
 
 
+@pytest.mark.parametrize("released", [{"right_stick": (0.0, 0.0)}, {"right_squeeze": 0.0}], ids=["stick", "grip"])
+def test_the_base_stands_still_when_a_lost_controller_is_back_with_its_stick_pushed(run, released):
+    def script(s):
+        yield from s.start()
+        s.mark("drive")
+        yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
+        s.mark("lost")
+        yield from s.hold(0.5, right_tracked=False)
+        yield from s.hold(1.0, right_tracked=True)
+        s.mark("released")
+        yield from s.hold(0.2, **released)
+        s.mark("again")
+        yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
+
+    s = run(script)
+    assert base_speeds(s, "drive", "lost")[-1].any() and "left" in s.followed("lost", "released")
+    assert not base_speeds(s, "lost", "released")[2:].any() and base_speeds(s, "again")[-1].any()
+
+
+def test_the_base_stands_still_when_the_odometry_is_back(run):
+    def script(s):
+        yield from s.start()
+        s.mark("drive")
+        yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
+        odometry, s.robot.odometry = s.robot.odometry, np.full((3, 3), np.nan)
+        s.mark("lost")
+        yield 0.3
+        s.robot.odometry = odometry
+        yield 0.5
+        s.mark("released")
+        yield from s.hold(0.2, right_stick=(0.0, 0.0))
+        s.mark("again")
+        yield from s.hold(0.5, right_stick=(0.0, 1.0))
+
+    s = run(script)
+    assert base_speeds(s, "drive", "lost")[-1].any()
+    assert not base_speeds(s, "lost", "released")[2:].any() and base_speeds(s, "again")[-1].any()
+
+
 def test_the_base_repeats_the_operators_steps_while_the_stick_is_clicked(run):
     def script(s):
         yield from s.start()

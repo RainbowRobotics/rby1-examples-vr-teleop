@@ -2,7 +2,8 @@
 
 The teleoperation core in rby1_xr_teleop/ is a pinned copy and turns the operator's motion into targets. This adapter
 gives it the input it expects and adds the rules of this program: nothing moves again after a loss without a new
-squeeze, a part that does not follow keeps the target that was sent last, and right B never depends on the core.
+squeeze or, for a stick, before it was let go of, a part that does not follow keeps the target that was sent last, and
+right B never depends on the core.
 """
 import argparse
 import logging
@@ -178,6 +179,7 @@ class BodyControl(ControlMode):
         self._arm_deadline = {}  # arms that go on for a moment without a body, and until when
         self._gripped_since_start = set()
         self._sticks_blocked = False
+        self._lost_sticks = set()  # "right", "left": sticks of controllers that were lost since they counted last
         self._resets = set()  # collected until the next command, because the core runs faster than the commands
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
         self._held = {}  # "right"/"left" -> (reference, pose) of a hand that does not follow, before the reach limit
@@ -214,6 +216,7 @@ class BodyControl(ControlMode):
         for side in opened & self._arm_deadline.keys():
             del self._arm_deadline[side]
         self._watch_sticks(operator)
+        self._watch_lost_controllers(operator)
 
     def _body_lost(self) -> None:
         self._warn("body", "The body was lost or jumped. Release the grips and squeeze again to continue.")
@@ -231,6 +234,15 @@ class BodyControl(ControlMode):
         elif sticks and np.abs(sticks).max() <= STICK_RELEASED:
             self._sticks_blocked = False
 
+    def _watch_lost_controllers(self, operator: OperatorInput) -> None:
+        """The loss has stopped the base, so a stick that is still pushed must not start it when tracking returns."""
+        for side in SIDES:
+            if side not in operator.tracked:
+                self._lost_sticks.add(side)
+            elif (np.abs(self._button(operator, side, "thumbstickAxis")).max() <= STICK_RELEASED
+                  or self._button(operator, side, "grip") > GRIP_PRESSED):  # after a loss only a new squeeze gives it
+                self._lost_sticks.discard(side)
+
     @staticmethod
     def _button(operator: OperatorInput, side: str, name: str):
         return operator.state["hands"].get(side, {}).get("buttons", {}).get(name, 0)
@@ -244,7 +256,8 @@ class BodyControl(ControlMode):
         def controller(side: str, primary: bool) -> Optional[ControllerState]:
             if side not in operator.tracked or side not in operator.state["hands"]:
                 return None
-            stick = (0.0, 0.0) if self._sticks_blocked else self._button(operator, side, "thumbstickAxis")
+            blocked = self._sticks_blocked or side in self._lost_sticks
+            stick = (0.0, 0.0) if blocked else self._button(operator, side, "thumbstickAxis")
             return controller_state(operator.state["hands"][side], grip=side in grips, stick=stick, primary=primary)
 
         body = self.guard.body if self.guard.usable else None
@@ -474,7 +487,10 @@ class BodyControl(ControlMode):
             self.guard.forget_size()
 
     def _limited_base_velocity(self) -> np.ndarray:
-        if self._target.base is None or self._core_state.odometry is None:
+        if self._core_state.odometry is None:
+            self._sticks_blocked = True  # a loss too: the base must not start again by itself
+            return np.zeros(3)
+        if self._target.base is None:
             return np.zeros(3)
         velocity = np.array(self._target.base, dtype=float)
         # Both axes of the stick together would be faster than one.
