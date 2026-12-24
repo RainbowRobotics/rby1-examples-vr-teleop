@@ -1,1 +1,1 @@
-python main.py --local_ip 192.168.100.52 --meta_quest_ip 192.168.100.62 --rby1 192.168.30.1:50051 --rby1_model m --no_gripper
+See the [README of the repository](../README.md#quick-start) for installation and use.

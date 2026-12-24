@@ -11,7 +11,7 @@ headset browser --HTTPS/WSS, port 8446--> webxr_bridge.py --UDP on the same PC--
 This needs no robot and moves nothing.
 
 ```bash
-python python/webxr_bridge.py --check
+venv/bin/python python/webxr_bridge.py --check
 ```
 
 Open the address in the headset, press **Start VR**, and look at the terminal. A line appears every 5 seconds:
@@ -83,7 +83,8 @@ pip download -r python/requirements.txt -d wheels
 Copy the repository with `wheels/` to the robot's UPC, then:
 
 ```bash
-pip install --no-index --find-links wheels -r python/requirements.txt
+python3 -m venv venv
+venv/bin/pip install --no-index --find-links wheels -r python/requirements.txt
 ```
 
 ## Troubleshooting
