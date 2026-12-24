@@ -16,6 +16,7 @@ LOG_PERIOD_S = 1.0
 class DryRunRobot:
     def __init__(self, robot):
         self._robot = robot
+        self.describe_targets = lambda: None
 
     def __getattr__(self, name):
         if name not in READ_ONLY_CALLS:
@@ -50,17 +51,19 @@ class DryRunRobot:
         return types.SimpleNamespace(wait_for=lambda timeout_ms: True, cancel=lambda: None, get=lambda: finished)
 
     def create_command_stream(self):
-        return DryRunStream()
+        return DryRunStream(self.describe_targets)
 
 
 class DryRunStream:
-    def __init__(self):
+    def __init__(self, describe_targets):
+        self._describe_targets = describe_targets
         self._next_log = 0.0
 
     def send_command(self, builder, timeout_ms=1000):
         if time.monotonic() >= self._next_log:
             self._next_log = time.monotonic() + LOG_PERIOD_S
-            logging.info("[dry run] streaming targets, nothing is sent to the robot")
+            logging.info(f"[dry run] {self._describe_targets() or 'streaming targets, nothing is sent to the robot'}")
+        return rby.RobotCommandFeedback()
 
     def cancel(self):
         logging.info("[dry run] stream cancelled")

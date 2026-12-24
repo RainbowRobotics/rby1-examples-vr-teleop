@@ -28,6 +28,7 @@ logging.basicConfig(
 class SystemContext:
     robot_model: Union[rby.Model_A, rby.Model_M] = None
     vr_state: VRControlState = VRControlState()
+    robot_state: Union[RobotState, None] = None
 
 
 def open_zmq_pub_socket(bind_address: str) -> zmq.Socket:
@@ -41,10 +42,11 @@ def open_zmq_pub_socket(bind_address: str) -> zmq.Socket:
 def robot_state_callback(robot_state: rby.RobotState_A):
     SystemContext.vr_state.joint_positions = robot_state.position
     SystemContext.vr_state.center_of_mass = robot_state.center_of_mass
+    SystemContext.robot_state = RobotState(robot_state.position, robot_state.odometry, time.monotonic())
 
 
 def measured_state() -> RobotState:
-    return RobotState(SystemContext.vr_state.joint_positions)
+    return SystemContext.robot_state
 
 
 def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run: bool = False,
@@ -290,6 +292,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
 
     mode = mode_class(rby, args, robot.get_dynamics(), SystemContext.robot_model.robot_joint_names,
                       SystemContext.vr_state)
+    if args.dry_run:
+        robot.describe_targets = mode.describe_targets
 
     next_time = time.monotonic()
     stream = None
@@ -319,7 +323,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         if gripper is not None and operator.state["hands"]:
             gripper.set_normalized_target(1.0 - np.array([gripper_closed["right"], gripper_closed["left"]]))
 
-        if SystemContext.vr_state.joint_positions.size == 0:
+        if SystemContext.robot_state is None:
             continue
 
         if handle_vr_button_event(robot, vr_input, mode, operator, args.no_head, args.cartesian_position):
@@ -369,10 +373,16 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         try:
             command = rby.RobotCommandBuilder().set_command(mode.command())
             last_command_time = time.monotonic()
-            stream.send_command(command)
+            may_continue = mode.command_sent(stream.send_command(command))
         except Exception as e:
             logging.error(e)
             exit(1)
+        if not may_continue:
+            logging.warning(mode.note or "The control mode stopped teleoperation.")
+            stream.cancel()
+            stream = None
+            SystemContext.vr_state.is_stopped = True
+            mode.stopped()
 
 
 TELEOPERATED_PARTS = {"right_arm", "left_arm", "torso", "base"}

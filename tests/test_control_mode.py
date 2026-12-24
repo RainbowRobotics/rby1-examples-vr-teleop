@@ -1,9 +1,17 @@
 """What main.py promises to every control mode, tried with one that is unlike GripControl."""
+import logging
+import time
+
 import numpy as np
 import pytest
+import rby1_sdk as rby
 
-from fake_robot import FakeRobot, hand, teleop
+from fake_robot import command_feedback, hand, teleop
+from command_feedback import ALL_PARTS, BODY_PARTS, finished_parts
 from control_mode import ControlMode
+
+
+BODY = "component_based_command.body_command.body_component_based_command"
 
 
 class Probe(ControlMode):
@@ -41,6 +49,7 @@ class Probe(ControlMode):
         self.calls.append("stream_started")
 
     def step(self, operator, state):
+        self.state = state
         self.calls.append("step")
 
     def command(self):
@@ -53,6 +62,14 @@ class Probe(ControlMode):
                 .set_mobility_command(rby.SE2VelocityCommandBuilder().set_command_header(header)
                                       .set_velocity(np.zeros(2), 0.0))
                 .set_body_command(rby.BodyComponentBasedCommandBuilder().set_torso_command(torso)))
+
+    def command_sent(self, feedback):
+        lost = finished_parts(feedback)
+        self.note = f"The robot stopped following: {', '.join(sorted(lost))}" if lost else None
+        return not lost
+
+    def describe_targets(self):
+        return f"torso x {self.state.odometry[0, 2]:.2f}"
 
     def stopped(self):
         self.calls.append("stopped")
@@ -152,3 +169,63 @@ def test_a_mode_hears_of_a_new_stream_after_a_late_loop(probe):
 
 def test_the_operator_without_other_options_gets_the_grip_control():
     assert teleop.select_control_mode(teleop.parse_args(["--webxr"])) is teleop.GripControl
+
+
+def test_a_mode_sees_the_odometry_and_the_age_of_the_state(probe):
+    s, mode = probe()
+    s.robot.odometry = np.array([[0.0, -1.0, 0.5], [1.0, 0.0, -0.2], [0.0, 0.0, 1.0]])
+    press_a(s)
+    np.testing.assert_array_equal(mode.state.odometry, s.robot.odometry)
+    assert 0 <= time.monotonic() - mode.state.received_at < 0.2
+
+
+def test_a_mode_can_stop_when_the_robot_gives_up_a_part(probe):
+    s, mode = probe()
+    press_a(s)
+    s.robot.finished_parts = [f"{BODY}.right_arm_command.cartesian_impedance_control_command"]
+    s.wait(0.2)
+    sent = len(s.robot.sent)
+    assert s.robot.events("stream.cancel") and mode.count("stopped") == 1
+    assert (s.statuses[-1]["state"], s.statuses[-1]["note"]) == ("press_a", "The robot stopped following: right_arm")
+    s.wait(0.2)
+    assert len(s.robot.sent) == sent and mode.calls[-1] in ("observe", "idle")
+
+
+def test_grips_ignore_the_feedback(session):
+    s = session()
+    s.begin()
+    s.robot.finished_parts = ["", f"{BODY}.right_arm_command"]
+    sent = len(s.robot.sent)
+    s.wait(0.5)
+    assert len(s.robot.sent) > sent and not s.robot.events("stream.cancel") and not s.failures
+
+
+@pytest.mark.parametrize("path, parts", [
+    ("", ALL_PARTS),
+    ("component_based_command", ALL_PARTS),
+    ("component_based_command.head_command", {"head"}),
+    ("component_based_command.mobility_command.se2_velocity_command", {"mobility"}),
+    ("component_based_command.body_command.cartesian_impedance_control_command", BODY_PARTS),
+    (BODY, BODY_PARTS),
+    (f"{BODY}.torso_command", {"torso"}),
+    (f"{BODY}.left_arm_command.cartesian_command", {"left_arm"}),
+])
+def test_finished_parts_are_read_from_every_level_of_the_feedback(path, parts):
+    assert finished_parts(command_feedback(path)) == parts
+
+
+def test_the_feedback_of_the_sdk_reads_as_unfinished():
+    assert finished_parts(rby.RobotCommandFeedback()) == finished_parts(command_feedback()) == set()
+
+
+@pytest.mark.parametrize("own_text", [True, False])
+def test_a_dry_run_prints_targets_only_for_a_mode_that_describes_them(probe, monkeypatch, caplog, own_text):
+    if not own_text:
+        monkeypatch.setattr(Probe, "describe_targets", ControlMode.describe_targets)
+    with caplog.at_level(logging.INFO):
+        s, _ = probe(dry_run=True)
+        press_a(s)
+        s.wait(1.5)
+    lines = [r.message for r in caplog.records if "[dry run]" in r.message and "ready" not in r.message]
+    assert set(lines) == {f"[dry run] {'torso x 0.00' if own_text else 'streaming targets, nothing is sent to the robot'}"}
+    assert 2 <= len(lines) <= 3 and not s.robot.sent and not s.failures

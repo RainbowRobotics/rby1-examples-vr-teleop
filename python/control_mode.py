@@ -10,9 +10,11 @@ from vr_input import OperatorInput
 
 @dataclass(frozen=True)
 class RobotState:
-    """One measurement of the robot."""
+    """One measurement of the robot. Not part of VRControlState, whose fields other programs unpickle."""
 
     joint_positions: np.ndarray
+    odometry: np.ndarray  # pose of the base on the floor, a 3x3 SE(2) matrix
+    received_at: float  # time.monotonic()
 
 
 class ControlMode(ABC):
@@ -22,8 +24,8 @@ class ControlMode(ABC):
     stream, so every mode stops in the same way and a new one cannot weaken the safety rules.
 
     Order of the calls: observe() in every tick; idle() until right A is pressed; start(), and if it succeeds
-    stream_started() and then step() in every tick, with command() after every `send_every`-th step().
-    stopped() ends it, and idle() follows again.
+    stream_started() and then step() in every tick, with command() and command_sent() after every
+    `send_every`-th step(). stopped() ends it, and idle() follows again.
     """
 
     tick_s: float = 0.1
@@ -64,6 +66,17 @@ class ControlMode(ABC):
     @abstractmethod
     def command(self):
         """The rby.ComponentBasedCommandBuilder to send now."""
+
+    def command_sent(self, feedback) -> bool:
+        """Gets the robot's answer to command(), an rby.RobotCommandFeedback: see command_feedback.finished_parts().
+
+        Returning False stops teleoperation; `note` can say why.
+        """
+        return True
+
+    def describe_targets(self) -> Optional[str]:
+        """What a dry run prints about once per second in place of a motion. None prints that nothing is sent."""
+        return None
 
     def stopped(self) -> None:
         """Teleoperation was stopped or did not start. The command stream is already cancelled."""
