@@ -72,9 +72,10 @@ SIGNALS = {"started": [(0.6, 100), (0.6, 350)], "stopped": [(0.8, 300), (0.8, 40
 class Headset:
     """The browser and the emulated device in it."""
 
-    def __init__(self, chromium, iwer, url, body_granted=True, script=""):
+    def __init__(self, chromium, iwer, url, body_granted=True, script="", before_opening=lambda page: None):
         self.context = chromium.new_context(ignore_https_errors=True)
         self.page = self.context.new_page()
+        before_opening(self.page)
         self.requests, self.errors = [], []
         self.page.on("request", lambda request: self.requests.append(request.url))
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
@@ -299,9 +300,9 @@ def any_bridge(chromium, iwer, tmp_path):
     """webxr_bridge.py and the operator in VR."""
     running = []
 
-    def start(*options, body_granted=True, neck=False, script=""):
+    def start(*options, body_granted=True, neck=False, **page):
         server = BridgeProcess(tmp_path, "--no_pin", *options)
-        headset = Headset(chromium, iwer, server.url, body_granted, script)
+        headset = Headset(chromium, iwer, server.url, body_granted, **page)
         running.append((server, headset))
         if neck:
             headset.page.click("text=Around the neck")
@@ -544,8 +545,50 @@ def around_the_neck(body_bridge):
     return start
 
 
-def test_sound_and_vibration_replace_the_panel_around_the_neck(around_the_neck):
-    _, headset, robot = around_the_neck()
+class ScriptedPC:
+    """Stands in for the bridge and main.py, and turns the page's clock itself: on a busy machine the
+    page would see a status late or not at all, and tell the operator something else."""
+
+    STATUS_EVERY_MS = 100
+
+    def __init__(self):
+        self.page = self.socket = None
+
+    def replace(self, page):
+        self.page = page
+        page.route_web_socket("**/ws", self._connect)
+        page.clock.install(time=0)
+        page.clock.pause_at(10_000)
+
+    def _connect(self, socket):
+        self.socket = socket
+        socket.on_message(self._answer)
+
+    def _answer(self, message):
+        if "type" not in json.loads(message):  # the PIN or the token
+            self._send(type="welcome", token="", body=True, neck=True)
+
+    def _send(self, **message):
+        self.socket.send(json.dumps(message))
+
+    def run(self, seconds, **status):
+        for _ in range(round(1000 * seconds / self.STATUS_EVERY_MS)):
+            self._send(type="tick", id=0, heard=0, power_off=0, robot={"state": "teleoperation", **status})
+            self.page.clock.run_for(self.STATUS_EVERY_MS)
+
+
+# When a machine lets a browser play sound is its own business.
+SOUND_AT_ONCE = 'Object.defineProperty(BaseAudioContext.prototype, "state", { get: () => "running" });'
+
+
+def test_sound_and_vibration_replace_the_panel_around_the_neck(body_bridge):
+    pc = ScriptedPC()
+    _, headset = body_bridge(neck=True, script=SOUND_AT_ONCE, before_opening=pc.replace)
+    robot = pc.run
+    headset.page.clock.run_for(2000)
+    robot(0.6, state="press_a")
+    assert headset.signals == ["lost", "back"], "there was no robot program when VR started"
+
     robot(1.6, state="press_a", note="Stretch both arms")
     assert headset.signals == ["note"], "how to begin"
     robot(0.4, state="press_a", note="Keep both arms stretched")

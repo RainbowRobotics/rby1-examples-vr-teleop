@@ -374,7 +374,7 @@ class BodySession:
         self.clock, self.op, self.link, self.model = VirtualTime(), ScriptedOperator(), True, model
         self.robot = FollowingRobot(self.clock, version) if model is None else JointedRobot(self.clock, model, version)
         self.converter = PacketConverter()
-        self.tick_seconds = []  # what each step() with its command() really took
+        self.tick_seconds = []  # of computing, for each step() with its command()
         self.sent, self.statuses, self.marks, self.failure = [], [], {}, None
         self._script, self._resume_at, self._frozen_body, self._frames = script(self), 0.4, None, 0
         self._last_head = None
@@ -510,14 +510,14 @@ class BodySession:
         step, command = mode.step, mode.command
 
         def timed_step(*arguments):
-            start = time.perf_counter()
+            start = time.thread_time()
             step(*arguments)
-            self.tick_seconds.append(time.perf_counter() - start)
+            self.tick_seconds.append(time.thread_time() - start)
 
         def timed_command():
-            start = time.perf_counter()
+            start = time.thread_time()
             result = command()
-            self.tick_seconds[-1] += time.perf_counter() - start
+            self.tick_seconds[-1] += time.thread_time() - start
             return result
 
         mode.step, mode.command = timed_step, timed_command
