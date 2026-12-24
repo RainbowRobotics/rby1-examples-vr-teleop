@@ -17,6 +17,10 @@ class RobotState:
     received_at: float  # time.monotonic()
 
 
+class StartCancelled(Exception):
+    """The operator pressed stop or the headset link was lost while a mode was starting."""
+
+
 class ControlMode(ABC):
     """Turns the operator's input into robot commands.
 
@@ -45,11 +49,16 @@ class ControlMode(ABC):
         """A tick without teleoperation. Nothing is sent to the robot."""
 
     def start(self, operator: OperatorInput, read_state: Callable[[], RobotState],
-              move_to_ready_pose: Callable[[], bool]) -> bool:
+              next_operator: Callable[[], OperatorInput], move_to_ready_pose: Callable[[], bool]) -> bool:
         """Right A was pressed. Teleoperation begins only if this returns True.
 
         move_to_ready_pose() blocks, and returns False if the operator stopped it. To refuse without a motion,
         set `note` and return False before calling it. read_state() gives the newest state, also after the motion.
+
+        The control loop stands still meanwhile, so a mode that needs time or fresh input must wait with
+        next_operator(), never with a sleep: it cancels an earlier command stream, waits for the next tick, passes
+        its input to observe() and returns it. It raises StartCancelled after a stop or a lost headset link; let
+        that pass, main.run() handles it and calls stopped().
         """
         return move_to_ready_pose()
 

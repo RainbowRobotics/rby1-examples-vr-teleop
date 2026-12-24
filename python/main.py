@@ -7,10 +7,10 @@ import time
 import threading
 from pathlib import Path
 import rby1_sdk as rby
-from typing import Union
+from typing import Callable, Union
 import numpy as np
 from scipy.spatial.transform import Rotation as R, Slerp
-from control_mode import ControlMode, RobotState
+from control_mode import ControlMode, RobotState, StartCancelled
 from dry_run import DryRunRobot
 from grip_control import GripControl
 # The tests reach these through this module, so that they also run against older versions of it.
@@ -164,7 +164,8 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
 
 
 def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, mode: ControlMode,
-                           operator: OperatorInput, no_head: bool, cartesian_position: bool = False):
+                           operator: OperatorInput, next_operator: Callable[[], OperatorInput], no_head: bool,
+                           cartesian_position: bool = False):
     if operator.stop_pressed:
         logging.info("Right B button pressed. Stopping.")
         SystemContext.vr_state.is_stopped = True
@@ -181,14 +182,21 @@ def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRI
             vr_input.set_status(state="ready_pose")
             return move_to_ready_pose(robot, vr_input, no_head, cartesian_position)
 
-        if mode.start(operator, measured_state, move):
+        try:
+            started = mode.start(operator, measured_state, next_operator, move)
+        except StartCancelled:
+            started = False
+        if started:
             SystemContext.vr_state.is_initialized = True
             SystemContext.vr_state.is_stopped = False
         else:
             logging.warning(mode.note or "Ready pose cancelled. Press the right A button to try again.")
             SystemContext.vr_state.is_stopped = True
         # Buttons pressed during the motion were meant for it, but a stop is never dropped.
-        if vr_input.read().stop_pressed:
+        # Releases are not dropped either: they are reported once, and the mode may hold a part until it hears of one.
+        after_motion = vr_input.read()
+        mode.observe(after_motion)
+        if after_motion.stop_pressed:
             SystemContext.vr_state.is_stopped = True
         return True
 
@@ -299,7 +307,16 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     stream = None
     last_command_time = 0.0
     tick = 0
-    while True:
+
+    def cancel_stream():
+        nonlocal stream
+        if stream is not None:
+            stream.cancel()
+            stream = None
+
+    def wait_for_tick() -> float:
+        """Returns the time before the wait."""
+        nonlocal next_time
         now = time.monotonic()
         if now < next_time:
             time.sleep(next_time - now)
@@ -308,10 +325,11 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         elif now - next_time > Settings.dt:
             next_time = now  # too late to make up for
         next_time += mode.tick_s
+        return now
 
+    def read_operator() -> OperatorInput:
         if bridge is not None and bridge.poll() is not None:
-            if stream is not None:
-                stream.cancel()
+            cancel_stream()
             sys.exit("The WebXR bridge stopped. See its message above.")
 
         operator = vr_input.read()
@@ -322,14 +340,26 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             gripper_closed[side] = controller["buttons"]["trigger"]
         if gripper is not None and operator.state["hands"]:
             gripper.set_normalized_target(1.0 - np.array([gripper_closed["right"], gripper_closed["left"]]))
+        return operator
+
+    def next_operator_during_start() -> OperatorInput:
+        cancel_stream()  # nothing is sent to it any more, and a stop must not find it open
+        wait_for_tick()
+        operator = read_operator()
+        if operator.stop_pressed or operator.interrupted:
+            raise StartCancelled
+        return operator
+
+    while True:
+        now = wait_for_tick()
+        operator = read_operator()
 
         if SystemContext.robot_state is None:
             continue
 
-        if handle_vr_button_event(robot, vr_input, mode, operator, args.no_head, args.cartesian_position):
-            if stream is not None:
-                stream.cancel()
-                stream = None
+        if handle_vr_button_event(robot, vr_input, mode, operator, next_operator_during_start, args.no_head,
+                                  args.cartesian_position):
+            cancel_stream()
             if SystemContext.vr_state.is_stopped:
                 mode.stopped()
             continue  # `operator` is as old as the ready pose was long
@@ -347,9 +377,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             continue
 
         if SystemContext.vr_state.is_stopped:
-            if stream is not None:
-                stream.cancel()
-                stream = None
+            cancel_stream()
             SystemContext.vr_state.is_initialized = False
             continue
 
@@ -358,8 +386,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         if stream is not None and now - last_command_time > Settings.mobile_control_hold_time:
             # The base part of the stream has expired while the arms still follow.
             logging.warning("The control loop was late. Restarting the command stream.")
-            stream.cancel()
-            stream = None
+            cancel_stream()
         if stream is None:
             if robot.wait_for_control_ready(0):
                 stream = robot.create_command_stream()
@@ -379,8 +406,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             exit(1)
         if not may_continue:
             logging.warning(mode.note or "The control mode stopped teleoperation.")
-            stream.cancel()
-            stream = None
+            cancel_stream()
             SystemContext.vr_state.is_stopped = True
             mode.stopped()
 

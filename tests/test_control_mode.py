@@ -19,30 +19,36 @@ class Probe(ControlMode):
 
     tick_s, send_every, state_rate_hz, keeps_pace = 1 / 60, 2, 100.0, True
     refusal = None
+    ticks_before_motion = ticks_after_motion = 0
 
     def __init__(self, rby, args, dyn_robot, joint_names, vr_state):
         self.rby, self.vr_state, self.calls = rby, vr_state, []
+        self.observed, self.start_inputs = [], []
         Probe.running = self
 
     def count(self, name):
         return self.calls.count(name)
 
     def observe(self, operator):
+        self.observed.append(operator)
         self.calls.append("observe")
 
     def idle(self, operator, state):
         assert len(state.joint_positions)
         self.calls.append("idle")
 
-    def start(self, operator, read_state, move_to_ready_pose):
+    def start(self, operator, read_state, next_operator, move_to_ready_pose):
         assert operator.start_pressed
         self.calls.append("start")
         self.note = self.refusal
         if self.refusal:
             return False
+        self.start_inputs += [next_operator() for _ in range(self.ticks_before_motion)]
         moved = move_to_ready_pose()
         assert len(read_state().joint_positions)
         self.calls.append("moved" if moved else "not moved")
+        if moved:
+            self.start_inputs += [next_operator() for _ in range(self.ticks_after_motion)]
         return moved
 
     def stream_started(self):
@@ -144,6 +150,62 @@ def test_a_cancelled_ready_pose_is_a_stop(probe):
     s.headset.show(hand(secondary=True), hand())
     s.wait(0.3)
     assert mode.count("not moved") == mode.count("stopped") == 1 and not s.robot.sent
+
+
+def test_a_mode_gets_live_input_during_its_start(probe):
+    s, mode = probe()
+    mode.ticks_before_motion, mode.ticks_after_motion = 30, 30  # 0.5 s each
+    s.robot.ready_s = 0.5
+    s.headset.show(hand(primary=True), hand())
+    s.wait(0.1)
+    s.headset.show(hand(), hand())
+    s.wait(0.6)
+    s.headset.show(hand(trigger=0.7), hand())  # during the ready pose
+    s.wait(1.2)
+    assert s.robot.sent and not s.failures
+    before, after = mode.start_inputs[:30], mode.start_inputs[30:]
+    assert len(after) == 30 and all(any(seen is given for seen in mode.observed) for given in before + after)
+    assert before[-1].state["hands"]["right"]["buttons"]["trigger"] == 0.0
+    assert after[-1].state["hands"]["right"]["buttons"]["trigger"] == 0.7
+
+
+@pytest.mark.parametrize("cause", ["right B", "lost link"])
+def test_a_stop_ends_the_waiting_time_of_a_start(probe, cause):
+    s, mode = probe()
+    press_a(s)
+    motions = len(s.robot.events("ready.start"))
+    mode.ticks_before_motion = 120  # 2 s
+    s.headset.show(hand(primary=True), hand())
+    s.wait(0.2)
+    assert mode.count("start") == 2 and len(s.robot.events("stream.cancel")) == 1  # closed while waiting
+    if cause == "right B":
+        s.headset.show(hand(secondary=True), hand())
+        s.wait(0.2)
+    else:
+        s.headset.streaming = False
+        s.wait(0.4)
+    assert mode.count("stopped") == 1 and mode.calls[-1] in ("observe", "idle")
+    sent = len(s.robot.sent)
+    s.headset.streaming = True
+    s.wait(2.0)
+    assert len(s.robot.events("ready.start")) == motions and len(s.robot.sent) == sent and not s.failures
+
+
+def test_a_mode_hears_of_a_grip_released_during_the_ready_pose(probe):
+    s, mode = probe()
+    s.robot.ready_s = 1.0
+    s.headset.show(hand(grip=1.0), hand())
+    s.wait(0.1)
+    s.headset.show(hand(grip=1.0, primary=True), hand())
+    s.wait(0.2)
+    assert s.robot.events("ready.start")
+    seen = len(mode.observed)
+    s.headset.show(hand(), hand())
+    s.wait(0.2)
+    s.headset.show(hand(grip=1.0), hand())
+    s.wait(1.0)
+    assert s.robot.sent and "right" in mode.observed[seen].released
+    assert not any("right" in operator.released for operator in mode.observed[seen + 1:])
 
 
 def test_a_mode_can_refuse_to_start_and_say_why(probe):
