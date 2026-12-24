@@ -1,0 +1,340 @@
+"""Arm posture from the operator's elbow: where the elbow is while the hand stays where it has to be.
+
+An arm has seven joints and a hand pose uses six, so one number is left: the angle by which the elbow has turned about
+the line from the shoulder to the wrist. Only this angle is taken from the operator. It is zero when the elbow points
+away from the chest, sideways. Measured from "down" it would jump when the hand hangs below the shoulder.
+"""
+import math
+
+import numpy as np
+
+SWIVEL_SPEED = np.deg2rad(60)  # rad/s
+RETREAT_SPEED = np.deg2rad(20)  # rad/s, outwards when parts of the robot come close
+RETREAT_FADE_SPEED = np.deg2rad(5)  # rad/s, how fast the operator gets the inner range back after that
+SMOOTHING_S = 0.1  # tracked elbows are noisy
+LIMIT_MARGIN = np.deg2rad(5)  # the robot itself starts to push the joints back here
+# The distance of the operator's elbow from the line shoulder-wrist. A straight arm has no elbow direction.
+ELBOW_OFFSET_HELD, ELBOW_OFFSET_FOLLOWED = 0.05, 0.10  # m
+SIDEWAYS_CONE = np.deg2rad(20)  # an arm along the zero direction has no angle either
+WRIST_FADE = np.deg2rad(15)  # around the wrist posture in which arm_4 and arm_6 turn about the same line
+# How fast the joints have to be to follow the hand, as a part of what they can do.
+LOAD_MOVING, LOAD_FOLLOWED, LOAD_FADED = 0.1, 0.3, 0.6
+FADE_BACK_S = 0.5
+SHORT_GAP_S = 0.2
+CLIP_HALVINGS = 5  # the angle stops within 1/32 of one step of the limit
+
+
+def cross(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """np.cross() takes ten times as long for one pair of vectors."""
+    return np.array([a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]])
+
+
+def wrapped(angle):
+    return (angle + math.pi) % (2 * math.pi) - math.pi
+
+
+def unit(vector: np.ndarray) -> np.ndarray:
+    return vector / math.sqrt(vector @ vector)
+
+
+def swivel_axes(axis: np.ndarray, outward: np.ndarray) -> tuple:
+    """The directions of 0 and 90 degrees around a unit axis."""
+    zero = unit(outward - axis * (axis @ outward))
+    return zero, cross(axis, zero)
+
+
+def swivel_angle(shoulder: np.ndarray, elbow: np.ndarray, wrist: np.ndarray, outward: np.ndarray) -> float:
+    """Right-handed about shoulder -> wrist, so lifting the elbow decreases it on the right and increases it on the left.
+
+    The operator and the robot use this same formula, so neither arm needs a sign of its own.
+    """
+    zero, quarter = swivel_axes(unit(wrist - shoulder), outward)
+    return math.atan2((elbow - shoulder) @ quarter, (elbow - shoulder) @ zero)
+
+
+def is_sideways(reach: np.ndarray, outward: np.ndarray) -> bool:
+    """`outward` has the length 1."""
+    return abs(reach @ outward) > math.cos(SIDEWAYS_CONE) * math.sqrt(reach @ reach)
+
+
+class JointAxis:
+    """Rotation about a fixed direction."""
+
+    def __init__(self, direction: np.ndarray):
+        x, y, z = self.direction = direction
+        self.skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+        self.skew_squared = self.skew @ self.skew
+
+    def rotation(self, angle: float) -> np.ndarray:
+        return np.eye(3) + math.sin(angle) * self.skew + (1 - math.cos(angle)) * self.skew_squared
+
+    def angle_between(self, start: np.ndarray, end: np.ndarray) -> float | None:
+        """The turn that takes one vector to the other, or None when they lie on the axis."""
+        sine, cosine = (self.skew @ start) @ end, start @ end - (self.direction @ start) * (self.direction @ end)
+        return math.atan2(sine, cosine) if math.hypot(sine, cosine) > 1e-9 else None
+
+    def angle_of(self, rotation: np.ndarray) -> float:
+        """The angle of a rotation that is about this axis."""
+        sine = self.direction @ (rotation[2, 1] - rotation[1, 2], rotation[0, 2] - rotation[2, 0],
+                                 rotation[1, 0] - rotation[0, 1])
+        return math.atan2(sine, rotation[0, 0] + rotation[1, 1] + rotation[2, 2] - 1)
+
+
+def three_joint_angles(rotation: np.ndarray, axes: list, near: np.ndarray) -> np.ndarray:
+    """Three consecutive joints that make this rotation: of the two solutions, the one closer to `near`."""
+    first, second, third = axes
+    # first . rotation . third depends on the second joint alone: constant + a cos + b sin.
+    constant = (first.direction @ second.direction) * (second.direction @ third.direction)
+    a = first.direction @ third.direction - constant
+    b = first.direction @ (second.skew @ third.direction)
+    turned = rotation @ third.direction
+    spread = math.acos(min(1.0, max(-1.0, (first.direction @ turned - constant) / math.hypot(a, b))))
+    solutions = []
+    for q1 in (math.atan2(b, a) + spread, math.atan2(b, a) - spread):
+        q0 = first.angle_between(second.rotation(q1) @ third.direction, turned)
+        if q0 is None:  # the first and the third axis are parallel: only their sum matters
+            q0 = near[0]
+        q2 = third.angle_of((first.rotation(q0) @ second.rotation(q1)).T @ rotation)
+        solutions.append(near + wrapped(np.array([q0, q1, q2]) - near))
+    return min(solutions, key=lambda q: np.abs(q - near).max())
+
+
+class ArmGeometry:
+    """An RB-Y1 arm in the frame of link_torso_5: the axes meet in the shoulder and in the wrist, the elbow is between."""
+
+    def __init__(self, dyn_robot, joint_names: list, side: str):
+        joint_names = list(joint_names)
+        self.indices = [joint_names.index(f"{side}_arm_{i}") for i in range(7)]
+        state = dyn_robot.make_state(["link_torso_5"] + [f"link_{side}_arm_{i}" for i in range(7)], joint_names)
+        state.set_q(np.zeros(len(joint_names)))
+        dyn_robot.compute_forward_kinematics(state)
+        dyn_robot.compute_diff_forward_kinematics(state)
+        self.shoulder, elbow, wrist = (dyn_robot.compute_transformation(state, 0, link)[:3, 3] for link in (1, 4, 7))
+        self.upper_arm, self.forearm = elbow - self.shoulder, wrist - elbow
+        jacobian = np.asarray(dyn_robot.compute_space_jacobian(state, 0, 7))
+        self.axes = [JointAxis(unit(jacobian[:3, index])) for index in self.indices]
+        self.outward = np.array([0.0, math.copysign(1.0, self.shoulder[1]), 0.0])
+        self.lower = np.asarray(dyn_robot.get_limit_q_lower(state))[self.indices]
+        self.upper = np.asarray(dyn_robot.get_limit_q_upper(state))[self.indices]
+        # What the robot gets without a hint. Its arm_1 leans outwards.
+        self.fixed_posture = np.radians([0, 15 * self.outward[1], 0, -120, 0, 40, 0])
+        self.speed = np.asarray(dyn_robot.get_limit_qdot_upper(state))[self.indices]
+
+    def elbow_and_wrist(self, joints: np.ndarray) -> tuple:
+        rotation = self.axes[0].rotation(joints[0]) @ self.axes[1].rotation(joints[1]) @ self.axes[2].rotation(joints[2])
+        elbow = self.shoulder + rotation @ self.upper_arm
+        return elbow, elbow + rotation @ self.axes[3].rotation(joints[3]) @ self.forearm
+
+    def swivel(self, joints: np.ndarray) -> float:
+        return swivel_angle(self.shoulder, *self.elbow_and_wrist(joints), self.outward)
+
+    def is_sideways(self, hand: np.ndarray) -> bool:
+        return is_sideways(hand[:3, 3] - self.shoulder, self.outward)
+
+    def arm_3_for(self, distance: float) -> float | None:
+        """The elbow joint sets the distance between shoulder and wrist. It bends to the negative side."""
+        bend = self.axes[3]
+        constant = (self.upper_arm @ bend.direction) * (bend.direction @ self.forearm)
+        a = self.upper_arm @ self.forearm - constant
+        b = self.upper_arm @ (bend.skew @ self.forearm)
+        squares = self.upper_arm @ self.upper_arm + self.forearm @ self.forearm
+        cosine = ((distance * distance - squares) / 2 - constant) / math.hypot(a, b)
+        return wrapped(math.atan2(b, a) - math.acos(cosine)) if -1 < cosine < 1 else None
+
+    def joints(self, hand: np.ndarray, swivel: float, near: np.ndarray) -> np.ndarray | None:
+        """The seven joints that put link_*_arm_6 on this pose with this elbow angle, or None out of reach."""
+        reach = hand[:3, 3] - self.shoulder
+        distance = math.sqrt(reach @ reach)
+        arm_3 = self.arm_3_for(distance)
+        if arm_3 is None:
+            return None
+        # Turn the triangle shoulder-elbow-wrist from its place at zero angles to the wanted one.
+        rotation_3 = self.axes[3].rotation(arm_3)
+        rest_axis = (self.upper_arm + rotation_3 @ self.forearm) / distance
+        rest_elbow = unit(self.upper_arm - rest_axis * (rest_axis @ self.upper_arm))
+        axis = reach / distance
+        zero, quarter = swivel_axes(axis, self.outward)
+        elbow = math.cos(swivel) * zero + math.sin(swivel) * quarter
+        shoulder_turn = (np.column_stack((axis, elbow, cross(axis, elbow)))
+                         @ np.column_stack((rest_axis, rest_elbow, cross(rest_axis, rest_elbow))).T)
+        wrist_turn = (shoulder_turn @ rotation_3).T @ hand[:3, :3]
+        return np.concatenate((three_joint_angles(shoulder_turn, self.axes[:3], near[:3]), [arm_3],
+                               three_joint_angles(wrist_turn, self.axes[4:], near[4:])))
+
+    def limit_violation(self, joints: np.ndarray) -> float:
+        """How far a joint is inside the margin of its limits. The elbow angle does not change arm_3."""
+        beyond = np.maximum(self.lower + LIMIT_MARGIN - joints, joints - self.upper + LIMIT_MARGIN)
+        beyond[3] = 0.0
+        return max(0.0, beyond.max())
+
+    def wrist_freedom(self, joints: np.ndarray) -> float:
+        """0 when arm_4 and arm_6 are in line and spin at any elbow motion, 1 far from it.
+
+        That is at arm_5 = 0 for the wrists of version 1.0 to 1.2, and out of range for 1.3.
+        """
+        alignment = abs(self.axes[4].direction @ self.axes[5].rotation(joints[5]) @ self.axes[6].direction)
+        return min(1.0, math.acos(min(1.0, alignment)) / WRIST_FADE)
+
+
+class ElbowHint:
+    """Turns the operator's elbow into a posture target of one robot arm.
+
+    It goes on from the angle that was sent last, not from the measured one: a sagging arm would pull its own target
+    along. The measured joints count only at the start and while the hint is faded out.
+    """
+
+    def __init__(self, dyn_robot, joint_names: list, side: str):
+        self.arm = ArmGeometry(dyn_robot, joint_names, side)
+        self.reset()
+
+    def reset(self) -> None:
+        """Right A: the next squeeze pairs the operator's elbow with the robot's again."""
+        self.angle = None  # as sent, after every limit
+        self.joints = None  # as sent
+        self.followed = None  # exactly for the hand and the angle, before fading and the limits of speed
+        self.fading = 0.0  # 1: only the fixed posture is left
+        self.offset = None  # robot angle - operator angle
+        self.elbow_direction = None
+        self.inner_limit = math.pi  # how far the angle may be from outwards
+        self.waits_for_squeeze = False
+        self.missing_s = 0.0
+
+    def hold(self) -> None:
+        """The body is lost: the elbow stays until this arm's grip has been open."""
+        self.waits_for_squeeze = True
+
+    def update(self, shoulder, elbow, wrist, chest_outward, hand_target: np.ndarray, torso_pose: np.ndarray,
+               joint_positions: np.ndarray, engaged: bool, near_collision: bool, dt: float) -> np.ndarray | None:
+        """Seven joint targets for the nullspace of this hand target, or None to keep the fixed posture.
+
+        The four body vectors are in robot axes. `chest_outward` points from the chest to this arm's side. None or
+        a non-finite value means that the body is lost. The poses are base -> link_*_arm_6 and base -> link_torso_5.
+        """
+        dt = max(dt, 1e-3)  # speeds are divided by it
+        body = self.visible_body((shoulder, elbow, wrist, chest_outward), engaged, dt)
+        hand = np.linalg.inv(torso_pose) @ hand_target
+        measured = np.asarray(joint_positions, dtype=float)[self.arm.indices]
+        if self.joints is None:
+            if not engaged or body is None or not self.begin(hand, measured):
+                return None
+        if self.arm.is_sideways(hand):
+            self.keep_direction(hand)
+            wanted, speed = self.angle, 0.0
+        else:
+            wanted, speed = self.wanted_angle(body, near_collision, dt)
+        self.move_towards(wanted, speed, hand, measured, dt)
+        return self.joints.copy()
+
+    def visible_body(self, body: tuple, engaged: bool, dt: float) -> tuple | None:
+        """The body if the elbow may follow it now."""
+        visible = all(vector is not None and np.all(np.isfinite(vector)) for vector in body)
+        self.missing_s = 0.0 if visible else self.missing_s + dt
+        if self.missing_s > SHORT_GAP_S:
+            self.hold()
+        if not engaged:
+            self.waits_for_squeeze = False
+        if not (visible and engaged) or self.waits_for_squeeze:
+            return None
+        return tuple(np.asarray(vector, dtype=float) for vector in body)
+
+    def begin(self, hand: np.ndarray, measured: np.ndarray) -> bool:
+        """Starts from the angle that the arm has."""
+        angle = self.arm.swivel(measured)
+        joints = self.arm.joints(hand, angle, measured)
+        if joints is None:
+            return False
+        self.angle, self.joints, self.followed = angle, joints, joints
+        return True
+
+    def keep_direction(self, hand: np.ndarray) -> None:
+        """Where the robot arm points sideways the angle has no zero: the same angle would be another direction."""
+        if self.elbow_direction is not None:
+            zero, quarter = swivel_axes(unit(hand[:3, 3] - self.arm.shoulder), self.arm.outward)
+            self.angle = math.atan2(self.elbow_direction @ quarter, self.elbow_direction @ zero)
+
+    def wanted_angle(self, body: tuple | None, near_collision: bool, dt: float) -> tuple:
+        """The angle to go to, and the speed for it."""
+        if near_collision:
+            self.inner_limit = abs(self.angle)
+            return 0.0, RETREAT_SPEED
+        # The inner range comes back slowly, or the elbow would swing between the operator's angle and the retreat.
+        self.inner_limit = min(math.pi, self.inner_limit + RETREAT_FADE_SPEED * dt)
+        operator_angle, confidence = self.operator_elbow(body) if body else (0.0, 0.0)
+        if self.offset is None and confidence == 1.0:
+            self.offset = wrapped(self.angle - operator_angle)
+        if self.offset is None or not confidence:
+            return self.angle, 0.0
+        wanted = wrapped(operator_angle + self.offset)
+        return min(self.inner_limit, max(-self.inner_limit, wanted)), SWIVEL_SPEED * confidence
+
+    @staticmethod
+    def operator_elbow(body: tuple) -> tuple:
+        """The operator's elbow angle, and from 0 to 1 how well the posture defines it."""
+        shoulder, elbow, wrist, outward = body
+        reach, outward_length = wrist - shoulder, math.sqrt(outward @ outward)
+        distance = math.sqrt(reach @ reach)
+        if distance < ELBOW_OFFSET_HELD or outward_length < 1e-6:
+            return 0.0, 0.0
+        axis, outward = reach / distance, outward / outward_length
+        if is_sideways(axis, outward):
+            return 0.0, 0.0
+        offset = elbow - shoulder - axis * (axis @ (elbow - shoulder))
+        confidence = ((math.sqrt(offset @ offset) - ELBOW_OFFSET_HELD) / (ELBOW_OFFSET_FOLLOWED - ELBOW_OFFSET_HELD))
+        return swivel_angle(shoulder, elbow, wrist, outward), min(1.0, max(0.0, confidence))
+
+    def move_towards(self, wanted: float, speed: float, hand: np.ndarray, measured: np.ndarray, dt: float) -> None:
+        held = self.arm.joints(hand, self.angle, measured if self.fading else self.followed)
+        if held is None:  # out of reach: keep the last target
+            return
+        self.fading = max(self.fading - dt / FADE_BACK_S, self.fade_for(held, dt))
+        if self.fading:  # the robot picks the angle now, so go on from where it takes the arm
+            self.angle = wrapped(self.angle + self.fading * wrapped(self.arm.swivel(measured) - self.angle))
+            held = self.arm.joints(hand, self.angle, measured)
+        longest_step = speed * (1 - self.fading) * self.arm.wrist_freedom(held) * dt
+        step = wrapped(wanted - self.angle) * (1 - math.exp(-dt / SMOOTHING_S))
+        self.angle, self.followed = self.within_limits(min(longest_step, max(-longest_step, step)), held, hand, dt)
+        self.elbow_direction = self.arm.elbow_and_wrist(self.followed)[0] - self.arm.shoulder
+        target = self.followed + self.fading * (self.arm.fixed_posture - self.followed)
+        most = self.arm.speed * dt
+        self.joints = self.joints + np.minimum(most, np.maximum(-most, target - self.joints))
+
+    def fade_for(self, held: np.ndarray, dt: float) -> float:
+        """How much of the hint has to go, from 0 to 1, for the hand to move on with the elbow at the same angle.
+
+        When a hand turns arm_5 through 0, a held elbow needs half a turn of arm_4 and arm_6, which are too slow for it.
+        The hand would be pushed off its target. With the fixed posture the elbow gives way and the hand stays exact.
+        """
+        load = np.max(np.abs(wrapped(held - self.followed)) / (self.arm.speed * dt))
+        for_speed = (load - LOAD_FOLLOWED) / (LOAD_FADED - LOAD_FOLLOWED)
+        for_wrist = (1 - self.arm.wrist_freedom(held)) * min(1.0, load / LOAD_MOVING)  # a hand at rest keeps its elbow
+        return min(1.0, max(0.0, for_speed, for_wrist))
+
+    def within_limits(self, step: float, held: np.ndarray, hand: np.ndarray, dt: float) -> tuple:
+        """As much of the step as keeps every joint out of its margin and below its speed: the angle and its joints."""
+        def after(part):
+            return self.arm.joints(hand, self.angle + part, held) if part else held
+
+        joints = after(step)
+        fastest = np.max(np.abs(joints - held) / (self.arm.speed * dt)) if step else 0.0
+        if fastest > 1:
+            step /= fastest
+            joints = after(step)
+        if not self.arm.limit_violation(joints):
+            return wrapped(self.angle + step), joints
+        if self.arm.limit_violation(held):
+            return self.back_from_limit(step, held, after, dt)
+        return self.up_to_limit(0.0, step, after)
+
+    def back_from_limit(self, step: float, held: np.ndarray, after, dt: float) -> tuple:
+        """The hand has taken a joint into its margin: turn the elbow whichever way brings the joint out."""
+        largest = SWIVEL_SPEED * self.arm.wrist_freedom(held) * dt
+        part = min((0.0, step, -largest, largest), key=lambda part: self.arm.limit_violation(after(part)))
+        return self.up_to_limit(part, 0.0, after)
+
+    def up_to_limit(self, good: float, bad: float, after) -> tuple:
+        """The step closest to `bad` that still keeps the joints as they are at `good`: out of their margins."""
+        if not self.arm.limit_violation(after(good)):
+            for _ in range(CLIP_HALVINGS):
+                middle = (good + bad) / 2
+                good, bad = (good, middle) if self.arm.limit_violation(after(middle)) else (middle, bad)
+        return wrapped(self.angle + good), after(good)
