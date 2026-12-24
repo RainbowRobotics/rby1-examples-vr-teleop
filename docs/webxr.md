@@ -173,6 +173,13 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | "Arm length not measured" | hold both arms straight forward, the controllers in view, and keep them there after right A |
 | "The headset does not see your body" | face forward, step away from walls and desks, press right A again |
 | "Body lost", "Not following" | release the grips, then squeeze again |
+| "The headset is not tracked" ([around the neck](#headset-around-the-neck)) | hold still, more light, nothing in front of the cameras, then press right A again |
+| "Headset lost or moved too fast" | release **both** grips, then squeeze again |
+| "The robot cannot tell where you face" | hold **both** arms straight forward, both controllers in view, then press right A |
+| "Stand upright" | you were bent after the ready pose, or the headset has slipped. Stand upright, stretch both arms forward, press right A |
+| "The headset is too low" | it lies somewhere, or you are bent too far. Hang it up, stand upright, squeeze again |
+| "The headset was lifted" | hang it up, stretch both arms forward, press right A. It also comes after standing up from a chair and after climbing a step |
+| "The way to wear the headset has changed" | stretch both arms forward, press right A |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
 | "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
 | "No new data from the robot" | check the network to the robot; then release the grips and squeeze again |
@@ -186,28 +193,29 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 
 With `--body_tracking` the page asks how you wear the headset: **On the face**, the usual way, or **Around the neck**.
 Around the neck you look at the robot directly, for example during long work. The choice is made before **Start VR**, holds
-until you leave VR, and is "On the face" again each time the page is loaded.
+until you leave VR, and is then "On the face" again.
 
-> **Not yet checked on a headset**, only with an emulated one. It is not confirmed that the browser keeps the session
-> running, or that the cameras see your hands from there. [Test it without a robot](#test-it-first) first.
+> **Not yet checked on a headset, in a simulator or on a robot**, only in automatic tests with a simulated operator and an
+> emulated headset. It is not confirmed that the browser keeps the session running, that the cameras see your hands from
+> there, or how much the headset swings. [Test it without a robot](#test-it-first) first.
 
 | | On the face | Around the neck |
 | --- | --- | --- |
-| The robot's head | looks where you look | stays still |
+| The robot's head | looks where you look | keeps its gaze: when the torso bows, `head_1` turns back by as much |
 | The torso follows | your chest | the headset on your chest |
 | Your shoulders are | measured by body tracking | estimated from the headset |
-| Elbows, and the base following your steps | yes | no. The sticks move the base while a grip is held |
+| Elbows, and the base following your steps | yes | no. The robot chooses its elbows. The sticks move the base while a grip is held |
 | Messages | panel in the headset | sound, vibration and the PC's terminal |
-| **Taking the headset off** | **stops the robot** | **does not stop it: only opening the grips or right B does** |
+| **Taking the headset off** | **stops the robot** | **Press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
 
 ### Prepare the headset
 
 1. **Keep it awake.** Cover the sensor between the lenses with tape. Otherwise the headset falls asleep within seconds after you take it off. Meta Quest Developer Hub can switch the sensor off too (Device Actions, Proximity Sensor), but it comes back some minutes after the program is disconnected.
 2. Open the page, choose **Around the neck**, press **Start VR**.
-3. Hang the headset around your neck: tight and upright on the chest, the cameras forward. If it swings, the robot's torso swings with it.
+3. Hang the headset around your neck: high, close under the chin, upright, the cameras forward. It may hang a little askew. Tighten the strap or clip the headset to your clothes: if it swings, the robot's torso and hands swing with it.
 4. Keep your hands in front of the headset, where its cameras see the controllers.
 
-Take the tape off afterwards, or the headset runs its battery down.
+**Take the tape off when you are done.** As long as the sensor is covered, taking the headset off does not stop the robot, also when you wear it on the face again. It also runs the battery down.
 
 ### Test it first
 
@@ -224,7 +232,7 @@ around the neck: visible for 185 s, longest gap 0.1 s | headset tracked 100.0 %,
 
 | Value | Good (proposed) | Otherwise |
 | --- | --- | --- |
-| `visible for` | as long as you work. The line appears once more when it ends | the headset fell asleep: cover the sensor |
+| `visible for` | as long as you work. The line appears once more when the headset falls silent or VR ends. After more than 2 s of silence the values begin anew | the headset fell asleep: cover the sensor |
 | `longest gap` | below 0.2 s | network, or the headset paused |
 | `headset tracked` | 100 % | more light, nothing in front of the cameras |
 | `right hand`, `left hand` | 99 %, longest loss below 0.2 s. Counts only while that grip is held | keep the hands within the distance and height that are shown; hang the headset higher or straighter |
@@ -246,7 +254,21 @@ The terminal shows the same as lines that begin with `Robot:`.
 
 ### Drive
 
-As in [Body tracking](#body-tracking): **right A** with both arms stretched forward, then a grip for each arm, both grips for the torso too. The direction from the headset to your hands when you press right A becomes the robot's forward. After any loss, and after each change of how you wear the headset, nothing moves until you squeeze again.
+As in [Body tracking](#body-tracking), with a second person at the robot and the emergency stop in your hand:
+
+1. Stand upright, stretch **both** arms straight forward and press **right A**. The direction from the headset to your hands becomes the robot's forward.
+2. **The robot moves to the ready pose without a grip.** Only right B stops that. Stay upright until the sound for "teleoperation has started".
+3. Now it follows only while you hold a grip or left Y: a grip for each arm, both grips for the torso too.
+4. **Press right B before you take the headset off. After you have hung it up again, press right A.**
+
+What to know:
+
+- **Do not rely on the program to notice that you have taken the headset off.** It stops the robot when the headset gets 15 cm higher than at right A, falls or jumps, and it lets nothing start while the headset is more than 35 cm lower. A headset that you slip off sideways and put down at about the same height is not noticed: the next squeeze then moves the arm by about as far as the headset has moved.
+- **It does not notice either when the headset is on your face.** Every look around would then move the torso. The panel in the headset says "Headset around the neck".
+- If you sit at right A and stand up, press right A again. The same goes for a step or a platform.
+- For exact work turn and bow first, then squeeze. While you turn or bow, the hands of the robot drift, by about 11 cm at a turn of 30°, because your shoulders are only estimated.
+- The lower the headset hangs, the earlier the robot's arms are at the end of their reach when you raise your hands above the shoulders.
+- Open one grip before you walk, or the torso goes with you to the end of its range.
 
 ## Start at boot
 
@@ -265,10 +287,12 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | Event | Arms and torso | Base |
 | --- | --- | --- |
 | Right B | control stream ends | stops |
-| Headset off (not [around the neck](#headset-around-the-neck)) or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
+| Headset off (not while its sensor is covered, see [around the neck](#headset-around-the-neck)) or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
 | Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too |
 | With `--body_tracking`: body not tracked for 0.2 s, or it jumps | torso stops, arms stop within 1 s; both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms stop |
-| Headset [around the neck](#headset-around-the-neck): its position is not tracked | hold their pose and follow again only after a new squeeze | stops |
+| Headset [around the neck](#headset-around-the-neck): not tracked for 0.2 s, or it jumps or falls | torso stops, arms stop within 1 s; both follow again only after **both** grips were opened | stops when the arms stop |
+| Headset around the neck gets 15 cm higher than at right A | the same, but both follow again only after right A | stops when the arms stop |
+| Another choice of how to wear the headset | hold their pose, and teleoperation ends. Right A starts it again | stops |
 | With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
