@@ -239,6 +239,19 @@ def test_another_way_to_wear_the_headset_is_an_interruption():
     assert read(neck_packet(wear=["neck"])) == ("head", True, None), "what is not known means on the face"
 
 
+def test_the_origin_of_the_poses_goes_along_only_around_the_neck():
+    def passed_on(**fields):
+        vr = VRInput()
+        vr.feed(json.dumps(PacketConverter().convert({**frame(right=hand()), **fields}, 0.0)))
+        vr.feed(json.dumps(PacketConverter().pause()))  # says nothing about it
+        return vr.read().origin
+
+    assert passed_on(wear="neck", origin=1735000000000) == 1735000000000
+    assert passed_on(wear="head", origin=1) is None and passed_on(wear="neck") is None
+    for malformed in ("1", 1.5, True, [1], {}, None):
+        assert passed_on(wear="neck", origin=malformed) is None
+
+
 def test_a_pause_does_not_say_how_the_headset_is_worn():
     vr = VRInput()
     vr.feed(neck_packet())

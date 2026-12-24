@@ -11,7 +11,8 @@ from typing import Optional
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from body_input import BodyGuard, HeadsetGuard, body_facing, body_pose, body_state, body_yaw, head_state
+from body_input import (BodyGuard, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state, body_yaw,
+                        head_state)
 from grip_control import heading
 from rby1_xr_teleop.core import XrTeleopCore
 from rby1_xr_teleop.settings import XrTeleopSettings
@@ -23,16 +24,24 @@ from vr_input import OperatorInput
 # would bow backwards. Arms of 0.52 m and more pass, also 12 deg off straight. A hand that hangs is at 0.12 m at most,
 # but its middle with a stretched arm can be at 0.3 m, so the middle alone says nothing.
 MIN_ARM_OUT_M = 0.25
+# The front is the direction from the headset to the hands. It is wrong when both arms point beside the chest or the
+# headset is not at the neck, and then a bow would lean the robot sideways. The line between the hands gives the front
+# a second time. The limit refuses arms that are 30 deg beside the chest, and about 3 % of careless good starts (arms
+# up to 20 deg off, one stretched 8 cm farther). Hands that are close together have no such line.
+MAX_FRONT_ERROR = math.radians(25)
+MIN_HANDS_APART_M = 0.15
 # Stretched arms are at the height of the shoulders, at most this far above a headset that hangs from the neck.
 MAX_HANDS_ABOVE_HEADSET_M = 0.45
 # Between the two right A. Farther off, the operator is bent or the headset has moved on the chest.
 MAX_TILT_CHANGE = math.radians(15)
 
 STRETCH_ARMS = "Stretch both arms straight forward, then press A"
-NO_FRONT = "The robot cannot tell where you face. " + STRETCH_ARMS
+NO_FRONT = ("The robot cannot tell where you face. Stretch both arms straight ahead, your hands as far apart as your "
+            "shoulders, then press A")
 STAND_UPRIGHT = "Stand upright. " + STRETCH_ARMS
 TOO_LOW = "The headset is too low. Hang it around your neck, stand upright and try again"
 LIFTED = "The headset was lifted. Hang it around your neck. " + STRETCH_ARMS
+OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset around your neck. " + STRETCH_ARMS
 
 
 class Trunk(ABC):
@@ -44,7 +53,7 @@ class Trunk(ABC):
     lost: str
     warning: str
 
-    def __init__(self, core: XrTeleopCore, guard):
+    def __init__(self, core: XrTeleopCore, guard: TrackingGuard):
         self.core, self.guard = core, guard
 
     @abstractmethod
@@ -78,6 +87,9 @@ class Trunk(ABC):
 
     def first_right_a_done(self) -> None:
         """The core has started from stretched arms."""
+
+    def robot_has_moved(self) -> None:
+        """The motion to the ready pose is over. Nothing was observed meanwhile."""
 
     def not_ready(self) -> Optional[str]:
         """Why the second right A has to wait, or None."""
@@ -140,8 +152,12 @@ class HeadsetTrunk(Trunk):
         super().__init__(HeldTorsoCore(settings, robot), HeadsetGuard())
         # The headset at the first right A, seen from the operator's front. It may hang askew and look anywhere.
         self._at_a: Optional[Rotation] = None
+        # Of the poses. Another one means that the headset has reset its view, or a new VR session, before which it was
+        # in the operator's hand. What right A has measured does not hold any longer then.
+        self._origin = self._origin_at_a = None
 
     def observe(self, operator, now):
+        self._origin = operator.origin
         return self.guard.update(head_state(operator.state.get("head")), operator.measured_at, now)
 
     def devices(self, operator, arms_in_grace):
@@ -162,27 +178,40 @@ class HeadsetTrunk(Trunk):
         return (Rotation.from_quat(head.orientation) * self._at_a.inv()).as_matrix()
 
     def misplaced(self):
+        if self._at_a is not None and self._origin != self._origin_at_a:
+            return OTHER_ORIGIN
         if self.guard.lifted:
             return LIFTED
         return TOO_LOW if self.guard.is_too_low() else None
 
     def refuses_start(self, frame):
+        if self._at_a is not None:  # the hands may be anywhere now, and not_ready() has seen the headset
+            return None
         if frame.head is None:
             return self.not_seen
         if frame.right is None or frame.left is None:
             return NO_FRONT
         hands = np.array([frame.right.position, frame.left.position]) - frame.head.position
-        forward = hands.mean(axis=0) * [1, 1, 0]
-        if (hands @ forward).min() <= MIN_ARM_OUT_M * np.linalg.norm(forward):
+        if hands.mean(axis=0)[2] > MAX_HANDS_ABOVE_HEADSET_M:
+            return TOO_LOW
+        forward, right_to_left = hands.mean(axis=0)[:2], (hands[1] - hands[0])[:2]
+        distance, apart = np.linalg.norm(forward), np.linalg.norm(right_to_left)
+        if (hands[:, :2] @ forward).min() <= MIN_ARM_OUT_M * distance or apart < MIN_HANDS_APART_M:
             return NO_FRONT
-        return TOO_LOW if hands.mean(axis=0)[2] > MAX_HANDS_ABOVE_HEADSET_M else None
+        across_hands = np.array([right_to_left[1], -right_to_left[0]])
+        return NO_FRONT if across_hands @ forward < math.cos(MAX_FRONT_ERROR) * apart * distance else None
 
     def first_right_a_done(self):
         self._at_a = Rotation.from_quat(self.core.last_frame.head.orientation)
+        self._origin_at_a = self._origin
         self.guard.remember_height()
 
+    def robot_has_moved(self):
+        # The browser may have gone on returning an old pose, and the operator may have turned since.
+        self.guard.start_anew()
+
     def not_ready(self):
-        problem = super().not_ready()
+        problem = self.misplaced() or super().not_ready()
         if problem is None and self._change_since_a(self.guard.pose)[2, 2] < math.cos(MAX_TILT_CHANGE):
             return STAND_UPRIGHT
         return problem

@@ -6,14 +6,14 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from body_session import GRIPS, NO_GRIPS, BodySession, ScriptedOperator, body_control
+from body_session import FRAME_S, GRIPS, NO_GRIPS, BodySession, ScriptedOperator, body_control
 from fake_robot import TORSO, teleop
 from rby1_xr_teleop.scripted import HAND_OUT
 from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.xr_frame import XRFrame
 from robot_models import RobotModel
 from test_body_teleoperation import VERSIONS, assert_safe, joint_motion
-from trunk import LIFTED, NO_FRONT, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
+from trunk import LIFTED, NO_FRONT, OTHER_ORIGIN, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
 
 HANGING = (0.05, 0.0, -0.55)
 OUT = {"right_hand": HAND_OUT, "left_hand": HAND_OUT}
@@ -30,6 +30,12 @@ TABLE = {"hang": (0.15, 0.4, -0.55), "mount": (0.0, 40.0, 8.0)}
 CHAIR = {"hang": (0.6, 0.0, -0.90), "mount": (0.0, 60.0, 0.0)}
 SHELF = {"hang": (0.15, 0.5, -0.10), "mount": (0.0, 20.0, 40.0)}
 OVER_THE_HEAD = {"hang": (0.25, 0.1, 0.40), "mount": (0.0, 10.0, 8.0)}
+
+
+def beside(degrees, length=0.60):
+    """Both arms stretched, but to the left of where the chest points."""
+    hand = (length * np.cos(np.deg2rad(degrees)), length * np.sin(np.deg2rad(degrees)), 0.0)
+    return {"right_hand": hand, "left_hand": hand}
 
 
 def put_on(s, **operator):
@@ -135,6 +141,39 @@ def test_a_headset_on_its_way_to_the_face_stops_the_robot(run):
     assert s.followed("squeeze") == set() and s.note_at("squeeze") == LIFTED
 
 
+@pytest.mark.parametrize("seconds", [0.8, 2.0])
+def test_a_headset_that_is_laid_down_with_closed_grips_stops_the_robot(run, seconds):
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("down")
+        yield from s.move(seconds, **CHAIR)
+        s.mark("lies")
+        yield 1.1
+        s.mark("stopped")
+        yield 0.5
+        s.mark("end")
+
+    s = run(script)
+    assert s.moved("torso", "down")[0] < 0.6 and "torso" not in s.followed("lies")  # CHAIR is 0.92 m away
+    assert s.followed("stopped") == set() and s.note_at("end") == TOO_LOW
+
+
+@pytest.mark.parametrize("motion, note", [(OVER_THE_HEAD, LIFTED), (TABLE, TOO_LOW)])
+def test_with_open_grips_the_operator_is_not_told_to_squeeze_when_that_is_refused(run, motion, note):
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(0.3, **NO_GRIPS)
+        s.mark("open")
+        yield from s.move(0.8, **motion)
+        yield 0.5
+        s.mark("end")
+
+    s = run(script)
+    assert s.note_at("open") == body_control.ARM_WILL_MOVE and s.note_at("end") == note
+
+
 @pytest.mark.parametrize("place", [TABLE, CHAIR])
 @pytest.mark.parametrize("seen", [True, False])
 def test_a_headset_that_lies_somewhere_low_does_not_start_an_arm(run, place, seen):
@@ -186,6 +225,49 @@ def test_a_headset_that_was_taken_off_needs_right_a_also_at_the_same_height(run)
     assert s.followed("a") == {"right", "left", "torso"}
 
 
+@pytest.mark.parametrize("held", [GRIPS, NO_GRIPS])
+def test_another_origin_of_the_poses_needs_right_a(run, held):
+    """The view was reset, or the operator has left VR and started it again."""
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(0.3, **held)
+        s.vr_input.feed('{"hands": {}, "paused": true}')  # the page pauses at both
+        s.set(origin=2, body_deg=20.0)  # all poses are turned, but the operator is not
+        yield 0.5
+        s.mark("squeeze")
+        yield from s.hold(0.1, **NO_GRIPS)
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("told")
+        yield from s.hold(0.1, **NO_GRIPS)
+        yield from put_on(s)
+        s.mark("a")
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("bow")
+        yield from s.move(1.0, bow_deg=20.0)
+        yield 1.0
+
+    s = run(script)
+    assert s.followed("squeeze", "a") == set() and s.note_at("told") == OTHER_ORIGIN
+    assert s.followed("bow") == {"right", "left", "torso"}
+    np.testing.assert_allclose(rpy(s.sent[-1].targets.torso), [0, 20, 0], atol=1.0)
+
+
+def test_another_origin_during_the_ready_pose_ends_the_start(run):
+    def script(s):
+        yield from s.hold(0.3, wear="neck", body_tracked=False)
+        yield from s.move(0.4, **OUT)
+        yield from s.press_a()
+        while not s.robot.events("ready.start"):
+            yield FRAME_S
+        s.set(origin=2, body_deg=20.0)  # the pause of the page is too short for the motion to notice it
+        yield 3.5
+        s.mark("end")
+
+    s = run(script)
+    assert not s.sent and s.note_at("end") == OTHER_ORIGIN
+
+
 def test_each_first_right_a_takes_the_headset_as_it_hangs_then(run):
     def script(s):
         yield from put_on(s)
@@ -223,6 +305,11 @@ def test_what_an_operator_does_between_two_squeezes_refuses_nothing(run, mount, 
     ({**DOWN}, NO_FRONT), ({**OUT, "left_tracked": False}, NO_FRONT),
     # The middle of these hands is 0.29 m in front of the headset.
     ({"right_hand": (0.75, 0.0, 0.0), "left_hand": (0.03, 0.05, -0.6), "hang": (0.10, 0.0, -0.10)}, NO_FRONT),
+    (beside(35.0), NO_FRONT), (beside(-45.0), NO_FRONT), (beside(80.0), NO_FRONT),
+    ({**OUT, "left_hand": (0.45, -0.35, 0.0)}, NO_FRONT),  # one arm across the chest
+    ({"right_hand": (0.6, 0.4, 0.0), "left_hand": (0.6, -0.4, 0.0)}, NO_FRONT),  # crossed
+    ({"right_hand": (0.6, 0.15, 0.0), "left_hand": (0.6, -0.15, 0.0)}, NO_FRONT),  # hands together: no line
+    ({**OUT, "hang": (0.2, -0.35, -0.10)}, NO_FRONT),  # beside the neck
     ({**OUT, **TABLE}, TOO_LOW), ({**OUT, **CHAIR, "hang": (0.2, 0.0, -0.90)}, TOO_LOW)])
 def test_right_a_needs_both_arms_out_and_the_headset_at_the_neck(run, operator, note):
     def script(s):
@@ -233,6 +320,67 @@ def test_right_a_needs_both_arms_out_and_the_headset_at_the_neck(run, operator, 
 
     s = run(script)
     assert not s.sent and "ready.start" not in str(s.robot.log) and s.note_at("end") == note
+
+
+@pytest.mark.parametrize("operator", [
+    beside(12.0), beside(-12.0), {"right_hand": (0.60, 0.05, 0.0), "left_hand": (0.52, -0.05, 0.05)},
+    {**OUT, "body_deg": 130.0, "mount": (12.0, 80.0, 15.0), "hang": (0.12, 0.03, -0.20)}])
+def test_right_a_forgives_what_a_careful_operator_gets_wrong(run, operator):
+    def script(s):
+        yield from s.hold(0.8, wear="neck", body_tracked=False, **operator)
+        yield from s.press_a()
+        yield 1.5
+
+    assert run(script).sent
+
+
+@pytest.mark.parametrize("onset", [0.40, 0.42, 0.424, 0.428, 0.432, 0.436, 0.44, 0.46])
+def test_a_controller_that_is_lost_at_right_a_does_not_change_the_front(run, onset):
+    """0.6 s after the press the core takes the front. Without both hands that is where this headset looks: backwards."""
+    def script(s):
+        yield from s.hold(0.3, wear="neck", body_tracked=False, mount=(15.0, 95.0, 8.0))
+        yield from s.move(0.4, **OUT)
+        yield from s.press_a()
+        yield onset
+        yield from s.hold(FRAME_S, left_tracked=False)
+        yield from s.hold(1.5, left_tracked=True, **DOWN)
+        s.mark("started")
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.move(1.0, bow_deg=20.0)
+        yield 1.0
+
+    s = run(script)
+    if s.sent:
+        np.testing.assert_allclose(rpy(s.sent[-1].targets.torso), [0, 20, 0], atol=1.0)
+    else:
+        assert s.note_at("started") == NO_FRONT
+
+
+@pytest.mark.parametrize("sees_again", [True, False])
+def test_a_headset_that_repeats_its_pose_through_the_ready_pose_does_not_give_the_front(run, sees_again):
+    def script(s):
+        yield from s.hold(0.3, wear="neck", body_tracked=False)
+        yield from s.move(0.4, **OUT)
+        yield from s.press_a()
+        yield 0.5
+        s.op.head_frozen = True
+        yield from s.move(0.3, body_deg=25.0, **DOWN)
+        yield 1.0
+        s.mark("frozen")
+        yield 0.3
+        s.op.head_frozen = not sees_again
+        yield 2.0
+        s.mark("end")
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.move(1.0, bow_deg=20.0)
+        yield 1.0
+
+    s = run(script)
+    assert s.robot.events("ready.done") and not [sent for sent in s.sent if sent.time <= s.marks["frozen"]]
+    if sees_again:
+        np.testing.assert_allclose(rpy(s.sent[-1].targets.torso), [0, 20, 0], atol=1.0)
+    else:
+        assert not s.sent and s.note_at("end") == HeadsetTrunk.not_seen
 
 
 @pytest.mark.parametrize("bow, stands_up, starts", [(29.0, False, False), (29.0, True, True), (10.0, False, True)])
@@ -334,15 +482,24 @@ def test_another_way_to_wear_the_headset_ends_teleoperation(run, held):
     assert s.robot.events("stream.cancel")
 
 
-@pytest.mark.parametrize("after", [0.3, 0.8, 1.06])  # with stretched arms, in the ready pose, in the take-over
-def test_the_way_of_wearing_may_not_change_during_the_start(run, after):
+@pytest.mark.parametrize("event", ["_measure_arms", "ready.start", "ready.done", "_take_over"])
+def test_the_way_of_wearing_may_not_change_during_the_start(run, monkeypatch, event):
+    begun = []
+    for name in ("_measure_arms", "_take_over"):
+        def noted(mode, *args, _name=name, _method=getattr(body_control.BodyControl, name)):
+            begun.append(_name)
+            return _method(mode, *args)
+
+        monkeypatch.setattr(body_control.BodyControl, name, noted)
+
     def script(s):
         yield from s.hold(0.3, wear="neck", body_tracked=False)
         yield from s.move(0.4, **OUT)
-        yield from s.press_a()
-        yield after - 0.2
+        s.op.right_a = True
+        while event not in begun and not s.robot.events(event):
+            yield FRAME_S
         assert not s.sent
-        yield from s.hold(2.0, wear="head", body_tracked=True)
+        yield from s.hold(2.0, wear="head", body_tracked=True, right_a=False)
 
     assert not run(script).sent
 
@@ -361,7 +518,7 @@ def test_no_elbow_no_steps_and_a_wrong_body_is_ignored(run):
     assert not any(np.any(sent.targets.base_velocity) for sent in s.sent)
 
 
-def test_the_head_keeps_its_gaze_while_the_torso_bows(run):
+def test_the_head_keeps_its_gaze_while_the_torso_bows_and_the_core_warns_of_nothing(run, caplog):
     def script(s):
         yield from put_on(s)
         yield from s.hold(2.2, **GRIPS)
@@ -370,6 +527,8 @@ def test_the_head_keeps_its_gaze_while_the_torso_bows(run):
         yield 1.0
 
     s = run(script)
+    assert not [record.message for record in caplog.records if record.name.startswith("rby1_xr_teleop")
+                and record.levelno >= logging.WARNING]
     np.testing.assert_allclose(np.rad2deg(s.sent[-1].targets.head), [0, -20], atol=2.0)
 
 

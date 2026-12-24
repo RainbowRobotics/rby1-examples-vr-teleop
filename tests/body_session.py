@@ -314,6 +314,7 @@ class ScriptedOperator(Operator):
     mount: tuple = (10.0, 40.0, 8.0)
     bow_deg: float = 0.0  # about the hips; the shoulders, hands and headset come along
     head_frozen: bool = False  # the browser goes on returning the last pose of the headset
+    origin: int = 1  # of the poses; the headset may reset it
 
     def trunk(self):
         return Rotation.from_matrix(self.body_rotation()) * Rotation.from_euler("y", self.bow_deg, degrees=True)
@@ -441,7 +442,7 @@ class BodySession:
             noise = 1e-5 * (self._frames % 2)
             self._last_head = webxr_values(frame.head.position + noise, frame.head.orientation) if frame.head else None
         return {"type": "frame", "time": self.clock.now * 1000, "tick": None, "hands": hands, "wear": self.op.wear,
-                "head": self._last_head,
+                "origin": self.op.origin, "head": self._last_head,
                 "body": self._webxr_body(frame.body)}
 
     def _webxr_body(self, body):

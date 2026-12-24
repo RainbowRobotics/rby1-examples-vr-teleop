@@ -7,7 +7,8 @@ Poses use Unity axes (x right, y up, z forward), rotations are [x, y, z, w].
 The bridge adds two optional keys: "paused": true when the operator cannot see the
 robot, and "tracked": false on a hand whose pose is only the last known one. With body
 tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS,
-and "wear": "neck" while the headset hangs around the neck instead of sitting on the face.
+and "wear": "neck" while the headset hangs around the neck instead of sitting on the face, then with "origin", a
+number that changes with the origin of the poses.
 
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
@@ -28,7 +29,7 @@ from typing import Optional
 
 import numpy as np
 
-from webxr_packet import BODY_JOINTS, parse_wear
+from webxr_packet import BODY_JOINTS, parse_origin, parse_wear
 
 STALE_AFTER_S = 0.2
 BUTTON_EXPIRES_AFTER_S = 0.3
@@ -63,6 +64,8 @@ class OperatorInput:
     measured_at: Optional[float] = None
     # How the operator wears the headset: "head" (on the face) or "neck" (hanging from the neck).
     wear: str = "head"
+    # Around the neck: another number means another origin of the poses.
+    origin: Optional[int] = None
 
 
 class PoseFilter:
@@ -115,6 +118,7 @@ class VRInput:
         self._measured_at = None
         self._wear = "head"
         self._wear_changed = False
+        self._origin = None
         self._last_packet = None
         self._paused = True
         # Controls that must be seen released before they count again.
@@ -153,7 +157,8 @@ class VRInput:
                 body=self._body,
                 tracked=self._tracked,
                 measured_at=self._measured_at,
-                wear=self._wear)
+                wear=self._wear,
+                origin=self._origin)
             self._wear_changed = False
             self._released.clear()
             self._start_pressed_at = None
@@ -241,6 +246,7 @@ class VRInput:
             head = _parse_pose(packet.get("head"))
             # A paused packet says nothing about the headset.
             wear = None if paused else parse_wear(packet)
+            origin = parse_origin(packet)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
             self._warn("packet", f"Ignoring an invalid packet: {error!r}")
             return
@@ -259,6 +265,7 @@ class VRInput:
                 self._update_state(hands, head, timestamp)
                 self._body = body
                 self._measured_at = timestamp
+                self._origin = origin
         if power_off and self.on_power_off is not None:
             # Not a daemon: main.py may exit on the stream error this causes, and the
             # request must still go out.

@@ -6,7 +6,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from body_session import FRAME_S, ScriptedOperator, webxr_values
-from body_input import (BODY_SETTLE_S, CORE_INDICES, BodyGuard, BodyPose, HeadsetGuard, body_pose, body_state,
+from body_input import (CORE_INDICES, TRACKING_SETTLE_S, BodyGuard, BodyPose, HeadsetGuard, body_pose, body_state,
                         controller_state, grip_pose, head_state)
 from vr_input import VRInput
 from webxr_packet import BODY_JOINTS, PacketConverter
@@ -82,7 +82,7 @@ class Watch:
 
 def test_a_body_counts_once_it_is_steady():
     watch = Watch()
-    assert not watch.see(BODY_SETTLE_S - 0.05) and watch.see(0.1) and not watch.losses
+    assert not watch.see(TRACKING_SETTLE_S - 0.05) and watch.see(0.1) and not watch.losses
 
 
 def test_a_short_gap_keeps_the_last_body():
@@ -148,6 +148,8 @@ def hanging(**fields):
     (lambda t: {"hang": (0.15, 0.0, -0.1 + min(0.35, 0.3 * t))}, True),  # onto the face
     (lambda t: {"hang": (0.15, 0.0, -0.1 + min(0.08, 0.3 * t))}, False),  # the operator on the toes
     (lambda t: {"hang": (0.15 + 0.06 * (t > 0.5), 0.0, -0.1)}, True),
+    (lambda t: {"hang": (0.15, 0.0, -0.1 - min(0.45, 0.5 * t))}, False),  # the operator crouches
+    (lambda t: {"hang": (0.15, 0.0, -0.1 - min(0.60, 0.5 * t))}, True),  # it is laid on a table
 ])
 def test_the_guard_knows_a_bow_from_a_headset_that_leaves_the_neck(motion, stops):
     guard, lost = HeadsetGuard(), False

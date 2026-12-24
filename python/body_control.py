@@ -80,10 +80,11 @@ def core_settings(args: argparse.Namespace, wear: str = "head") -> XrTeleopSetti
     trunk = dict(torso_engage="always", torso_source="none",  # step() decides in every tick whether the torso follows
                  shoulder_source="body", body_drive_enabled=can_drive_with_body(args))
     if wear == "neck":
-        # The shoulders are a guess here, so an arm length measured from them would be one too. HeldTorsoCore decides
-        # about the torso; "both_arms" only makes sure that it never follows without a grip.
-        trunk = dict(wear_mode="neck", torso_engage="both_arms", shoulder_source="headset", arm_length_source="config",
-                     body_drive_enabled=False)
+        # The shoulders are a guess here, so an arm length measured from them would be one too. HeldTorsoCore alone
+        # decides about the torso: torso_engage would only count if a newer core no longer asked it. The core follows
+        # the headset whatever torso_source is, and "none" only keeps it from warning about that.
+        trunk = dict(wear_mode="neck", torso_engage="both_arms", torso_source="none", shoulder_source="headset",
+                     arm_length_source="config", body_drive_enabled=False)
     return XrTeleopSettings(
         **trunk, use_torso="torso" not in args.disable, use_right_arm="right_arm" not in args.disable,
         use_left_arm="left_arm" not in args.disable, use_gripper=False, use_mobile_base=drives,
@@ -300,9 +301,8 @@ class BodyControl(ControlMode):
         while time.monotonic() < until:
             if not self.guard.usable:
                 return self.trunk.not_seen
-            frame = self._frame(next_operator())
-            self._step_core(frame, read_state())
-        problem = self.trunk.refuses_start(frame) or self._press_a(read_state, next_operator, NO_ARM_LENGTH)
+            self._step_core(self._frame(next_operator()), read_state())
+        problem = self._press_a(read_state, next_operator, NO_ARM_LENGTH)
         if problem is None:
             self.trunk.first_right_a_done()
         return problem
@@ -310,6 +310,7 @@ class BodyControl(ControlMode):
     def _take_over(self, read_state, next_operator) -> Optional[str]:
         """Starts the core again from where the ready pose has left the robot, with the arm length it knows."""
         moved_at = time.monotonic()
+        self.trunk.robot_has_moved()
         while self.trunk.not_ready() or read_state().received_at <= moved_at:
             if time.monotonic() > moved_at + TAKE_OVER_TIMEOUT_S:
                 return self.trunk.not_ready() or NO_START
@@ -322,7 +323,11 @@ class BodyControl(ControlMode):
         operator = next_operator()
         if not self.guard.usable:
             return self.trunk.not_seen  # the core would take the headset's direction for the operator's
-        self._step_core(self.trunk.at_right_a(self._frame(operator, start=True)), read_state())
+        frame = self._frame(operator, start=True)
+        problem = self.trunk.refuses_start(frame)  # this very frame: a controller may have been lost just now
+        if problem is not None:
+            return problem
+        self._step_core(self.trunk.at_right_a(frame), read_state())
         return None if self.core.started else refusal
 
     def _step_core(self, frame: XRFrame, state: RobotState) -> None:
@@ -495,8 +500,9 @@ class BodyControl(ControlMode):
             return TORSO_OUT_OF_REACH
         if self._drives:
             return BASE_FOLLOWS_STEPS
-        # Not before the first squeeze: that one moves nothing.
-        return ARM_WILL_MOVE if (self._gripped_since_start & set(self.arms)) - held else None
+        if (self._gripped_since_start & set(self.arms)) - held:  # not before the first squeeze: that one moves nothing
+            return self.trunk.misplaced() or ARM_WILL_MOVE
+        return None
 
     # A command ----------------------------------------------------------------------
 

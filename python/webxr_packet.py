@@ -8,7 +8,8 @@ A frame: {"type": "frame", "time": ms, "tick": [id, received at ms] or null,
           "axes": [...]}}}        pose = [x, y, z, qx, qy, qz, qw]
 With body tracking also "body": {joint: pose} of BODY_JOINTS, or null while the headset loses the
 body; without the key the browser gives none. "session" is then the WebXR session mode.
-"wear" is "neck" while the headset hangs around the operator's neck, otherwise "head".
+"wear" is "neck" while the headset hangs around the operator's neck, otherwise "head". With "neck", "origin" is a
+number for the origin of the poses: it changes when the headset resets it and with every VR session.
 """
 import math
 from collections import deque
@@ -67,6 +68,12 @@ def parse_body(body):
 def parse_wear(message):
     """How the headset is worn, in a frame or a packet: "neck", or "head" for everything else."""
     return "neck" if message.get("wear") == "neck" else "head"
+
+
+def parse_origin(message):
+    """Which origin the poses of a headset around the neck have, or None. Only a difference means something."""
+    origin = message.get("origin")
+    return origin if type(origin) is int and parse_wear(message) == "neck" else None
 
 
 def controller_pose(grip):
@@ -163,6 +170,8 @@ class PacketConverter:
             packet["body"] = dict(zip(BODY_JOINTS, (body * UNITY_FROM_WEBXR_POSE).round(5).tolist()))
         if parse_wear(frame) == "neck":
             packet["wear"] = "neck"
+            if parse_origin(frame) is not None:
+                packet["origin"] = parse_origin(frame)
         if "left" not in packet["hands"]:
             self._power_off.interrupt()
         return packet
