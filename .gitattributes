@@ -1,0 +1,4 @@
+# Compared by SHA-256 (python/rby1_xr_teleop.json), so Git must not convert their line endings.
+/python/rby1_xr_teleop/** -text
+/tests/xr_core/** -text
+/tests/snapshots/isaac_scenario_trace.json -text
