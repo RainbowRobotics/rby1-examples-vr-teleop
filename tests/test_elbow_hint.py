@@ -34,6 +34,12 @@ class Rig:
         self.bend = 0.2  # m, of the elbow from the line shoulder-wrist
         self.lift = 0.0  # rad, of the elbow outwards from its start below the arm
         self.engaged, self.near, self.visible = True, False, True
+        # Nothing in this model can collide, so a test says how the distance depends on the elbow.
+        self.near_what, self.hint.distances = lambda lifted: lifted, self
+
+    def of_arm(self, side, joint_positions):
+        assert side == self.hint.side
+        return self.near_what(self.lifted(joint_positions[self.arm.indices]))
 
     def place(self, joints):
         positions = np.zeros(len(self.names))
@@ -353,6 +359,53 @@ def test_near_collision_turns_the_elbow_out_slowly_and_does_not_swing_back(wrist
     rig.near = False
     assert rig.lifted(joints) - rig.lifted(rig.hold(0.2)) < np.radians(1.5)
     assert np.degrees(rig.lifted(rig.hold(5))) == pytest.approx(0, abs=0.2)  # the operator leads again
+
+
+@every_arm
+def test_near_collision_turns_the_elbow_only_where_that_helps(wrist, side):
+    for near_what, degrees in ((lambda lifted: -lifted, -5), (lambda lifted: 0.0, 0)):
+        rig = Rig(wrist, side)
+        rig.hold(0.2)
+        rig.near, rig.near_what = True, near_what
+        joints = rig.hold(0.25)
+        assert np.degrees(rig.lifted(joints)) == pytest.approx(degrees, abs=0.5)
+        rig.near, rig.lift = False, np.radians(20)
+        if degrees:  # the side it has left opens slowly, also for an operator who wants to go there
+            assert np.degrees(rig.lifted(rig.hold(0.5))) == pytest.approx(degrees + 2.5, abs=1)
+        assert np.degrees(rig.lifted(rig.hold(6))) == pytest.approx(20, abs=0.2)
+
+
+@pytest.mark.parametrize("stop", [{"engaged": False}, {"visible": False}], ids=["released", "no body"])
+def test_near_collision_moves_no_elbow_without_a_grip_and_a_body(stop):
+    rig = Rig()
+    joints = rig.hold(0.2)
+    rig.near = True
+    vars(rig).update(stop)
+    np.testing.assert_allclose(rig.hold(3.0), joints, atol=1e-6)
+
+
+@every_arm
+def test_the_range_behind_a_retreat_is_not_entered_across_180_degrees(wrist, side):
+    rig = Rig(wrist, side)
+    rig.hold(0.2)
+    hint, sign = rig.hint, np.sign(rig.hint.angle)
+    hint.angle, hint.inner_limit, hint.offset = sign * np.radians(118), np.radians(120), 0.0
+    rig.operator = lambda: (rig.shoulder, *across_180(rig, -sign * np.radians(160)), rig.outward)
+    wanted, _ = hint.wanted_angle(tuple(rig.operator()), DT)
+    assert np.degrees(wanted) * -sign == pytest.approx(120, abs=1)
+    held = rig.arm.joints(np.linalg.inv(rig.torso) @ rig.hand, hint.angle, hint.followed)
+    steps = []
+    hint.within_limits = lambda step, *_: steps.append(step) or (hint.angle, held)
+    hint.followed = held
+    hint.move_towards(wanted, SWIVEL_SPEED, np.linalg.inv(rig.torso) @ rig.hand, rig.measured, DT)
+    assert steps[0] * sign < 0, "over 0 degrees, outwards"
+
+
+def across_180(rig, angle):
+    """Elbow and wrist of an operator whose elbow is at this angle."""
+    axis = unit(rig.wrist - rig.shoulder)
+    zero, quarter = swivel_axes(axis, rig.outward)
+    return (rig.shoulder + rig.wrist) / 2 + 0.2 * (np.cos(angle) * zero + np.sin(angle) * quarter), rig.wrist
 
 
 def test_two_arms_are_fast_enough_for_60_hz():

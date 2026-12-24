@@ -24,7 +24,7 @@ CORE_JOINTS = {
     "right-arm-lower": BodyJointIndex.RIGHT_ELBOW, "right-hand-wrist": BodyJointIndex.RIGHT_WRIST,
 }
 CORE_INDICES = [int(CORE_JOINTS[name]) for name in BODY_JOINTS]
-CHEST = BODY_JOINTS.index("spine-upper")
+CHEST, NECK = BODY_JOINTS.index("spine-upper"), BODY_JOINTS.index("neck")
 # Shoulder, elbow and wrist as rows of a BodyPose.
 ARM_ROWS = {side: [BODY_JOINTS.index(f"{side}-{joint}") for joint in ("arm-upper", "arm-lower", "hand-wrist")]
             for side in SIDES}
@@ -51,6 +51,10 @@ class BodyPose:
     def arm(self, side: str) -> np.ndarray:
         """Rows: shoulder, elbow, wrist."""
         return self.positions[ARM_ROWS[side]]
+
+    @property
+    def neck(self) -> np.ndarray:
+        return self.positions[NECK]
 
     def outward(self, side: str) -> np.ndarray:
         """Unit vector from the chest to this side, along the line of the shoulders."""
@@ -126,6 +130,12 @@ def body_state(body: Optional[BodyPose], sides_without_shoulder=()) -> Optional[
     for side in sides_without_shoulder:
         valid[CORE_JOINTS[f"{side}-arm-upper"]] = False
     return BodyState(positions, orientations, valid)
+
+
+def body_yaw(body: BodyState) -> float:
+    """Where the line of the shoulders faces (rad, to the left), also where body_state() has declared one missing."""
+    left, right = (body.positions[CORE_JOINTS[f"{side}-arm-upper"]] for side in ("left", "right"))
+    return math.atan2(right[0] - left[0], left[1] - right[1])
 
 
 # Whether the body can be trusted ------------------------------------------------

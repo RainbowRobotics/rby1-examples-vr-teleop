@@ -10,16 +10,16 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from body_command import (HEAD_SPEED, TORSO_ACCELERATION, TORSO_SPEED, TORSO_TURN_SPEED, TORSO_X_MAX_BASE_MOVING,
-                          TORSO_X_RANGE, TORSO_Y_RANGE, TORSO_Z_RANGE, TargetLimiter, lean_and_yaw)
+from body_command import (HAND_SPEED, HAND_TURN_SPEED, HEAD_SPEED, TORSO_ACCELERATION, TORSO_SPEED, TORSO_TURN_SPEED,
+                          TORSO_X_MAX_BASE_MOVING, TORSO_X_RANGE, TORSO_Y_RANGE, TORSO_Z_RANGE, SelfDistance, arm_side,
+                          lean_and_yaw)
 from body_session import GRIPS, LINKS, NO_GRIPS, SIDES, BodySession, body_control
-from elbow_hint import SWIVEL_SPEED, ArmGeometry
+from elbow_hint import SWIVEL_SPEED, ArmGeometry, ElbowHint
 from fake_robot import RIGHT_ARM, TORSO
 from robot_models import RobotModel
 from settings import Settings
 
 PERIOD_S = 1 / 30
-HAND_SPEED = 1.0  # m/s, of the core
 VERSIONS = {"a": "1.2", "m": "1.3"}
 HAND_FORWARD = (0.35, 0.0, -0.25)
 ALL = {"right", "left", "torso"}
@@ -89,8 +89,14 @@ def assert_safe(s, model):
 
     names, reach = model.joint_names, s.mode.robot.reach
     assert all(np.linalg.norm(sent.pose(side)[:3, 3] - sent.measured[f"link_{side}_arm_0"][:3, 3]) <= reach + 0.03
-               for sent in s.sent for side in SIDES if side in sent.following)
+               for sent in s.sent for side in SIDES)
     for side in SIDES:
+        for a, b in zip(s.sent, s.sent[1:]):
+            # With a reset the robot goes on from where it is. A hand on the chest moves as fast as the torso.
+            if side in a.following & b.following - b.targets.reset_reference and b.time - a.time < 0.2:
+                shift, turn = distance(a.pose(side), b.pose(side))
+                assert shift <= HAND_SPEED * (b.time - a.time) * 1.05 + 1e-3, side
+                assert np.deg2rad(turn) <= HAND_TURN_SPEED * (b.time - a.time) * 1.05 + 1e-3, side
         columns = [names.index(f"{side}_arm_{i}") for i in range(7)]
         for sent in s.sent:
             elbow = getattr(sent.targets, f"{side}_elbow")
@@ -147,10 +153,14 @@ def test_a_later_squeeze_takes_the_arm_to_the_hand_within_the_speed_limit(run, m
     assert s.moved("left", "squeeze")[0] < 2e-3
 
 
-def test_fast_hands_stay_within_the_speed_limit(run, model):
+@pytest.mark.parametrize("held_s", [1.5, 2.5], ids=["in the ramp", "later"])
+def test_fast_hands_stay_within_the_speed_limit(run, model, held_s):
+    """The core has a ramp of 2 s after a squeeze and no speed limit in it."""
     def script(s):
         yield from s.start()
         yield from s.hold(2.5, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.hold(held_s, **GRIPS)
         s.mark("fast")
         for _ in range(3):
             yield from s.move(0.15, right_hand=(0.55, 0.0, 0.0), left_hand=(0.2, 0.1, -0.4))
@@ -272,6 +282,25 @@ def test_the_torso_draws_back_when_the_base_moves(run, model):
     assert s.robot.odometry[0, 2] > 0.4
 
 
+def test_a_held_hand_stays_within_reach_when_the_torso_draws_back(run, model):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from s.move(1.0, lean=(0.35, 0.0), left_hand=(0.6, 0.0, -0.05), right_hand=(0.3, 0.0, -0.2))
+        yield 2.0
+        yield from s.hold(0.3, left_squeeze=0.0)
+        s.mark("drive")
+        yield from s.hold(2.0, right_stick=(0.0, 1.0))
+        yield from s.hold(0.7, right_stick=(0.0, 0.0), **NO_GRIPS)
+        s.mark("y")
+        yield from s.hold(1.0, left_y=True)  # now on the chest, from the place that it has been drawn to
+
+    s = run(model, script)
+    assert s.moved("left", "drive", "y")[0] > 0.02 and s.moved("left", "y")[0] < 2e-3
+    elbow = s.robot.q[model.joint_names.index("left_arm_3")]
+    assert elbow < Settings.stretched_elbow + 0.02
+
+
 def test_the_base_follows_the_steps_while_the_arms_work(run, model_m):
     def script(s):
         yield from s.start()
@@ -333,6 +362,63 @@ def test_a_loss_during_motion_brings_everything_to_rest(run, model, fault):
     assert max(motion.values()) < 0.5, motion
 
 
+def close_hands(s, inwards=0.14):
+    """Both hands to the chest until an arm is close to something."""
+    yield from s.move(1.5, right_hand=(0.25, inwards, -0.30), left_hand=(0.25, -inwards, -0.30))
+    for _ in range(400):
+        if s.mode.limiter.near_links():
+            break
+        yield from s.move(1 / 72, right_hand=np.add(s.op.right_hand, (-0.001, 0.0005, 0.0)),
+                          left_hand=np.add(s.op.left_hand, (-0.001, -0.0005, 0.0)))
+    else:
+        raise AssertionError("no arm came close")
+
+
+@pytest.mark.parametrize("fault", [NO_GRIPS, {"body_tracked": False}], ids=["released", "body lost"])
+def test_nothing_moves_without_a_grip_or_a_body_also_when_an_arm_is_close(run, model, fault):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from close_hands(s)
+        yield from s.hold(2.0, **fault)  # an arm goes on for a second without a body
+        s.mark("rest")
+        yield 5.0
+
+    s = run(model, script)
+    assert not s.followed("rest") and s.mode.limiter.near_links()
+    motion = joint_motion(s, "rest")
+    assert max(motion.values()) < 0.5, motion
+
+
+def test_a_robot_that_reports_nothing_holds_everything_until_a_new_squeeze(run, model):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, right_stick=(0.0, 0.5), **GRIPS)
+        s.robot.publishes = False
+        yield 0.25
+        s.mark("old")
+        yield 0.5
+        s.mark("braked")
+        yield from s.move(0.5, right_hand=(0.45, 0.0, 0.0), left_hand=(0.45, 0.0, 0.0), lean=(0.2, 0.0))
+        s.mark("back")
+        s.robot.publishes = True
+        yield 1.0
+        s.mark("open")
+        yield from s.hold(0.1, right_stick=(0.0, 0.0), **NO_GRIPS)
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("stick")
+        yield from s.hold(0.5, right_stick=(0.0, 0.5))
+
+    for options in ({}, {"base_speed": 0.0}):
+        s = run(model, script, **options)
+        assert not s.followed("old", "open") and s.followed("open") == ALL
+        assert not np.any([sent.targets.base_velocity for sent in s.between("old", "stick")])
+        assert np.any([sent.targets.base_velocity for sent in s.between("stick")]) == (not options)
+        for part in ALL:
+            assert s.moved(part, "braked", "open")[0] < 1e-3, part
+        assert s.note_at("back") == body_control.STATE_IS_OLD and s.note_at("open") == body_control.SQUEEZE_AGAIN
+
+
 def test_b_during_the_ready_pose_leaves_nothing_moving(run, model):
     def script(s):
         s.robot.ready_s = 1.0
@@ -361,26 +447,79 @@ def test_a_part_that_the_robot_gave_up_stops_all(run, model):
     assert s.robot.events("stream.cancel")
 
 
-def test_the_torso_stops_when_an_arm_is_close(run):
-    """Only the torso stops. The hands go on to where the operator's are relative to the shoulders."""
-    model = RobotModel("a")
+def turn_fast(s):
+    yield from s.move(0.5, body_deg=40.0)
 
+
+def turn_far(s):
+    yield from s.move(2.0, body_deg=90.0)
+
+
+def lean_over_the_hands(s):  # which stay where they are
+    yield from s.move(1.5, lean=(0.22, 0.0), right_hand=np.add(s.op.right_hand, (-0.22, 0.0, 0.0)),
+                      left_hand=np.add(s.op.left_hand, (-0.22, 0.0, 0.0)))
+
+
+def arm_to_torso(s, model, first):
+    """The smallest distance since a mark (m)."""
+    distances = SelfDistance(model.dynamics, model.joint_names)
+    return min(pair.distance for t, q in s.robot.joint_history[::3] if t > s.marks[first]
+               for pair in distances.nearest(q) if None in map(arm_side, pair.links))
+
+
+@pytest.mark.parametrize("motion", [turn_fast, turn_far, lean_over_the_hands])
+def test_the_arms_stay_away_from_the_torso(run, model, motion):
+    """The hands are measured from the shoulders, so they come closer whenever the torso cannot keep up."""
     def script(s):
         yield from s.start()
         yield from s.hold(2.5, **GRIPS)
-        yield from s.move(1.5, right_hand=(0.25, 0.1, -0.30), left_hand=(0.25, -0.1, -0.30))
+        yield from s.move(1.0, right_hand=np.add(s.op.right_hand, (-0.02, 0.06, 0.0)))
         yield 1.0
-        s.mark("lean")  # with the hands where they are
-        yield from s.move(1.5, lean=(0.25, 0.0), right_hand=(0.0, 0.1, -0.30), left_hand=(0.0, -0.1, -0.30))
-        yield 1.5
+        s.mark("motion")
+        yield from motion(s)
+        yield 2.5
+        s.mark("end")
 
     s = run(model, script)
-    limiter = TargetLimiter(model.dynamics, model.joint_names, "a", np.deg2rad(25))
-    close_at = next(t for t, q in s.robot.joint_history if t > s.marks["lean"] and limiter.near_collision(q))
-    before = [sent for sent in s.sent if sent.time <= close_at][-1].targets.torso[0, 3]
-    after = max(sent.targets.torso[0, 3] for sent in s.sent if sent.time > close_at)
-    assert after < before + 0.005 and after < TORSO_X_RANGE["a"][1] - 0.01
+    assert 0.035 < arm_to_torso(s, model, "motion") < 0.06
+    yaw = np.rad2deg(lean_and_yaw(s.sent[-1].targets.torso[:3, :3])[2])
+    assert yaw == pytest.approx({turn_fast: 40, turn_far: 45, lean_over_the_hands: 0}[motion], abs=1)
     assert body_control.ARM_IS_CLOSE in [status.get("note") for _, status in s.statuses]
+    assert (s.note_at("end") == body_control.ARM_IS_CLOSE) == (motion is not turn_fast)
+
+
+def test_only_the_arm_that_is_close_turns_its_elbow(run, model):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("still")
+        yield from s.move(2.5, right_hand=np.add(s.op.right_hand, (-0.12, 0.18, 0.0)))
+        yield 4.0
+
+    s = run(model, script, disable={"torso"})
+    assert "right" in s.mode.limiter.near_arms()
+    motion = joint_motion(s, "still")
+    left = {name: degrees for name, degrees in motion.items() if name.startswith("left")}
+    # With the wrist of version 1.3 the right hand may reach the left arm, which then gives way a little.
+    assert max(left.values()) < (0.5 if model.name == "a" else 6.0), left
+
+
+def test_a_retreat_never_takes_the_arms_closer_to_each_other(run, model_m, monkeypatch):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        yield from s.move(1.5, right_hand=(0.35, 0.10, -0.25), left_hand=(0.35, -0.10, -0.25))
+        yield 4.0
+
+    def distances(s):
+        measure = SelfDistance(model_m.dynamics, model_m.joint_names)
+        return np.array([measure.of_arm("right", q) for _, q in s.robot.joint_history[::10]])
+
+    retreating = distances(run(model_m, script, disable={"torso"}))
+    monkeypatch.setattr(ElbowHint, "retreat", lambda self, *_: (self.angle, 0.0))
+    holding = distances(run(model_m, script, disable={"torso"}))
+    assert holding.min() < 0.05, "the arms never came close"
+    assert (retreating >= holding - 2e-3).all()
 
 
 def test_a_wild_operator_never_breaks_a_limit(run, model):
@@ -399,7 +538,8 @@ def test_a_wild_operator_never_breaks_a_limit(run, model):
             yield from s.move(
                 rng.uniform(0.1, 0.6), right_hand=rng.uniform((-0.1, -0.4, -0.5), (0.5, 0.2, 0.4)),
                 left_hand=rng.uniform((-0.1, -0.2, -0.5), (0.5, 0.4, 0.4)), lean=rng.uniform(-0.3, 0.3, 2),
-                chest_pitch_deg=rng.uniform(-30, 70), neck_deg=rng.uniform(-90, 90), body_deg=rng.uniform(-60, 60),
+                chest_pitch_deg=rng.uniform(-30, 70), neck_deg=rng.uniform(-90, 90),
+                body_deg=rng.uniform(-60, 60) * (rng.random() < 0.3),
                 elbow_lift_deg=rng.uniform(-30, 90), xy=rng.uniform(-0.3, 0.3, 2))
 
     s = run(model, script)

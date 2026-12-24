@@ -8,11 +8,13 @@ import math
 
 import numpy as np
 
-from body_command import POSTURE
+from body_command import POSTURE, SelfDistance
 
 SWIVEL_SPEED = np.deg2rad(60)  # rad/s
-RETREAT_SPEED = np.deg2rad(20)  # rad/s, outwards when parts of the robot come close
-RETREAT_FADE_SPEED = np.deg2rad(5)  # rad/s, how fast the operator gets the inner range back after that
+RETREAT_SPEED = np.deg2rad(20)  # rad/s, when the arm is close to another part of the robot
+# A retreat has to pay: turning the elbow by RETREAT_PROBE must take the arm this much farther from what it is close to.
+RETREAT_PROBE, RETREAT_GAIN_M = np.deg2rad(2), 0.001
+RETREAT_FADE_SPEED = np.deg2rad(5)  # rad/s, how fast the operator gets the range behind it back
 SMOOTHING_S = 0.1  # tracked elbows are noisy
 LIMIT_MARGIN = np.deg2rad(5)  # the robot itself starts to push the joints back here
 # The distance of the operator's elbow from the line shoulder-wrist. A straight arm has no elbow direction.
@@ -186,6 +188,7 @@ class ElbowHint:
 
     def __init__(self, dyn_robot, joint_names: list, side: str):
         self.arm = ArmGeometry(dyn_robot, joint_names, side)
+        self.side, self.distances = side, SelfDistance(dyn_robot, list(joint_names))
         self.reset()
 
     def reset(self) -> None:
@@ -196,7 +199,8 @@ class ElbowHint:
         self.fading = 0.0  # 1: only the fixed posture is left
         self.offset = None  # robot angle - operator angle
         self.elbow_direction = None
-        self.inner_limit = math.pi  # how far the angle may be from outwards
+        # How far the angle may be from outwards, and how far it has to be: a retreat closes one side for a while.
+        self.inner_limit, self.outer_limit = math.pi, 0.0
         self.waits_for_squeeze = False
         self.missing_s = 0.0
 
@@ -209,7 +213,8 @@ class ElbowHint:
         """Seven joint targets for the nullspace of this hand target, or None to keep the fixed posture.
 
         The four body vectors are in robot axes. `chest_outward` points from the chest to this arm's side. None or
-        a non-finite value means that the body is lost. The poses are base -> link_*_arm_6 and base -> link_torso_5.
+        a non-finite value means that the body is lost. `near_collision` is about this arm.
+        The poses are base -> link_*_arm_6 and base -> link_torso_5.
         """
         dt = max(dt, 1e-3)  # speeds are divided by it
         body = self.visible_body((shoulder, elbow, wrist, chest_outward), engaged, dt)
@@ -222,7 +227,10 @@ class ElbowHint:
             self.keep_direction(hand)
             wanted, speed = self.angle, 0.0
         else:
-            wanted, speed = self.wanted_angle(body, near_collision, dt)
+            if near_collision:
+                wanted, speed = self.retreat(hand, joint_positions) if body else (self.angle, 0.0)
+            else:
+                wanted, speed = self.wanted_angle(body, dt)
         self.move_towards(wanted, speed, hand, measured, dt)
         # A hand that the arm cannot take has no joints within the limits. The robot must not be asked to pass them.
         return np.clip(self.joints, self.arm.lower, self.arm.upper)
@@ -254,20 +262,46 @@ class ElbowHint:
             zero, quarter = swivel_axes(unit(hand[:3, 3] - self.arm.shoulder), self.arm.outward)
             self.angle = math.atan2(self.elbow_direction @ quarter, self.elbow_direction @ zero)
 
-    def wanted_angle(self, body: tuple | None, near_collision: bool, dt: float) -> tuple:
-        """The angle to go to, and the speed for it."""
-        if near_collision:
-            self.inner_limit = abs(self.angle)
+    def retreat(self, hand: np.ndarray, joint_positions: np.ndarray) -> tuple:
+        """The angle to go to, and the speed for it, when this arm is close to something.
+
+        Outwards leads away from the torso. With the wrist of version 1.3 it leads one hand into the other, so the
+        distance decides. Where the hand itself is close no elbow helps, and it stays.
+        """
+        def distance(angle: float) -> float:
+            joints = self.arm.joints(hand, angle, self.followed)
+            if joints is None:
+                return -math.inf
+            positions = np.array(joint_positions, dtype=float)
+            positions[self.arm.indices] = joints
+            return self.distances.of_arm(self.side, positions)
+
+        size, side, enough = abs(self.angle), math.copysign(1.0, self.angle), distance(self.angle) + RETREAT_GAIN_M
+        outwards = distance(side * (size - RETREAT_PROBE)) if size > RETREAT_PROBE else -math.inf
+        inwards = distance(side * (size + RETREAT_PROBE)) if size < math.pi - RETREAT_PROBE else -math.inf
+        if max(outwards, inwards) <= enough:
+            return self.angle, 0.0
+        if outwards >= inwards:
+            self.inner_limit, self.outer_limit = size, min(size, self.outer_limit)
             return 0.0, RETREAT_SPEED
-        # The inner range comes back slowly, or the elbow would swing between the operator's angle and the retreat.
+        self.inner_limit, self.outer_limit = max(size, self.inner_limit), size
+        return side * math.pi, RETREAT_SPEED
+
+    def wanted_angle(self, body: tuple | None, dt: float) -> tuple:
+        """The operator's angle in the range that is open, and the speed for it."""
+        # The range comes back slowly, or the elbow would swing between the operator's angle and the retreat.
         self.inner_limit = min(math.pi, self.inner_limit + RETREAT_FADE_SPEED * dt)
+        self.outer_limit = max(0.0, self.outer_limit - RETREAT_FADE_SPEED * dt)
         operator_angle, confidence = self.operator_elbow(body) if body else (0.0, 0.0)
         if self.offset is None and confidence == 1.0:
             self.offset = wrapped(self.angle - operator_angle)
         if self.offset is None or not confidence:
             return self.angle, 0.0
         wanted = wrapped(operator_angle + self.offset)
-        return min(self.inner_limit, max(-self.inner_limit, wanted)), SWIVEL_SPEED * confidence
+        size = min(self.inner_limit, max(self.outer_limit, abs(wanted)))
+        if self.outer_limit and wanted * self.angle < 0:  # the way there leads through the closed range
+            return math.copysign(self.outer_limit, self.angle), SWIVEL_SPEED * confidence
+        return math.copysign(size, wanted), SWIVEL_SPEED * confidence
 
     @staticmethod
     def operator_elbow(body: tuple) -> tuple:
@@ -293,7 +327,10 @@ class ElbowHint:
             self.angle = wrapped(self.angle + self.fading * wrapped(self.arm.swivel(measured) - self.angle))
             held = self.arm.joints(hand, self.angle, measured)
         longest_step = speed * (1 - self.fading) * self.arm.wrist_freedom(held) * dt
-        step = wrapped(wanted - self.angle) * (1 - math.exp(-dt / SMOOTHING_S))
+        way = wanted - self.angle
+        if self.inner_limit == math.pi:  # otherwise the short way could lead across 180 degrees, which is closed
+            way = wrapped(way)
+        step = way * (1 - math.exp(-dt / SMOOTHING_S))
         self.angle, self.followed = self.within_limits(min(longest_step, max(-longest_step, step)), held, hand, dt)
         self.elbow_direction = self.arm.elbow_and_wrist(self.followed)[0] - self.arm.shoulder
         target = self.followed + self.fading * (self.arm.fixed_posture - self.followed)

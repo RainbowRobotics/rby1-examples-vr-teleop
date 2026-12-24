@@ -290,6 +290,7 @@ def body_bridge(chromium, iwer, tmp_path):
 
 def test_body_is_sent_and_its_loss_is_shown(body_bridge):
     server, headset = body_bridge()
+    assert headset.page.locator("#body-controls").is_visible() and headset.page.locator("#grip-controls").is_hidden()
     robot = RobotSide(server.handshake_port)
 
     def packets():

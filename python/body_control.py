@@ -15,12 +15,13 @@ from typing import Optional
 import numpy as np
 
 from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
-from body_input import SIDES, BodyGuard, body_pose, body_state, controller_state, head_state
+from body_input import SIDES, BodyGuard, body_pose, body_state, body_yaw, controller_state, head_state
 from command_feedback import finished_parts
 from control_mode import ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
-from grip_control import T_conv, pose_to_se3
+from grip_control import T_conv, heading, pose_to_se3
 from rby1_xr_teleop.core import XrTeleopCore
+from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.state import RobotState as CoreState
@@ -34,6 +35,10 @@ TAKE_OVER_TIMEOUT_S = 2.0  # for a fresh state and a visible body after the read
 ARM_GRACE_S = 1.0  # how long an arm goes on without the shoulder it is measured from
 MAX_STATE_AGE_S = 0.2
 MAX_COMMAND_STEP_S = 0.1  # a late command must not make up for the time it missed
+# The core turns the operator's motion the way it was at right A. From a body that has turned since, a bow would tilt
+# the robot sideways and a hand in front would go to its side. Reaching out with one arm turns the shoulders too.
+MAX_HEADING_AT_SQUEEZE = math.radians(30)
+MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
 WARNING_PERIOD_S = 1.0
 BASE_BRAKES_S = 0.5  # the robot limits the acceleration, so the base moves on after the last velocity
@@ -47,9 +52,13 @@ NO_START = "The robot did not start following. " + STRETCH_ARMS
 SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 BODY_LOST = "Body lost. Release the grips, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
-STATE_IS_OLD = "No new data from the robot. The base stops"
-ARM_IS_CLOSE = "An arm is close to the robot's body. The torso does not come closer"
+STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again"
+TURN_LEFT = "Turn left until you face the way the robot's chest does, then squeeze again"
+TURN_RIGHT = "Turn right until you face the way the robot's chest does, then squeeze again"
+ARM_IS_CLOSE = "An arm is close to the robot's body and comes no closer"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
+BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
+ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
 
 # Links of the dynamics state, by their index.
 LINKS = ["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6", "link_right_arm_0", "link_left_arm_0"]
@@ -132,7 +141,8 @@ class BodyControl(ControlMode):
         self.args, self.vr_state = args, vr_state
         self.robot = RobotKinematics(dyn_robot, joint_names)
         self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch))
-        self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names)
+        self.period_s = self.tick_s * self.send_every  # between two commands
+        self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names, self.period_s)
         self.core = XrTeleopCore(core_settings(args), RobotInfo(version=arm_version(robot_version),
                                                                 holonomic=args.rby1_model.lower() != "a"))
         self.arms = [side for side in SIDES if f"{side}_arm" not in args.disable]
@@ -143,7 +153,11 @@ class BodyControl(ControlMode):
         self._base_moved_at = -math.inf
         self.guard = BodyGuard()
 
+        self._neck_to_head: Optional[np.ndarray] = None  # when the base began to follow the steps
+        self._drives = False
+
         self._new_stream = False
+        self._state_is_old = False
         self._core_state: Optional[CoreState] = None
         self._target = None  # the core's TeleopCommand of the last step
         # What follows the operator now, out of "right", "left" and "torso".
@@ -157,9 +171,9 @@ class BodyControl(ControlMode):
         self._sticks_blocked = False
         self._resets = set()  # collected until the next command, because the core runs faster than the commands
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
+        self._held = {}  # "right"/"left" -> (reference, pose) of a hand that does not follow, before the reach limit
         self._commanded_at = None
         self._out_of_reach: Optional[str] = None
-        self._near_collision = False
         self._reach_checked_at = -math.inf
         self._stop_reason: Optional[str] = None
         self._warned_at = {}
@@ -299,6 +313,7 @@ class BodyControl(ControlMode):
         self._locked = {"right", "left", "torso"}  # a grip that is held now was not meant for what comes next
         self.guard.forget_size()
         self._base_velocity = np.zeros(3)
+        self._neck_to_head, self._drives = None, False
         self.core.settings.torso_source = "none"
         self._publish_following()
 
@@ -316,21 +331,25 @@ class BodyControl(ControlMode):
         self._stop_following()
         self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
+        self._held = {side: self._sent[side] for side in SIDES}
+        self.vr_state.base_start_pose = self._sent["torso"]
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
-        self._near_collision = False
         self.limiter.reset(self._sent["torso"], self._sent["head"])
 
     # A tick -------------------------------------------------------------------------
 
     def step(self, operator: OperatorInput, state: RobotState) -> None:
         now = time.monotonic()
-        self._core_state = self._measured(state, now)
+        self._core_state = self._measured(state)
         if self._new_stream or not self._sent:
             self._new_stream = False
             self._begin_stream()
+        self._state_is_old = now - state.received_at > MAX_STATE_AGE_S
+        if self._state_is_old:
+            self._state_lost()
         grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
-        drive = self.body_drive and bool(self._button(operator, "left", "thumbstickButton"))
+        self._drives = drive = self._base_may_follow_steps(operator)
         torso = self._torso_may_follow(operator, grips) and not drive
         self.core.settings.torso_source = "body" if torso else "none"
         self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
@@ -343,22 +362,51 @@ class BodyControl(ControlMode):
         self._publish(operator)
         self.note = self._explain(operator)
 
-    def _measured(self, state: RobotState, now: Optional[float] = None) -> CoreState:
-        """With `now`, a state that is too old has no odometry: the base must not follow an old position."""
+    def _measured(self, state: RobotState) -> CoreState:
         self.robot.update(state.joint_positions)
-        fresh = now is None or now - state.received_at <= MAX_STATE_AGE_S
         odometry = np.array(state.odometry, dtype=float)
-        usable = fresh and odometry.shape == (3, 3) and np.isfinite(odometry).all()
+        usable = odometry.shape == (3, 3) and np.isfinite(odometry).all()
         return CoreState(torso=self.robot.pose(TORSO), right_ee=self.robot.pose(HAND["right"]),
                          left_ee=self.robot.pose(HAND["left"]), head_q=self.robot.head,
                          odometry=odometry if usable else None)
+
+    def _state_lost(self) -> None:
+        """The shoulders, the torso and every distance come from the measured joints, so nothing may go on."""
+        self._warn("state", STATE_IS_OLD)
+        self._locked |= {"right", "left", "torso"}
+        self._sticks_blocked = True
+
+    def _base_may_follow_steps(self, operator: OperatorInput) -> bool:
+        """The steps are read from the headset, so its position is only good while it stays on the operator's neck."""
+        if not (self.body_drive and self._button(operator, "left", "thumbstickButton")):
+            self._neck_to_head = None
+            return False
+        head = head_state(operator.state.get("head"))
+        if head is None or not self.guard.usable:
+            return True  # the core ends the drive until a new click
+        neck_to_head = head.position - self.guard.body.neck
+        if self._neck_to_head is None:
+            self._neck_to_head = neck_to_head
+        elif not np.linalg.norm(neck_to_head - self._neck_to_head) <= MAX_HEAD_SHIFT_M:
+            self._warn("head", "The headset jumped. Release the left stick and click it again to move the base.")
+            self._neck_to_head = np.full(3, np.nan)  # until the stick is released
+            return False
+        return True
+
+    def _heading(self) -> float:
+        """How far the operator's shoulders are turned against the robot's chest since right A (rad), to the left."""
+        body = self.core.last_frame.body  # turned the way right A has set it
+        return math.nan if body is None else wrap_pi(body_yaw(body) - heading(self.robot.pose(TORSO)[:3, :3]))
+
+    def _may_start(self) -> bool:
+        return self.guard.usable and abs(self._heading()) <= MAX_HEADING_AT_SQUEEZE
 
     def _grip_counts(self, operator: OperatorInput, side: str, now: float) -> bool:
         if side in self._opened or side in self._locked or self._button(operator, side, "grip") <= GRIP_PRESSED:
             return False
         if side not in self.arms:
             return True  # still the dead-man switch of the head and the base
-        may_go_on = self.guard.usable if side not in self._following else now <= self._arm_deadline.get(side, math.inf)
+        may_go_on = now <= self._arm_deadline.get(side, math.inf) if side in self._following else self._may_start()
         if not may_go_on:
             self._locked.add(side)
         return may_go_on
@@ -368,9 +416,10 @@ class BodyControl(ControlMode):
         wanted = both_grips or (self._y_pressed(operator) and self._gripped_since_start.issuperset(self.arms))
         if not wanted or "torso" in self._opened | self._locked:
             return False
-        if not self.guard.usable:
+        may_go_on = self.guard.usable if "torso" in self._following else self._may_start()
+        if not may_go_on:
             self._locked.add("torso")
-        return self.guard.usable
+        return may_go_on
 
     def _note_following(self, grips: set) -> None:
         following = {part for part in (*self.arms, "torso") if self.core.arm_engaged(part)}
@@ -397,36 +446,42 @@ class BodyControl(ControlMode):
 
     def _explain(self, operator: OperatorInput) -> Optional[str]:
         """The most important thing the operator should know, or None."""
+        if self._state_is_old:
+            return STATE_IS_OLD
         held = {side for side in self.arms if self._button(operator, side, "grip") > GRIP_PRESSED}
         y_pressed = self._y_pressed(operator)
         if self._arm_deadline or not self.guard.usable and (held or y_pressed):
             return BODY_LOST
         if held & self._locked or "torso" in self._locked and y_pressed:
+            if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE:
+                return TURN_RIGHT if self._heading() > 0 else TURN_LEFT
             return SQUEEZE_AGAIN
         if y_pressed and not self._gripped_since_start.issuperset(self.arms):
             return GRIPS_BEFORE_Y
-        if self._core_state.odometry is None and self.args.base_speed > 0:
-            self._warn("state", STATE_IS_OLD)
-            return STATE_IS_OLD
-        if self._near_collision and "torso" in self._following:
+        if self.limiter.torso_stopped and "torso" in self._following or self.limiter.stopped_hands & self._following:
             return ARM_IS_CLOSE
-        return TORSO_OUT_OF_REACH if self._out_of_reach else None
+        if self._out_of_reach:
+            return TORSO_OUT_OF_REACH
+        if self._drives:
+            return BASE_FOLLOWS_STEPS
+        # Not before the first squeeze: that one moves nothing.
+        return ARM_WILL_MOVE if (self._gripped_since_start & set(self.arms)) - held else None
 
     # A command ----------------------------------------------------------------------
 
     def command(self):
         """Uses up the reference resets, so each call has to be sent."""
         now = time.monotonic()
-        period = self.tick_s * self.send_every
-        dt = period if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
+        dt = self.period_s if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
         self._commanded_at = now
-        self._near_collision = self.limiter.near_collision(self.robot.joint_positions)  # for limit_torso_pose() too
+        self.limiter.near_collision(self.robot.joint_positions)  # first: every limit below uses the distances
         for side in SIDES:
-            self._sent[side] = self._hand_to_send(side)
+            self._sent[side] = self._hand_to_send(side, dt)
         self._sent["torso"] = self._torso_to_send(now, dt)
         self._sent["head"] = self.limiter.limit_head(self._target.head, dt)
+        near_arms = self.limiter.near_arms()
         elbows = {side: elbow.update(*self._operator_arm(side), self._hand_in_base(side), self.robot.pose(TORSO),
-                                     self.robot.joint_positions, side in self._following, self._near_collision, dt)
+                                     self.robot.joint_positions, side in self._following, side in near_arms, dt)
                   for side, elbow in self.elbows.items()}
         targets = BodyTargets(
             torso=self._sent["torso"], head=None if self.args.no_head else self._sent["head"],
@@ -440,27 +495,36 @@ class BodyControl(ControlMode):
     def _torso_to_send(self, now: float, dt: float) -> np.ndarray:
         """Also asks for a torso that holds: it has to brake, and to draw back when the base moves."""
         target = self._target.torso if "torso" in self._following else None
+        on_chest = frozenset(side for side in SIDES if self._sent[side][0] != "base")
+        pose = self.limiter.limit_torso_pose(
+            target, dt, base_moving=now - self._base_moved_at < BASE_BRAKES_S, hands_on_chest=on_chest,
+            hands_following=frozenset(self._following & set(SIDES)))
         if target is not None and now - self._reach_checked_at >= REACHABILITY_CHECK_S:
             self._reach_checked_at = now
-            self._out_of_reach = self.limiter.unreachable(target)
+            goal = self.limiter.torso_goal  # what the ranges leave of the target is what the robot is asked for
+            self._out_of_reach = self.limiter.unreachable(goal)
             if self._out_of_reach:
-                x, y, z = target[:3, 3]
-                self._warn("reach", f"{TORSO_OUT_OF_REACH} ({self._out_of_reach}): x {x:.2f}, y {y:.2f}, z {z:.2f} m, "
-                                    f"pitch {pitch_deg(target):.0f} deg")
-        on_chest = frozenset(side for side in SIDES if self._sent[side][0] != "base")
-        return self.limiter.limit_torso_pose(target, dt, base_moving=now - self._base_moved_at < BASE_BRAKES_S,
-                                             hands_on_chest=on_chest)
+                self._warn("reach", f"{TORSO_OUT_OF_REACH} ({self._out_of_reach}): {describe_pose(goal)}, "
+                                    f"operator {describe_pose(target)}")
+        return pose
 
-    def _hand_to_send(self, side: str) -> tuple:
+    def _hand_to_send(self, side: str, dt: float) -> tuple:
         """(reference, pose). A hand that does not follow travels with a torso that does."""
+        torso, shoulder = self.robot.pose(TORSO), self.robot.pose(SHOULDER[side])[:3, 3]
         if side in self._following:
+            if side in self._resets:  # it has begun since the last command
+                self.limiter.start_hand(side, self.robot.pose(HAND[side]), torso)
             target = self._target.right_ee if side == "right" else self._target.left_ee
-            return "base", self.limiter.limit_hand(target, self.robot.pose(SHOULDER[side])[:3, 3], self.robot.reach)
-        reference, pose = self._sent[side]
+            self._held[side] = "base", self.limiter.follow_hand(side, target, torso, shoulder, self.robot.reach, dt)
+            return self._held[side]
+        reference, pose = self._held[side]
         if "torso" in self._following and reference == "base":
             # The robot resolves the link itself: a target in the base computed here would run ahead of the torso.
-            return "link_torso_5", np.linalg.inv(self.robot.pose(TORSO)) @ pose
-        return reference, pose
+            # It starts from what was sent, which may be nearer than the place where the hand was let go.
+            reference, pose = self._held[side] = "link_torso_5", np.linalg.inv(torso) @ self._sent[side][1]
+            setattr(self.vr_state, f"{side}_T_torso2hand_locked", pose)
+        # The torso draws back from a held hand when the base moves, which must not pull the arm straight.
+        return reference, pose if reference != "base" else self.limiter.limit_hand(pose, shoulder, self.robot.reach)
 
     def _hand_in_base(self, side: str) -> np.ndarray:
         reference, pose = self._sent[side]
@@ -481,16 +545,15 @@ class BodyControl(ControlMode):
     # Reports ------------------------------------------------------------------------
 
     def describe_targets(self) -> str:
-        x, y, z = self._sent["torso"][:3, 3]
         hands = [f"{side} hand {np.round(self._hand_in_base(side)[:3, 3], 2).tolist()}" for side in SIDES]
         elbows = [f"{side} elbow {np.rad2deg(elbow.angle):.0f} deg" for side, elbow in self.elbows.items()
                   if elbow.angle is not None]
         vx, vy, wz = self._base_velocity
         warnings = [f"OUT OF REACH: {self._out_of_reach}"] * bool(self._out_of_reach)
-        warnings += ["ARM CLOSE TO THE BODY"] * self._near_collision
+        warnings += [f"CLOSE: {' and '.join(pair)}" for pair in self.limiter.near_links()]
         return " | ".join([
             f"following: {', '.join(sorted(self._following)) or 'nothing'}",
-            f"torso x {x:.2f} y {y:.2f} z {z:.2f} pitch {pitch_deg(self._sent['torso']):.0f} deg", *hands, *elbows,
+            f"torso {describe_pose(self._sent['torso'])}", *hands, *elbows,
             f"head {np.rad2deg(self._sent['head']).round().tolist()} deg", f"base {vx:.2f} {vy:.2f} m/s {wz:.2f} rad/s",
             *warnings])
 
@@ -536,3 +599,8 @@ class BodyControl(ControlMode):
 
 def pitch_deg(pose: np.ndarray) -> float:
     return math.degrees(math.atan2(-pose[2, 0], math.hypot(pose[0, 0], pose[1, 0])))
+
+
+def describe_pose(pose: np.ndarray) -> str:
+    x, y, z = pose[:3, 3]
+    return f"x {x:.2f} y {y:.2f} z {z:.2f} m pitch {pitch_deg(pose):.0f} deg"

@@ -20,7 +20,7 @@
   <button>Connect</button>
 </form>
 <p><button id="start" disabled>Start VR</button></p>
-<table>
+<table id="grip-controls">
   <tr><td>Right A<td>move to the ready pose, then start
   <tr><td>Right B<td>stop
   <tr><td>Grip<td>hold to move that arm; hold both for the torso
@@ -28,6 +28,17 @@
   <tr><td>Right stick<td>drive the mobile base
   <tr><td>Left stick<td>turn the mobile base
   <tr><td>Left Y<td>hold to move the torso with your head; the hands travel with the chest
+  <tr><td>Left X<td>hold for 1 second to cut the motor power (48 V)
+</table>
+<table id="body-controls" hidden>
+  <tr><td>Right A<td>with both arms stretched straight forward: measure them, move to the ready pose, then start
+  <tr><td>Right B<td>stop
+  <tr><td>Grip<td>hold to let that arm follow your hand. A later squeeze moves the arm to your hand by itself
+  <tr><td>Both grips<td>hold to move the torso with your chest too
+  <tr><td>Left Y<td>hold to move only the torso; the hands travel with the chest
+  <tr><td>Grip + stick<td>right: drive the mobile base, left: turn it
+  <tr><td>Grip + left stick click<td>hold both to let the base follow your steps. Keep the floor around you free
+  <tr><td>Trigger<td>close the gripper
   <tr><td>Left X<td>hold for 1 second to cut the motor power (48 V)
 </table>
 <script type="module">
@@ -97,6 +108,8 @@ let bodyTracking = null; // of the running session: { mode, seen, trackedAt }; n
 
 function showPage() {
   element("login").hidden = !link.refusal;
+  element("grip-controls").hidden = link.body;
+  element("body-controls").hidden = !link.body;
   element("start").disabled = !(chosenMode() && link.admitted) || session !== null;
   element("message").textContent = problem ?? (!modes.length ? "This browser has no WebXR. Open this page in the headset's browser."
     : !chosenMode() ? `This browser has no ${link.sessionType.toUpperCase()} session, but the PC asks for one.`

@@ -345,6 +345,38 @@ def test_a_late_loop_needs_a_new_squeeze(run):
     assert len(s.robot.events("stream.create")) == 2 and s.between("late") and not s.followed("late")
 
 
+@pytest.mark.parametrize("inputs, parts", [({"left_y": True}, {"torso"}), (GRIPS, ALL)])
+def test_an_operator_who_has_turned_away_cannot_begin(run, inputs, parts):
+    """The core would turn a bow into a sideways tilt, and take the hands to the robot's side."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.move(1.0, body_deg=90.0)
+        s.mark("away")
+        yield from s.hold(0.3, **inputs)
+        yield from s.move(0.5, chest_pitch_deg=12.0, lean=(0.05, 0.0))
+        s.mark("back")
+        yield from s.move(1.0, body_deg=20.0)
+        s.mark("open")
+        yield from s.hold(0.2, **{name: type(value)(0) for name, value in inputs.items()})
+        yield from s.hold(0.5, **inputs)
+
+    s = run(script)
+    assert not s.followed("away", "open") and s.followed("open") == parts
+    assert s.note_at("back") == body_control.TURN_RIGHT
+
+
+def test_the_way_to_turn_is_seen_from_the_operator(run):
+    def script(s):
+        yield from s.start()
+        yield from s.move(1.0, body_deg=-60.0)  # to the right
+        yield from s.hold(0.3, right_squeeze=1.0)
+        s.mark("end")
+
+    assert run(script).note_at("end") == body_control.TURN_LEFT
+
+
 def test_a_released_arm_keeps_the_target_that_was_sent_last(run):
     def script(s):
         yield from s.start()
@@ -436,6 +468,20 @@ def test_the_head_follows_the_headset_only_while_a_grip_is_held(run):
     np.testing.assert_allclose(np.rad2deg(s.sent[-1].targets.head), (20, 10), atol=1.0)
 
 
+def test_the_head_does_not_move_the_torso(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("look")
+        yield from s.move(0.4, neck_deg=40.0, neck_pitch_deg=-30.0)
+        yield 0.5
+
+    s = run(script)
+    assert s.followed("look") == ALL and np.rad2deg(s.sent[-1].targets.head[0]) > 30
+    metres, degrees = s.moved("torso", "look")
+    assert metres < STILL and degrees < 0.01
+
+
 @pytest.mark.parametrize("options, expected", [({"no_head": True}, None), ({"disable": {"head"}}, (0.0, 0.0))])
 def test_the_head_can_be_left_alone(run, options, expected):
     def script(s):
@@ -523,6 +569,41 @@ def test_the_base_repeats_the_operators_steps_while_the_stick_is_clicked(run):
     np.testing.assert_allclose(s.robot.odometry[:2, 2], (0.3, 0.1), atol=0.02)
     assert np.linalg.norm(base_speeds(s, "click")[:, :2], axis=1).max() <= 0.3 + 1e-6
     assert s.moved("torso", "click", "end")[0] < STILL and "torso" not in s.between("click")[5].following
+
+
+def test_a_headset_that_jumps_alone_does_not_move_the_base(run, monkeypatch):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.3, left_click=True)
+        position = type(s.op).head_position
+        s.mark("jump")
+        with monkeypatch.context() as patch:
+            patch.setattr(type(s.op), "head_position", lambda op: position(op) + [0.4, 0.0, 0.0])
+            yield 1.0
+        yield 0.5
+        s.mark("again")
+        yield from s.hold(0.2, left_click=False)
+        yield from s.hold(0.2, left_click=True)
+        yield from s.move(0.4, xy=(0.15, 0.0))
+
+    s = run(script)
+    assert not base_speeds(s, "jump", "again").any() and base_speeds(s, "again").any()
+    assert s.note_at("jump") == body_control.BASE_FOLLOWS_STEPS
+
+
+def test_the_page_reminds_that_a_new_squeeze_moves_the_arm(run):
+    def script(s):
+        yield from s.start()
+        s.mark("first")
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("held")
+        yield from s.hold(0.3, right_squeeze=0.0)
+        s.mark("released")
+
+    s = run(script)
+    assert s.note_at("first") is None and s.note_at("held") is None
+    assert s.note_at("released") == body_control.ARM_WILL_MOVE
 
 
 @pytest.mark.parametrize("options", [{}, {"rby1_model": "a"}, {"disable": {"body_drive"}}, {"no_odometry": True}])
@@ -654,7 +735,29 @@ def test_the_published_state_has_the_measured_and_the_wanted_poses(run):
     np.testing.assert_array_equal(state.torso_locked_pose, last.targets.torso)
     np.testing.assert_array_equal(state.right_hand_locked_pose, last.pose("right"))
     np.testing.assert_allclose(state.torso_current_pose, last.measured[TORSO], atol=0.02)
+    np.testing.assert_array_equal(state.base_start_pose, s.sent[0].measured[TORSO])
     assert state.mobile_linear_velocity[0] > 0 and not np.allclose(state.right_controller_start_pose, np.eye(4))
+
+
+def test_the_published_state_has_the_hands_that_are_held_on_the_chest(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.hold(0.5, left_y=True)
+
+    s = run(script)
+    for side in ("right", "left"):
+        np.testing.assert_array_equal(getattr(s.vr_state, f"{side}_T_torso2hand_locked"),
+                                      getattr(s.sent[-1].targets, f"{side}_hand"))
+
+
+def test_the_time_of_a_command_is_the_time_between_two(run):
+    def script(s):
+        yield from s.start()
+
+    s = run(script)
+    assert s.mode.builder.period_s == pytest.approx(s.mode.tick_s * s.mode.send_every)
 
 
 def test_a_dry_run_prints_the_targets(run, caplog):
@@ -685,8 +788,18 @@ def test_options_of_body_tracking():
     assert args.torso_max_pitch == 25.0 and args.disable == {"head", "elbow", "body_drive"} and args.base_speed == 0.3
     assert teleop.select_control_mode(args) is body_control.BodyControl
     assert teleop.parse_args(["--webxr", "--body_tracking", "--disable", "base"]).base_speed == 0.0
-    with pytest.raises(SystemExit):  # it would silently do nothing
-        teleop.parse_args(["--webxr", "--disable", "head"])
+
+
+@pytest.mark.parametrize("arguments, message", [
+    (["--webxr", "--disable", "head"], "--disable head needs --body_tracking"),
+    (["--webxr", "--torso_max_pitch", "40"], "--torso_max_pitch needs --body_tracking"),
+    (["--disable", "head"], "--disable head needs --body_tracking"),
+    (["--body_tracking"], "--body_tracking needs --webxr"),
+    (["--body_tracking", "--disable", "head"], "--body_tracking needs --webxr")])
+def test_the_message_names_the_missing_option(arguments, message, capsys):
+    with pytest.raises(SystemExit):
+        teleop.parse_args(arguments)
+    assert message in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("options, asks", [([], False), (["--body_tracking"], True)])

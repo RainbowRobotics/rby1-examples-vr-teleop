@@ -229,6 +229,49 @@ def test_head_stays_within_the_limits_of_the_model():
     assert np.rad2deg(speed.max()) <= 90 + 1e-6 and np.abs(np.diff(speed)).max() / DT <= 10 + 1e-6
 
 
+@pytest.fixture
+def hand(robot):
+    """A limiter whose right hand has begun to follow from the ready pose, and what follow_hand() needs."""
+    limiter, q = limiter_at(robot), robot.ready()
+    chest, start = robot.pose(q), robot.pose(q, "link_right_arm_6")
+    shoulder = robot.pose(q, "link_right_arm_0")[:3, 3]
+    limiter.near_collision(q)
+    limiter.start_hand("right", start, chest)
+    return limiter, start, lambda target, dt=DT, torso_pose=chest: limiter.follow_hand(
+        "right", target, torso_pose, shoulder, 0.7, dt)
+
+
+def test_a_hand_moves_and_turns_at_most_at_its_speed(hand):
+    _, start, follow_hand = hand
+    target = start @ translation(0.1, 0.0, -0.1)
+    target[:3, :3] = R.from_euler("z", -90, degrees=True).as_matrix() @ start[:3, :3]
+    poses = [start] + [follow_hand(target) for _ in range(40)]
+    steps = np.array([distance(a, b) for a, b in zip(poses, poses[1:])])
+    assert steps[:, 0].max() == pytest.approx(1.0 * DT, abs=1e-6)
+    assert np.deg2rad(steps[:, 1].max()) == pytest.approx(3.0 * DT, abs=1e-6)
+    assert distance(poses[-1], target) == pytest.approx((0, 0), abs=1e-4)
+    assert distance(follow_hand(start, dt=5.0), target)[0] <= 0.1 + NO_LIMIT, "a late tick does not catch up"
+
+
+@pytest.mark.parametrize("link", ["link_right_arm_4", "link_right_arm_5"])
+def test_a_hand_with_a_near_arm_only_moves_away_from_the_torso_and_goes_along_with_it(hand, link):
+    limiter, start, follow_hand = hand
+    point = start[:3, 3]
+    limiter.nearest = [body_command.NearPair(("link_torso_5", link), (point - [0.2, 0, 0], point), 0.04)]
+    towards, sideways, away = ([x, y, 0] for x, y in ((-0.2, 0.0), (-0.2, -0.1), (0.05, 0.0)))
+    assert distance(follow_hand(translation(*towards) @ start), start)[0] < 1e-6
+    assert limiter.stopped_hands == {"right"}
+    for _ in range(20):
+        moved = follow_hand(translation(*sideways) @ start)
+    assert moved[:3, 3] - start[:3, 3] == pytest.approx([0, -0.1, 0], abs=5e-3)
+    for _ in range(20):
+        moved = follow_hand(translation(*away) @ start)
+    assert moved[:3, 3] - start[:3, 3] == pytest.approx([0.05, 0, 0], abs=1e-3) and not limiter.stopped_hands
+    pushed = follow_hand(start, torso_pose=translation(0.01, 0, 0) @ limiter.hands["right"][0]
+                         @ np.linalg.inv(limiter.hands["right"][1]))
+    assert pushed[0, 3] - moved[0, 3] == pytest.approx(0.01, abs=1e-6)
+
+
 # Self-collision
 
 FOREARM_AT_CHEST = {"right_arm_0": -20, "right_arm_1": -15, "right_arm_2": 30, "right_arm_3": -130, "left_arm_1": 60}
@@ -248,7 +291,7 @@ def test_ready_pose_is_not_near_a_collision(robot):
 def test_only_arms_are_compared_with_the_torso_and_with_each_other(robot):
     """Neighbouring links are always close. If the SDK ever reported them, the torso could not move."""
     limiter = limiter_at(robot)
-    state = limiter.dyn_state
+    state = limiter.distances.dyn_state
     state.set_q(robot.ready())
     robot.dynamics.compute_forward_kinematics(state)
     pairs = robot.dynamics.detect_collisions_or_nearest_links(state, 1000)
@@ -290,6 +333,29 @@ def test_torso_may_move_while_the_hands_are_close_to_each_other(model_m):
     for _ in range(45):
         lower = follow(limiter, q, torso(start[0, 3], 0, 0.9))
     assert lower[2, 3] < start[2, 3] - 0.1
+
+
+def test_a_near_forearm_that_follows_stops_the_shift_but_not_the_turn(model_m):
+    """The hand turns with the operator. A torso that stays behind would be turned into."""
+    chest = np.array([0.2, -0.1, 1.1])  # its right half comes forward when it turns left
+    for following, turns in ((frozenset(), False), (frozenset({"right"}), True)):
+        limiter = limiter_at(model_m)
+        limiter.nearest = [
+            body_command.NearPair(("link_torso_5", "link_right_arm_4"), (chest, chest + [0.04, 0, 0]), 0.04)]
+        for _ in range(30):
+            pose = limiter.limit_torso_pose(torso(0.30, yaw=40), DT, hands_following=following)
+        assert pose[0, 3] == pytest.approx(0.10, abs=0.01) and limiter.torso_stopped
+        assert (np.rad2deg(lean_and_yaw(pose[:3, :3])[2]) > 20) == turns
+
+
+def test_drawing_back_goes_before_a_contact(robot):
+    """The robot must not fall over while the base brakes."""
+    forward = {"m": (0.30, 0.15), "a": (0.15, 0.10)}[robot.name]
+    limiter = limiter_at(robot, torso(forward[0]))
+    chest = np.array([0.1, 0.0, 1.0])
+    limiter.nearest = [body_command.NearPair(("link_torso_5", "link_right_arm_4"), (chest, chest - [0.04, 0, 0]), 0.04)]
+    assert settle(limiter, torso(forward[1]), 3.0)[0, 3] == pytest.approx(forward[0], abs=1e-3)
+    assert settle(limiter, None, 3.0, base_moving=True)[0, 3] == pytest.approx(forward[1], abs=1e-3)
 
 
 def test_torso_brakes_before_it_is_near(model_m):
@@ -339,6 +405,16 @@ def test_unreachable_poses_name_the_joint(model_m):
     assert "torso_4" in limiter.unreachable(model_m.pose(q))
 
 
+def test_the_torso_is_judged_by_what_its_ranges_leave_of_the_target(model_m):
+    """This lean would reach the height, but it is cut to 25 deg. The other target is only outside the ranges."""
+    limiter = limiter_at(model_m)
+    for target, reachable, cut_reachable in ((torso(0.30, 0, 0.85, pitch=33), True, False),
+                                             (torso(0.15, 0, 1.22, pitch=44), False, True)):
+        settle(limiter, target, 0.1)
+        assert (limiter.unreachable(target) is None) == reachable
+        assert (limiter.unreachable(limiter.torso_goal) is None) == cut_reachable
+
+
 # Commands
 
 
@@ -351,7 +427,7 @@ def recorder():
 def build(recorder, robot, no_head=False, **changes):
     targets = BodyTargets(**{"torso": torso(), "right_hand": translation(0.4, -0.2, 0.9),
                              "left_hand": translation(0.4, 0.2, 0.9), "head": np.array([0.1, 0.2]), **changes})
-    builder = BodyCommandBuilder(recorder, robot.dynamics, robot.joint_names)
+    builder = BodyCommandBuilder(recorder, robot.dynamics, robot.joint_names, DT)
     return builder.build(targets, no_head)
 
 
@@ -410,7 +486,7 @@ def test_elbow_target_is_weak_but_not_ignored(recorder, robot):
 def test_joint_limits_never_exceed_the_model(recorder, robot):
     fake = FakeRobot()
     fake.joint_range = 1.0
-    limits = sent(BodyCommandBuilder(recorder, fake.get_dynamics(), robot.joint_names).build(
+    limits = sent(BodyCommandBuilder(recorder, fake.get_dynamics(), robot.joint_names, DT).build(
         BodyTargets(torso(), translation(0.4, -0.2, 0.9), translation(0.4, 0.2, 0.9)))).joint_limits
     assert limits == {"torso_1": (-0.523598776, 1.0), "torso_2": (-1.0, -0.2),
                       "right_arm_3": (-1.0, -0.5), "left_arm_3": (-1.0, -0.5)}
@@ -419,6 +495,6 @@ def test_joint_limits_never_exceed_the_model(recorder, robot):
 def test_real_sdk_builds_the_command(robot):
     targets = BodyTargets(torso(), translation(0.4, -0.2, 0.9), translation(0.4, 0.2, 0.9), head=[0.0, 0.1],
                           right_elbow=np.zeros(7))
-    command = BodyCommandBuilder(rby, robot.dynamics, robot.joint_names).build(targets, no_head=False)
+    command = BodyCommandBuilder(rby, robot.dynamics, robot.joint_names, DT).build(targets, no_head=False)
     assert isinstance(rby.RobotCommandBuilder().set_command(command), rby.RobotCommandBuilder)
     assert Settings.dt == 0.1, "the grip mode keeps its own period"

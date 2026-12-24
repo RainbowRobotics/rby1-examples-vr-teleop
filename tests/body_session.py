@@ -42,7 +42,8 @@ NO_GRIPS = {"right_squeeze": 0.0, "left_squeeze": 0.0}
 class RecordingLimiter:
     """Limits nothing, and keeps the last target for None as the real one does once it has braked."""
 
-    near, out_of_reach = False, None
+    near, out_of_reach = frozenset(), None  # near: the arms that are close to something
+    torso_stopped, stopped_hands, torso_goal = False, frozenset(), np.eye(4)
 
     def __init__(self, dyn_robot, joint_names, model, torso_max_pitch):
         self.model, self.torso_max_pitch, self.calls = model, torso_max_pitch, []
@@ -51,7 +52,7 @@ class RecordingLimiter:
         self.calls.append(("reset", np.array(torso_pose), np.array(head)))
         self.torso, self.head = np.array(torso_pose), np.array(head)
 
-    def limit_torso_pose(self, target, dt, base_moving=False, hands_on_chest=frozenset()):
+    def limit_torso_pose(self, target, dt, base_moving=False, hands_on_chest=frozenset(), hands_following=frozenset()):
         self.calls.append(("torso", dt, base_moving, hands_on_chest))
         self.torso = self.torso if target is None else target
         return self.torso
@@ -60,12 +61,24 @@ class RecordingLimiter:
         self.calls.append(("hand", np.array(shoulder), reach))
         return target
 
+    def start_hand(self, side, hand, torso_pose):
+        self.calls.append(("start", side))
+
+    def follow_hand(self, side, target, torso_pose, shoulder, reach, dt):
+        return self.limit_hand(target, shoulder, reach)
+
     def limit_head(self, target, dt):
         self.head = self.head if target is None else np.array(target)
         return self.head
 
     def near_collision(self, joint_positions):
+        return bool(self.near)
+
+    def near_arms(self):
         return self.near
+
+    def near_links(self):
+        return []
 
     def unreachable(self, torso_pose):
         return self.out_of_reach
@@ -90,8 +103,8 @@ class RecordingElbow:
 
 
 class PassingBuilder:
-    def __init__(self, rby_module, dyn_robot, joint_names):
-        pass
+    def __init__(self, rby_module, dyn_robot, joint_names, period_s):
+        self.period_s = period_s
 
     def build(self, targets, no_head):
         assert no_head == (targets.head is None)

@@ -527,8 +527,9 @@ def build_parser() -> argparse.ArgumentParser:
              "right A"
     )
     parser.add_argument(
-        "--torso_max_pitch", type=parse_torso_pitch, default=25.0, metavar="DEGREES",
-        help="With --body_tracking: how far the torso may lean forward, measured from upright (default: 25)"
+        "--torso_max_pitch", type=parse_torso_pitch, metavar="DEGREES",
+        help="With --body_tracking: how far the torso may lean forward, measured from upright "
+             f"(default: {Settings.torso_max_pitch_deg:.0f})"
     )
     parser.add_argument(
         "--torso_all_directions", action="store_true",
@@ -557,19 +558,29 @@ def check_body_tracking_options(parser: argparse.ArgumentParser, args: argparse.
         parser.error("--body_tracking supports the models a and m")
 
 
+def refuse_body_tracking_options(parser: argparse.ArgumentParser, args: argparse.Namespace):
+    """Without --body_tracking they would silently do nothing."""
+    if args.disable & BODY_TRACKING_PARTS:
+        parser.error(f"--disable {', '.join(sorted(args.disable & BODY_TRACKING_PARTS))} needs --body_tracking")
+    if args.torso_max_pitch is not None:
+        parser.error("--torso_max_pitch needs --body_tracking")
+
+
 def parse_args(arguments=None) -> argparse.Namespace:
     parser = build_parser()
     args = parser.parse_args(arguments)
+    # First, because the answer to these mistakes is not an IP address.
+    if args.body_tracking:
+        check_body_tracking_options(parser, args)
+        args.torso_max_pitch = args.torso_max_pitch or Settings.torso_max_pitch_deg
+    else:
+        refuse_body_tracking_options(parser, args)
     if args.webxr:
         args.local_ip = args.meta_quest_ip = "127.0.0.1"
     elif not (args.local_ip and args.meta_quest_ip):
         parser.error("--local_ip and --meta_quest_ip are required without --webxr")
     if args.cartesian_position and args.whole_body:
         parser.error("--cartesian_position cannot be combined with --whole_body")
-    if args.body_tracking:
-        check_body_tracking_options(parser, args)
-    elif args.disable & BODY_TRACKING_PARTS:
-        parser.error(f"--disable {', '.join(sorted(args.disable & BODY_TRACKING_PARTS))} needs --body_tracking")
     if args.base_speed is None:
         args.base_speed = Settings.webxr_base_speed if args.webxr else Settings.mobile_full_speed
     if "base" in args.disable:

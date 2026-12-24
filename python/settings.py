@@ -34,6 +34,7 @@ class Settings:
     torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
     torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
 
+    torso_max_pitch_deg: float = 25.0  # default of --torso_max_pitch
     # Highest --torso_max_pitch: nobody has tried the robot beyond it.
     torso_pitch_limit_deg: float = 45.0
 
