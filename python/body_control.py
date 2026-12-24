@@ -16,9 +16,11 @@ from typing import Optional
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from arm_limits import ArmLimits
+from arm_watch import ArmWatch
 from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
 from body_input import SIDES, controller_state, head_state
-from command_feedback import finished_parts
+from command_feedback import arm_report, finished_parts
 from control_mode import ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
 from grip_control import T_conv, heading, pose_to_se3
@@ -66,6 +68,8 @@ ARM_IS_CLOSE = "An arm is close to the robot's body and comes no closer"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
+NEAR_SINGULAR = "An arm is close to a posture in which the robot stops itself. Move that hand back"
+HAND_STAYS_BEHIND = "A hand stays behind: its arm is at the end of its range. Bring your hand lower or closer"
 WEAR_CHANGED = "The way to wear the headset has changed. " + STRETCH_ARMS
 
 # Links of the dynamics state, by their index.
@@ -121,11 +125,7 @@ class RobotKinematics:
         self._state = dyn_robot.make_state(LINKS, joint_names)
         self._head = [joint_names.index(f"head_{i}") for i in range(2)]
         self.joint_positions = np.zeros(len(joint_names))
-        # The shoulder and wrist axes each meet in one point, so right_arm_3 alone sets the distance between them.
-        stretched = np.zeros(len(joint_names))
-        stretched[joint_names.index("right_arm_3")] = Settings.stretched_elbow
-        self.update(stretched)
-        self.reach = np.linalg.norm(self.pose(HAND["right"], SHOULDER["right"])[:3, 3])
+        self._arms = {side: [joint_names.index(f"{side}_arm_{i}") for i in range(7)] for side in SIDES}
 
     def update(self, joint_positions: np.ndarray) -> None:
         self.joint_positions = np.array(joint_positions, dtype=float)
@@ -138,6 +138,9 @@ class RobotKinematics:
     @property
     def head(self) -> np.ndarray:
         return self.joint_positions[self._head]
+
+    def arm(self, side: str) -> np.ndarray:
+        return self.joint_positions[self._arms[side]]
 
 
 class BodyControl(ControlMode):
@@ -153,19 +156,22 @@ class BodyControl(ControlMode):
         """`rby` is the SDK module: passed in, so that the tests can record what is built with it."""
         self.args, self.vr_state = args, vr_state
         self.robot = RobotKinematics(dyn_robot, joint_names)
-        self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch))
+        self.arm_limits = {side: ArmLimits(dyn_robot, joint_names, side) for side in SIDES}
+        self.watches = {side: ArmWatch(limits) for side, limits in self.arm_limits.items()}
+        self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch),
+                                     self.arm_limits["right"].folded_reach)
         self.period_s = self.tick_s * self.send_every  # between two commands
-        self.target_posture = TargetPosture(dyn_robot, joint_names, self.limiter.reach)
+        self.target_posture = TargetPosture(dyn_robot, joint_names, self.limiter.reach, self.arm_limits)
         self._ready = RobotKinematics(dyn_robot, joint_names)
         self._ready.update(ready_joints(joint_names))
-        self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names, self.period_s)
+        self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names, self.period_s, self.arm_limits)
         info = RobotInfo(version=arm_version(robot_version), holonomic=args.rby1_model.lower() != "a")
         self.trunks = {trunk.wear: trunk(core_settings(args, trunk.wear), info) for trunk in (BodyTrunk, HeadsetTrunk)}
         self.trunk = self.trunks["head"]  # right A chooses it
         self._wear_changed = False
         self.arms = [side for side in SIDES if f"{side}_arm" not in args.disable]
         self._elbow_hints = {} if "elbow" in args.disable else {
-            side: ElbowHint(dyn_robot, joint_names, side) for side in self.arms}
+            side: ElbowHint(dyn_robot, joint_names, side, self.arm_limits[side]) for side in self.arms}
         self.body_drive = can_drive_with_body(args)
         self._base_velocity = np.zeros(3)  # vx, vy, wz
         self._base_moved_at = -math.inf
@@ -559,6 +565,12 @@ class BodyControl(ControlMode):
             if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE:
                 return TURN_RIGHT if self._heading() > 0 else TURN_LEFT
             return SQUEEZE_AGAIN
+        now = time.monotonic()
+        watches = [self.watches[side] for side in self._following & set(SIDES)]
+        if any(watch.left_behind(now) for watch in watches):  # first, because it says more about the same posture
+            return HAND_STAYS_BEHIND
+        if any(watch.near_singular(now) for watch in watches):
+            return NEAR_SINGULAR
         if y_pressed and not self._gripped_since_start.issuperset(self.arms):
             return GRIPS_BEFORE_Y
         if self.limiter.torso_stopped and "torso" in self._following or self.limiter.stopped_hands & self._following:
@@ -578,6 +590,8 @@ class BodyControl(ControlMode):
         now = time.monotonic()
         dt = self.period_s if self._commanded_at is None else min(MAX_COMMAND_STEP_S, now - self._commanded_at)
         self._commanded_at = now
+        for side, watch in self.watches.items():  # the elbows and the predicted posture use these limits too
+            watch.before_command(self.robot.arm(side), side in self._resets, now)
         # First, because every limit below uses the distances.
         self.limiter.near_collision(self.robot.joint_positions, *self.target_posture.on_the_way(
             self.robot.joint_positions, self.robot.pose(TORSO), self._sent["torso"],
@@ -625,7 +639,7 @@ class BodyControl(ControlMode):
                 self.limiter.start_hand(side, self.robot.pose(HAND[side]), self._sent["torso"])
             target = self._target.right_ee if side == "right" else self._target.left_ee
             self._held[side] = "base", self.limiter.follow_hand(
-                side, target, self._sent["torso"], shoulder, self.robot.reach, dt,
+                side, target, self._sent["torso"], shoulder, self.arm_limits[side].stretched_reach, dt,
                 lambda hand: self.target_posture.turned_back(side, hand, self.robot.joint_positions, torso))
             return self._held[side]
         reference, pose = self._held[side]
@@ -635,7 +649,8 @@ class BodyControl(ControlMode):
             reference, pose = self._held[side] = "link_torso_5", np.linalg.inv(torso) @ self._sent[side][1]
             setattr(self.vr_state, f"{side}_T_torso2hand_locked", pose)
         # The torso draws back from a held hand when the base moves, which must not pull the arm straight.
-        return reference, pose if reference != "base" else self.limiter.limit_hand(pose, shoulder, self.robot.reach)
+        return reference, (pose if reference != "base" else
+                           self.limiter.limit_hand(pose, shoulder, self.arm_limits[side].stretched_reach))
 
     def _hand_in_base(self, side: str) -> np.ndarray:
         reference, pose = self._sent[side]
@@ -651,6 +666,13 @@ class BodyControl(ControlMode):
         if self._wear_changed:
             self.note = self._stop_reason = WEAR_CHANGED
             return False
+        now = time.monotonic()
+        for side, watch in self.watches.items():
+            off = self._hand_in_base(side)[:3, 3] - self.robot.pose(HAND[side])[:3, 3]
+            was_near_singular = watch.near_singular(now)
+            watch.answered(arm_report(feedback, side), float(np.linalg.norm(off)), now)
+            if watch.near_singular(now) and not was_near_singular:
+                logging.warning(f"{side}_arm: {NEAR_SINGULAR}")
         lost = finished_parts(feedback)
         if lost:
             self.note = self._stop_reason = f"The robot stopped following: {', '.join(sorted(lost))}. Press A"

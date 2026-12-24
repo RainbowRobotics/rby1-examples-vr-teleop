@@ -127,8 +127,11 @@ class FakeDynamics:
         return np.linalg.inv(poses[state.links[reference]]) @ poses[state.links[target]]
 
 
-def command_feedback(*finished):
-    """An rby.RobotCommandFeedback in which the commands at these paths have finished. The SDK's own is read-only."""
+def command_feedback(*finished, values=None):
+    """An rby.RobotCommandFeedback in which the commands at these paths have finished, and with these values by path.
+    The SDK's own is read-only.
+    """
+    values = values or {}
 
     class Node:
         def __init__(self, real, path=""):
@@ -136,6 +139,7 @@ def command_feedback(*finished):
 
         def __getattr__(self, name):
             value = getattr(self.real, name)  # a name that the SDK does not have must fail here too
+            value = values.get(f"{self.path}.{name}".lstrip("."), value)
             if name == "command_header":
                 return types.SimpleNamespace(valid=True, finished=self.path in finished)
             return Node(value, f"{self.path}.{name}".lstrip(".")) if isinstance(value, rby.Feedback) else value
@@ -148,7 +152,7 @@ class FakeStream:
         self.robot = robot
 
     def send_command(self, builder, timeout_ms=1000):
-        if self.robot.stream_error:
+        if self.robot.stream_error or self.robot.fault:
             raise RuntimeError("This command stream is expired")
         self.robot.sent.append(SentCommand.parse(builder))
         time.sleep(self.robot.send_delay_s)
@@ -195,6 +199,9 @@ class FakeRobot:
         self.odometry = np.eye(3)
         self.joint_range = 10.0
         self.enabled = True
+        self.fault = None  # "MinorFault" or "MajorFault"
+        self.leaves_fault = True
+        self.powered = self.servos_on = False
         self.closed = False
         self.power_off_error = False
         self.sent, self.log = [], []
@@ -216,26 +223,36 @@ class FakeRobot:
         return True
 
     def is_power_on(self, pattern):
-        return False
+        return self.powered
 
     def power_on(self, pattern):
         self.note("power_on")
+        self.powered = True
         return True
 
     def is_servo_on(self, pattern):
-        return False
+        return self.servos_on
 
     def servo_on(self, pattern):
         self.note(f"servo_on {pattern}")
+        self.servos_on = True
         return True
 
     def get_control_manager_state(self):
         state = rby.ControlManagerState
-        return types.SimpleNamespace(state=state.State.Enabled if self.enabled else state.State.Idle, control_state=state.ControlState.Idle)
+        name = self.fault or ("Enabled" if self.enabled else "Idle")
+        return types.SimpleNamespace(state=getattr(state.State, name), control_state=state.ControlState.Idle)
+
+    def reset_fault_control_manager(self):
+        self.note("reset_fault")
+        if self.leaves_fault:
+            self.fault, self.enabled = None, False
+        return self.leaves_fault
 
     def enable_control_manager(self, unlimited_mode_enabled=False):
         self.note(f"enable unlimited={unlimited_mode_enabled}")
-        return True
+        self.enabled = self.fault is None
+        return self.enabled
 
     def start_state_update(self, callback, rate):
         self.state_rate = rate

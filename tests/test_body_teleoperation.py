@@ -88,7 +88,10 @@ def assert_safe(s, model):
         _, turns = changes(s.sent, lambda sent: sent.targets.head)
         assert (np.linalg.norm(turns, axis=1) / seconds).max() <= HEAD_SPEED * 1.01
 
-    names, reach = model.joint_names, s.mode.robot.reach
+    assert s.robot.fault is None and not s.robot.ended, "the robot has stopped itself or given an arm up"
+    if not s.robot.stuck_deg:
+        assert max(max(numbers.values()) for _, numbers in s.robot.arm_reports) < 0.8 * s.robot.SINGULAR
+    names, reach = model.joint_names, s.mode.arm_limits["right"].stretched_reach
     assert all(np.linalg.norm(sent.pose(side)[:3, 3] - sent.measured[f"link_{side}_arm_0"][:3, 3]) <= reach + 0.03
                for sent in s.sent for side in SIDES)
     for side in SIDES:
@@ -103,6 +106,8 @@ def assert_safe(s, model):
             elbow = getattr(sent.targets, f"{side}_elbow")
             if elbow is not None:
                 assert (elbow >= s.robot.lower[columns]).all() and (elbow <= s.robot.upper[columns]).all()
+                limits = s.mode.arm_limits[side]
+                assert s.robot.stuck_deg or (elbow >= limits.lower - 1e-9).all() and (elbow <= limits.upper + 1e-9).all()
 
 
 def joint_motion(s, first, last=None):
@@ -184,7 +189,7 @@ def test_the_elbows_follow_and_the_hands_stay(run, model, lift, side_sign):
 
     s = run(model, script)
     for side in SIDES:
-        arm = ArmGeometry(model.dynamics, model.joint_names, side)
+        arm = ArmGeometry(model.dynamics, model.joint_names, side, s.mode.arm_limits[side])
         angles = [arm.swivel(q[arm.indices]) for t, q in s.robot.joint_history if t > s.marks["lift"]]
         outwards = np.rad2deg(np.abs(angles[0]) - np.abs(angles[-1])) * side_sign  # 0 deg is outwards
         assert outwards > 0.7 * abs(lift), side
@@ -326,7 +331,7 @@ def test_a_held_hand_stays_within_reach_when_the_torso_draws_back(run, model):
     s = run(model, script)
     assert s.moved("left", "drive", "y")[0] > 0.02 and s.moved("left", "y")[0] < 2e-3
     elbow = s.robot.q[model.joint_names.index("left_arm_3")]
-    assert elbow < Settings.stretched_elbow + 0.02
+    assert elbow < s.mode.arm_limits["left"].upper[3] - 0.08
 
 
 def test_the_base_follows_the_steps_while_the_arms_work(run, model_m):
@@ -476,6 +481,69 @@ def test_a_part_that_the_robot_gave_up_stops_all(run, model):
     assert s.robot.events("stream.cancel")
 
 
+# Limits of the arms ------------------------------------------------------------------------------
+
+
+def arm_deg(s, model, side, joint, first=None, last=None):
+    start, end = s.marks[first] if first else 0.0, s.marks[last] if last else np.inf
+    index = model.joint_names.index(f"{side}_arm_{joint}")
+    return np.rad2deg([q[index] for t, q in s.robot.joint_history if start < t <= end])
+
+
+@pytest.mark.parametrize("disable", [set(), {"elbow"}], ids=["elbows", "no elbows"])
+def test_the_elbows_stay_below_the_shoulders_when_the_hands_go_above_them(run, model, disable):
+    """Beyond that the arm loses a direction, and the robot stops itself."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.move(2.0, right_hand=(0.1, -0.45, 0.25), left_hand=(0.1, 0.45, 0.25))
+        yield 2.0
+        s.mark("above")
+        yield from s.move(2.0, right_hand=HAND_REST, left_hand=HAND_REST)
+        yield 1.0
+
+    s = run(model, script, disable={"torso", *disable})
+    for side, sign in (("right", 1), ("left", -1)):
+        assert (sign * arm_deg(s, model, side, 1)).min() == pytest.approx(-80, abs=0.5)
+        above = [sent for sent in s.sent if sent.time <= s.marks["above"]][-1]
+        assert above.pose(side)[2, 3] > s.robot.poses[f"link_{side}_arm_0"][2, 3] + 0.1
+        for sent in (above, s.sent[-1]):
+            assert_close(sent.measured[LINKS[side]], sent.pose(side), 0.02, 3)
+
+
+def test_an_arm_that_starts_outside_its_limits_is_not_given_up(run, model):
+    """The robot would end its command without a message. The limit closes behind the arm when it comes in."""
+    def script(s):
+        s.robot.stuck_deg = {"right_arm_1": -88.0, "right_arm_3": -60.0}
+        yield from s.start()
+        yield 5.0
+        s.mark("a")
+        yield from s.start()  # the first right A says that an arm stays away
+        yield 1.0
+        s.mark("squeeze")
+        yield from s.hold(1.0, right_squeeze=1.0)
+        yield from s.move(1.0, elbow_lift_deg=-40.0)  # the robot's elbow is above the operator's and stays so
+        yield 2.0
+
+    s = run(model, script, disable={"torso"})
+    assert s.note_at("a") == body_control.ARMS_NOT_READY
+    assert arm_deg(s, model, "right", 1, "a", "squeeze").max() < -81 and arm_deg(s, model, "right", 1)[-1] > -70
+    assert len(s.robot.events("stream.create")) == 1
+    assert s.robot.command_limits[0][model.joint_names.index("right_arm_1")] == pytest.approx(np.deg2rad(-80))
+
+
+def test_a_wrist_that_starts_in_line_is_not_given_up_either(run):
+    def script(s):
+        s.robot.stuck_deg = {"right_arm_5": 3.0}
+        yield from s.start()
+        yield from s.hold(1.0, right_squeeze=1.0)
+        yield from s.move(1.0, right_hand=HAND_FORWARD)
+        yield 1.0
+
+    s = run(RobotModel("a"), script, disable={"torso"})
+    assert len(s.robot.events("stream.create")) == 1 and "right" in s.sent[-1].following
+
+
 def turn_fast(s):
     yield from s.move(0.5, body_deg=40.0)
 
@@ -514,7 +582,8 @@ def test_the_arms_stay_away_from_the_torso(run, model, motion):
     yaw = np.rad2deg(lean_and_yaw(s.sent[-1].targets.torso[:3, :3])[2])
     assert yaw == pytest.approx({turn_fast: 40, turn_far: 45, lean_over_the_hands: 0}[motion], abs=1)
     assert body_control.ARM_IS_CLOSE in [status.get("note") for _, status in s.statuses]
-    assert (s.note_at("end") == body_control.ARM_IS_CLOSE) == (motion is not turn_fast)
+    # Folded this far, the arms of Model A are also close to a posture that the robot does not allow.
+    assert (s.note_at("end") in (body_control.ARM_IS_CLOSE, body_control.NEAR_SINGULAR)) == (motion is not turn_fast)
 
 
 def reach_for_the_chest(s):

@@ -42,14 +42,9 @@ CONTACT_PASSES = 3  # near pairs are handled one by one, and the second may undo
 # A hand target that is too near already, because the chest or the elbow has come to it, goes back: the farther, the
 # faster, up to the speed at which the torso may follow it.
 RETURN_RATE, RETURN_SPEED = 5.0, 0.3  # 1/s, m/s
-# A hand stops where right_arm_3 is this far from its limit. Beyond, the arm keeps its place and the elbow wanders.
-FOLDED_MARGIN = np.deg2rad(5)
 
-# A limit in a command replaces the robot's own.
-COMMAND_LIMITS = {
-    "torso_1": (-0.523598776, 1.6), "torso_2": (TORSO_2_LOWER_LIMIT, -0.2),
-    "right_arm_3": (-2.6, -0.5), "left_arm_3": (-2.6, -0.5),
-}
+# A limit in a command replaces the robot's own. Those of the arms are in arm_limits.py.
+TORSO_LIMITS = {"torso_1": (-0.523598776, 1.6), "torso_2": (TORSO_2_LOWER_LIMIT, -0.2)}
 
 # The robot's solver ignores the weak elbow target at the default cost_weight, so that one is higher with it.
 ELBOW_GAINS = (0.05, 0.3, 1e-2)  # k_p, k_d, cost_weight
@@ -75,13 +70,14 @@ class BodyTargets:
     reset_reference: frozenset = frozenset()  # of "torso", "right", "left"
 
 
-def command_limits(dyn_robot, joint_names: list) -> dict:
-    """Joint name -> (lower, upper): the model's limits, narrowed by COMMAND_LIMITS."""
+def torso_and_head_limits(dyn_robot, joint_names: list) -> dict:
+    """Joint name -> (lower, upper): the model's limits, narrowed by TORSO_LIMITS."""
     state = dyn_robot.make_state(["base"], joint_names)
     limits = {}
     for name, lower, upper in zip(joint_names, dyn_robot.get_limit_q_lower(state), dyn_robot.get_limit_q_upper(state)):
-        wanted_lower, wanted_upper = COMMAND_LIMITS.get(name, (-np.inf, np.inf))
-        limits[name] = (max(wanted_lower, float(lower)), min(wanted_upper, float(upper)))
+        if name.startswith(("torso", "head")):
+            wanted_lower, wanted_upper = TORSO_LIMITS.get(name, (-np.inf, np.inf))
+            limits[name] = (max(wanted_lower, float(lower)), min(wanted_upper, float(upper)))
     return limits
 
 
@@ -213,17 +209,6 @@ def step_towards(pose: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
     return step
 
 
-def folded_reach(dyn_robot, joint_names: list, limits: dict) -> float:
-    """The distance between shoulder and wrist of an arm that is bent as far as it goes (m)."""
-    joint_names = list(joint_names)
-    state = dyn_robot.make_state(["link_right_arm_0", "link_right_arm_6"], joint_names)
-    folded = np.zeros(len(joint_names))
-    folded[joint_names.index("right_arm_3")] = limits["right_arm_3"][0] + FOLDED_MARGIN
-    state.set_q(folded)
-    dyn_robot.compute_forward_kinematics(state)
-    return float(np.linalg.norm(dyn_robot.compute_transformation(state, 0, 1)[:3, 3]))
-
-
 def closing_speed_allowed(distance: float) -> float:
     """The speed from which a hand, noticed HAND_REACTION_S late, still stops NEAR_COLLISION_M away."""
     room = max(0.0, distance - NEAR_COLLISION_M)
@@ -248,12 +233,14 @@ def motion_between(start: np.ndarray, end: np.ndarray) -> tuple:
 class TargetLimiter:
     """The limits that hold whatever the operator does. Nothing here follows the operator by itself."""
 
-    def __init__(self, dyn_robot, joint_names: list, model: str, torso_max_pitch: float):
-        """`model` is "a" or "m", `torso_max_pitch` the lean of link_torso_5 in rad, not its change."""
+    def __init__(self, dyn_robot, joint_names: list, model: str, torso_max_pitch: float, folded_reach: float):
+        """`model` is "a" or "m", `torso_max_pitch` the lean of link_torso_5 in rad, not its change, `folded_reach` the
+        distance between shoulder and wrist of an arm that is bent as far as it goes (m).
+        """
         self.distances = SelfDistance(dyn_robot, joint_names)
-        limits = command_limits(dyn_robot, joint_names)
+        limits = torso_and_head_limits(dyn_robot, joint_names)
         self.reach = TorsoReach(dyn_robot, joint_names, {name: limits[name] for name in TORSO_JOINTS})
-        self.folded_reach = folded_reach(dyn_robot, joint_names, limits)
+        self.folded_reach = folded_reach
 
         ranges = np.array([TORSO_X_RANGE[model], TORSO_Y_RANGE[model], TORSO_Z_RANGE])
         self.torso_position = SmoothFollower(ranges[:, 0], ranges[:, 1], TORSO_SPEED, TORSO_ACCELERATION)
@@ -480,14 +467,16 @@ class TargetLimiter:
 class BodyCommandBuilder:
     """Builds the command of one control period with the gains of the grip mode's impedance control."""
 
-    def __init__(self, rby, dyn_robot, joint_names: list, period_s: float):
+    def __init__(self, rby, dyn_robot, joint_names: list, period_s: float, arm_limits: dict):
         """`rby` is the SDK module: passed in, so that the tests can record what is built with it.
 
-        `period_s` is the time between two commands.
+        `period_s` is the time between two commands, `arm_limits`: side -> ArmLimits.
         """
         self.rby = rby
         self.period_s = period_s
-        self.limits = command_limits(dyn_robot, joint_names)
+        self.arm_limits = arm_limits
+        limits = torso_and_head_limits(dyn_robot, joint_names)
+        self.torso_limits = [(name, *limits[name]) for name in TORSO_LIMITS]
 
     def build(self, targets: BodyTargets, no_head: bool = False):
         rby = self.rby
@@ -519,7 +508,7 @@ class BodyCommandBuilder:
     def _header(self, hold_s: float):
         return self.rby.CommandHeaderBuilder().set_control_hold_time(hold_s)
 
-    def _impedance(self, stiffness: list, torque_limit: list, damping_ratio: float, reset: bool, limited: tuple):
+    def _impedance(self, stiffness: list, torque_limit: list, damping_ratio: float, reset: bool, limits: list):
         builder = (
             self.rby.CartesianImpedanceControlCommandBuilder()
             .set_command_header(self._header(CONTROL_HOLD_S))
@@ -531,19 +520,20 @@ class BodyCommandBuilder:
             .set_stop_orientation_tracking_error(0)
             .set_reset_reference(reset)
         )
-        for name in limited:
-            builder.add_joint_limit(name, *self.limits[name])
+        for limit in limits:
+            builder.add_joint_limit(*limit)
         return builder
 
     def _torso(self, targets: BodyTargets):
         return self._impedance(
-            [500.] * 6, [600] * 6, 0.7, "torso" in targets.reset_reference, ("torso_1", "torso_2"),
+            [500.] * 6, [600] * 6, 0.7, "torso" in targets.reset_reference, self.torso_limits,
         ).add_target("base", "link_torso_5", targets.torso, 1, np.pi * 0.5, 20, np.pi * 40)
 
     def _arm(self, side: str, reference: str, hand: np.ndarray, elbow: Optional[np.ndarray], reset: bool):
         posture, gains = (POSTURE[side], POSTURE_GAINS) if elbow is None else (elbow, ELBOW_GAINS)
         return self._impedance(
-            [80, 80, 80, 60, 60, 60, 60], [40, 40, 40, 30, 30, 30, 30], 0.85, reset, (f"{side}_arm_3",),
+            [80, 80, 80, 60, 60, 60, 60], [40, 40, 40, 30, 30, 30, 30], 0.85, reset,
+            self.arm_limits[side].for_command(),
         ).set_nullspace_joint_target(
             np.asarray(posture, dtype=float), POSTURE_WEIGHT, *gains,
         ).add_target(reference, f"link_{side}_arm_6", hand, 2, np.pi * 2, 100, np.pi * 80)

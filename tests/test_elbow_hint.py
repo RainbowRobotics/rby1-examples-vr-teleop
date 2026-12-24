@@ -7,6 +7,7 @@ from scipy.spatial.transform import Rotation as R
 
 import arm_model
 from arm_model import SIGN
+from arm_limits import ArmLimits
 from body_command import NearPair
 from elbow_hint import (ARMS_FADED, ARMS_FOLLOWED, LIMIT_MARGIN, RETREAT_SPEED, SHORT_GAP_S, SWIVEL_SPEED, ArmGeometry,
                         ElbowHint, swivel_angle, swivel_axes, unit, wrapped)
@@ -24,8 +25,9 @@ class Rig:
     def __init__(self, wrist="1.3", side="right"):
         self.dyn_robot, self.names = arm_model.load(wrist)
         self.sign = SIGN[side]
-        self.arm = ArmGeometry(self.dyn_robot, self.names, side)
-        self.hint = ElbowHint(self.dyn_robot, self.names, side)
+        self.limits = ArmLimits(self.dyn_robot, self.names, side)
+        self.arm = ArmGeometry(self.dyn_robot, self.names, side, self.limits)
+        self.hint = ElbowHint(self.dyn_robot, self.names, side, self.limits)
         self.state = self.dyn_robot.make_state(["base", "link_torso_5", f"link_{side}_arm_3", f"link_{side}_arm_6"],
                                                self.names)
         self.measured = np.radians([0, 15 * self.sign, 0, -120, 0, 30, 0])
@@ -42,6 +44,10 @@ class Rig:
     def of_arm(self, side, joint_positions):
         assert side == self.hint.side
         return self.near_what(self.lifted(joint_positions[self.arm.indices]))
+
+    def let_arm_5_through(self):
+        """Its limit is open for an arm that has started from outside."""
+        self.limits.start(np.radians([0, 0, 0, -90, 0, -85, 0]))
 
     def place(self, joints):
         positions = np.zeros(len(self.names))
@@ -330,6 +336,7 @@ def test_robot_hand_that_passes_the_sideways_direction_does_not_spin_the_elbow(w
 def test_wrist_in_line_fades_the_hint_and_never_jumps():
     """At right_arm_5 = 0 a wrist of version 1.2 turns right_arm_4 and right_arm_6 at any motion of the elbow."""
     rig = Rig("1.2")
+    rig.let_arm_5_through()
     rig.measured = np.radians([0, -15, 0, -100, 0, 25, 0])
     rig.hand = rig.hand_pose(rig.measured)
     last = rig.hold(0.2)
@@ -529,6 +536,7 @@ def test_an_elbow_gives_way_to_a_hand_that_needs_joints_beyond_their_limits(side
 def test_an_elbow_waits_until_a_late_robot_is_through_the_posture_with_the_wrist_in_line(side):
     mirror = np.ones(7) if side == "right" else np.array([1, -1, -1, 1, -1, 1, -1])
     rig, beyond = Rig("1.2", side), np.radians([40, -40, 25, -138, -30, -40, 40]) * mirror
+    rig.let_arm_5_through()
     rig.measured, rig.hand = beyond, rig.hand_pose(beyond)
     np.testing.assert_allclose(rig.hold(0.5), beyond, atol=1e-5)
     rig.measured = np.radians([48, -30, 15, -136, 10, 0, -5]) * mirror
@@ -545,6 +553,7 @@ def test_a_wrist_does_not_wind_up(side):
     mirror = np.ones(7) if side == "right" else np.array([1, -1, -1, 1, -1, 1, -1])
     for seed in range(6):
         rig, rng = Rig("1.2", side), np.random.default_rng(seed)
+        rig.let_arm_5_through()
         rig.hold(0.2)
         hands = [rig.hand_pose(joints * mirror)
                  for joints in (ready, *(rng.uniform(lowest, highest) for _ in range(4)), ready)]
@@ -558,3 +567,36 @@ def test_a_wrist_does_not_wind_up(side):
                 joints = rig.tick()
                 rig.measured = rig.measured + (joints - rig.measured) * DT / 0.5  # as late as in the simulator
                 assert np.abs(joints - rig.arm.fixed_posture)[[4, 6]].max() < np.radians(90), seed
+
+
+@every_arm
+def test_the_elbow_keeps_a_wanted_angle_only_within_the_limits_of_the_command(wrist, side):
+    """The robot turns the elbow for the hand, so the predicted posture has to do it as well."""
+    rig, rng = Rig(wrist, side), np.random.default_rng(2)
+    lower, upper = np.maximum(rig.limits.lower, -1.6), np.minimum(rig.limits.upper, 1.6)
+    lower[3] = rig.limits.lower[3]
+    turned, chest = 0, np.linalg.inv(rig.torso)
+    for _ in range(200):
+        posture = rng.uniform(lower, upper)
+        hand, wanted = chest @ rig.hand_pose(posture), wrapped(rig.arm.swivel(posture) + rng.uniform(-1.5, 1.5))
+        joints = rig.arm.joints_within_limits(hand, wanted, posture)
+        assert (joints >= rig.limits.lower - 1e-9).all() and (joints <= rig.limits.upper + 1e-9).all()
+        np.testing.assert_allclose(chest @ rig.hand_pose(joints), hand, atol=1e-3)
+        free = rig.arm.joints(hand, wanted, posture)
+        if ((free < rig.limits.lower - 1e-6) | (free > rig.limits.upper + 1e-6)).any():
+            turned += 1
+        else:
+            np.testing.assert_allclose(joints, free, atol=1e-9)
+    assert turned > 20
+
+
+@every_arm
+def test_a_hint_follows_the_limits_of_the_command(wrist, side):
+    """They close after a start from outside, and the hint must not go on asking for what the robot refuses."""
+    rig = Rig(wrist, side)
+    raised = np.radians([0, 88 * rig.sign, 0, -60, 0, 30, 0])
+    rig.limits.start(raised)
+    rig.measured, rig.hand = raised, rig.hand_pose(raised)
+    np.testing.assert_allclose(rig.tick(), raised, atol=0.03)
+    rig.limits.start(np.radians([0, 15 * rig.sign, 0, -120, 0, 30, 0]))
+    assert abs(rig.tick()[1]) <= np.deg2rad(80) + 1e-9

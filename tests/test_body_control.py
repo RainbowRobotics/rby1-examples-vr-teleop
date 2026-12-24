@@ -8,7 +8,8 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from body_session import GRIPS, NO_GRIPS, BodySession, RecordingLimiter, body_control
+from arm_watch import WARNING_S
+from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 from trunk import BodyTrunk
@@ -650,7 +651,7 @@ def test_limits_get_what_they_need(run, monkeypatch):
     assert limiter.model == "m" and limiter.torso_max_pitch == pytest.approx(np.deg2rad(30))
     hand = [call for call in limiter.calls if call[0] == "hand"][-1]
     np.testing.assert_allclose(hand[1], READY_POSES["link_left_arm_0"][:3, 3])
-    assert hand[2] == pytest.approx(np.linalg.norm([0.4, 0, -0.4]))
+    assert hand[2] == s.mode.arm_limits["left"].stretched_reach
     assert [call[0] for call in limiter.calls].count("reset") == 1
     assert s.note_at("end") == body_control.TORSO_OUT_OF_REACH
 
@@ -886,6 +887,83 @@ def test_a_part_that_the_robot_gave_up_stops_everything_and_is_named(run):
 
     s = run(script)
     assert not s.between("stopped") and "torso" in s.note_at("end") and "Press A" in s.note_at("end")
+
+
+# What the robot says about its arms ------------------------------------------------------------
+
+
+def test_the_operator_is_warned_before_the_robot_stops_itself(run, caplog):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.robot.manipulability = 1900.0
+        yield 0.5
+        s.mark("fine")
+        s.robot.manipulability = 2100.0
+        yield 0.1
+        s.robot.manipulability = 100.0
+        yield 0.5
+        s.mark("near")
+        yield WARNING_S
+        s.mark("over")
+        s.set(**NO_GRIPS)
+        s.robot.manipulability = 2100.0
+        yield 0.5
+        s.mark("open")
+
+    s = run(script)
+    assert s.note_at("fine") is None and s.note_at("near") == body_control.NEAR_SINGULAR and s.note_at("over") is None
+    assert s.note_at("open") == body_control.ARM_WILL_MOVE, "it concerns an arm that follows"
+    assert any("right_arm" in record.message and body_control.NEAR_SINGULAR in record.message for record in caplog.records)
+
+
+def hold_back(s, link):
+    """Something in the way keeps this arm where it is."""
+    place = s.robot.poses[link]
+
+    def keep(_):
+        s.robot.poses = {**s.robot.poses, link: place}
+
+    s.clock.every(0.01, 0.0069, keep)
+
+
+def test_a_hand_that_its_arm_cannot_follow_is_explained(run, monkeypatch):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        hold_back(s, RIGHT_ARM)
+        yield from s.move(0.5, right_hand=np.add(HAND_REST, (0.1, 0.0, 0.0)))
+        yield 1.0
+        s.mark("something in the way")
+        RecordingArmLimits.at_limit = {"right"}
+        yield 0.3
+        s.mark("a moment")
+        yield 0.5
+        s.mark("behind")
+        yield from s.move(0.3, right_hand=HAND_REST)
+        yield 0.2
+        s.mark("back")
+
+    monkeypatch.setattr(RecordingArmLimits, "at_limit", frozenset())
+    s = run(script)
+    assert s.note_at("something in the way") is None and s.note_at("a moment") is None
+    assert s.note_at("behind") == body_control.HAND_STAYS_BEHIND and s.note_at("back") is None
+
+
+def test_the_limits_of_the_arms_start_at_every_reset_and_then_close(run):
+    def script(s):
+        yield from s.start()
+        yield 0.5
+        s.mark("squeeze")
+        yield from s.hold(1.0, right_squeeze=1.0)
+
+    s = run(script)
+    right, left = (s.mode.arm_limits[side].calls for side in ("right", "left"))
+    assert right.count("start") == 2 and left.count("start") == 1 and right[0] == left[0] == "start"
+    closings = [call for call in right if call != "start"]
+    assert len(closings) == len(s.sent) - 2
+    assert all(age == pytest.approx(1 / 30, abs=0.01) for _, _, age in closings)
+    np.testing.assert_array_equal(closings[-1][1], np.full(7, 0.5))
 
 
 def test_the_published_state_has_the_measured_and_the_wanted_poses(run):

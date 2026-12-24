@@ -17,9 +17,10 @@ class TargetPosture:
     measured joints.
     """
 
-    def __init__(self, dyn_robot, joint_names: list, torso_reach: TorsoReach):
+    def __init__(self, dyn_robot, joint_names: list, torso_reach: TorsoReach, arm_limits: dict):
+        """`arm_limits`: side -> ArmLimits, those of the command."""
         joint_names = list(joint_names)
-        self.arms = {side: ArmGeometry(dyn_robot, joint_names, side) for side in ("right", "left")}
+        self.arms = {side: ArmGeometry(dyn_robot, joint_names, side, limits) for side, limits in arm_limits.items()}
         self.torso_reach = torso_reach
         self.torso_indices = [joint_names.index(name) for name in TORSO_JOINTS]
 
@@ -60,7 +61,7 @@ class TargetPosture:
             arm = self.arms[side]
             now = joints[arm.indices]
             on_chest = np.linalg.inv(chest) @ hand if reference == "base" else hand
-            there = arm.joints(on_chest, elbow_angles.get(side, arm.swivel(now)), now)
+            there = arm.joints_within_limits(on_chest, elbow_angles.get(side, arm.swivel(now)), now)
             if there is not None:
                 joints[arm.indices] = there
         return joints

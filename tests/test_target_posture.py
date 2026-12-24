@@ -2,7 +2,8 @@
 import numpy as np
 import pytest
 
-from body_command import TORSO_JOINTS, command_limits, pose_from
+from arm_limits import ArmLimits
+from body_command import TORSO_JOINTS, pose_from, torso_and_head_limits
 from fake_robot import translation
 from robot_models import RobotModel
 from target_posture import TargetPosture
@@ -16,9 +17,10 @@ def robot(request):
 
 @pytest.fixture
 def posture(robot):
-    limits = command_limits(robot.dynamics, robot.joint_names)
+    limits = torso_and_head_limits(robot.dynamics, robot.joint_names)
     reach = TorsoReach(robot.dynamics, robot.joint_names, {name: limits[name] for name in TORSO_JOINTS})
-    return TargetPosture(robot.dynamics, robot.joint_names, reach)
+    arm_limits = {side: ArmLimits(robot.dynamics, robot.joint_names, side) for side in ("right", "left")}
+    return TargetPosture(robot.dynamics, robot.joint_names, reach, arm_limits)
 
 
 def hands_at(robot, q, reference):
@@ -94,3 +96,31 @@ def test_a_part_that_cannot_reach_its_target_keeps_its_measured_joints(robot, po
     hands["right"] = "base", translation(2.0, 0, 0) @ hands["right"][1]
     joints = posture.joint_positions(q, robot.pose(q), translation(0, 0, 1.0) @ robot.pose(q), hands, {})
     assert joints == pytest.approx(q, abs=1e-3)
+
+
+def test_the_predicted_arm_keeps_to_the_limits_of_the_command(robot, posture):
+    """Otherwise the distances would be those of a posture that the robot never takes."""
+    now, limits = robot.ready(), posture.arms["right"].limits
+    raised = robot.ready(right_arm_0=-40, right_arm_1=-70, right_arm_3=-90)
+    hands = hands_at(robot, raised, "link_torso_5")
+    angle = posture.arms["right"].swivel(raised[posture.arms["right"].indices])
+    beyond = 0
+    for turned in np.deg2rad([-60, -30, 30, 60]):
+        joints = posture.joint_positions(now, robot.pose(now), robot.pose(now), hands, {"right": angle + turned})
+        arm = joints[posture.arms["right"].indices]
+        assert (arm >= limits.lower - 1e-9).all() and (arm <= limits.upper + 1e-9).all()
+        assert robot.pose(joints, "link_right_arm_6", "link_torso_5") == pytest.approx(hands["right"][1], abs=1e-3)
+        free = posture.arms["right"].joints(hands["right"][1], angle + turned, arm)
+        beyond += bool(((free < limits.lower) | (free > limits.upper)).any())
+    assert beyond
+
+
+def test_no_hand_turns_farther_than_the_limits_of_the_command(robot, posture):
+    now, arm = robot.ready(), posture.arms["right"]
+    if not arm.limits.wrist_can_align:
+        pytest.skip("the command limits no wrist joint here")
+    beyond = robot.pose(robot.ready(right_arm_5=0), "link_right_arm_6")
+    turned = posture.turned_back("right", beyond, now, robot.pose(now))
+    assert turned[:3, 3] == pytest.approx(beyond[:3, 3], abs=1e-9)
+    joints = arm.joints(np.linalg.inv(robot.pose(now)) @ turned, arm.swivel(now[arm.indices]), now[arm.indices])
+    assert joints[5] >= np.deg2rad(15) and np.rad2deg(joints[5]) < 20

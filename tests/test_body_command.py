@@ -9,6 +9,7 @@ from fake_robot import FakeRobot, RecordingBuilder, SentCommand, translation
 from robot_models import RobotModel
 
 import body_command
+from arm_limits import ArmLimits
 from body_command import (BodyCommandBuilder, BodyTargets, SmoothFollower, TargetLimiter, lean_and_yaw, pose_from)
 from grip_control import GripControl
 from settings import Settings
@@ -28,8 +29,13 @@ def model_m():
     return RobotModel("m")
 
 
+def arm_limits(robot):
+    return {side: ArmLimits(robot.dynamics, robot.joint_names, side) for side in ("right", "left")}
+
+
 def limiter_at(robot, pose=None, head=(0.0, 0.0), max_pitch=MAX_PITCH):
-    limiter = TargetLimiter(robot.dynamics, robot.joint_names, robot.name, max_pitch)
+    folded = arm_limits(robot)["right"].folded_reach
+    limiter = TargetLimiter(robot.dynamics, robot.joint_names, robot.name, max_pitch, folded)
     limiter.reset(robot.pose(robot.ready()) if pose is None else pose, head)
     return limiter
 
@@ -219,7 +225,7 @@ def test_head_stays_within_the_limits_of_the_model():
     fake = FakeRobot()
     fake.joint_range = np.deg2rad(30)
     names = list(rby.Model_M().robot_joint_names)
-    limiter = TargetLimiter(fake.get_dynamics(), names, "m", MAX_PITCH)
+    limiter = TargetLimiter(fake.get_dynamics(), names, "m", MAX_PITCH, 0.2)
     limiter.reset(torso(), np.deg2rad([31, 0]))
     first = limiter.limit_head(np.deg2rad([80, -80]), DT)
     assert np.rad2deg(first[0]) <= 29 + 1e-9, "the robot refuses a target beyond its limit"
@@ -494,7 +500,7 @@ def recorder():
 def build(recorder, robot, no_head=False, **changes):
     targets = BodyTargets(**{"torso": torso(), "right_hand": translation(0.4, -0.2, 0.9),
                              "left_hand": translation(0.4, 0.2, 0.9), "head": np.array([0.1, 0.2]), **changes})
-    builder = BodyCommandBuilder(recorder, robot.dynamics, robot.joint_names, DT)
+    builder = BodyCommandBuilder(recorder, robot.dynamics, robot.joint_names, DT, arm_limits(robot))
     return builder.build(targets, no_head)
 
 
@@ -525,8 +531,8 @@ def test_head_is_left_out_on_request(recorder, robot):
     assert sent(build(recorder, robot, head=None)).head is None
 
 
-def test_gains_and_limits_are_those_of_the_grip_mode(recorder, robot):
-    """Everything but the times, which follow the higher command rate."""
+def test_gains_are_those_of_the_grip_mode(recorder, robot):
+    """Everything but the times, which follow the higher command rate, and the limits of the arms."""
     args = fake_robot.teleop.parse_args(["--local_ip", "127.0.0.1", "--meta_quest_ip", "127.0.0.1"])
     state = fake_robot.teleop.VRControlState()
     grip_mode = GripControl(recorder, args, robot.dynamics, robot.joint_names, state)
@@ -535,7 +541,8 @@ def test_gains_and_limits_are_those_of_the_grip_mode(recorder, robot):
     expected, actual = parts(grip_mode.command()), parts(build(recorder, robot))
     for part, calls in expected.items():
         assert calls.keys() == actual[part].keys()
-        for name in calls.keys() - {"set_command_header", "set_minimum_time"}:
+        skipped = {"add_joint_limit"} if part != "torso" else set()
+        for name in calls.keys() - {"set_command_header", "set_minimum_time"} - skipped:
             for want, got in zip(calls[name], actual[part][name], strict=False):
                 assert np.all(np.asarray(want) == np.asarray(got)), (part, name)
     assert actual["torso"]["set_minimum_time"] == (pytest.approx(1.02 / 30),)
@@ -553,15 +560,29 @@ def test_elbow_target_is_weak_but_not_ignored(recorder, robot):
 def test_joint_limits_never_exceed_the_model(recorder, robot):
     fake = FakeRobot()
     fake.joint_range = 1.0
-    limits = sent(BodyCommandBuilder(recorder, fake.get_dynamics(), robot.joint_names, DT).build(
+    limits = sent(BodyCommandBuilder(recorder, fake.get_dynamics(), robot.joint_names, DT, arm_limits(robot)).build(
         BodyTargets(torso(), translation(0.4, -0.2, 0.9), translation(0.4, 0.2, 0.9)))).joint_limits
-    assert limits == {"torso_1": (-0.523598776, 1.0), "torso_2": (-1.0, -0.2),
-                      "right_arm_3": (-1.0, -0.5), "left_arm_3": (-1.0, -0.5)}
+    assert {name: limit for name, limit in limits.items() if name.startswith("torso")} == {
+        "torso_1": (-0.523598776, 1.0), "torso_2": (-1.0, -0.2)}
+
+
+def test_the_command_has_the_arm_limits_that_hold_now(recorder, robot):
+    limits = arm_limits(robot)
+    builder = BodyCommandBuilder(recorder, robot.dynamics, robot.joint_names, DT, limits)
+
+    def in_command(side):
+        command = sent(builder.build(BodyTargets(torso(), translation(0.4, -0.2, 0.9), translation(0.4, 0.2, 0.9))))
+        return {name: limit for name, limit in command.joint_limits.items() if name.startswith(side)}
+
+    before = {side: in_command(side) for side in limits}
+    outside = np.deg2rad([0, -95, 0, -90, 0, 30, 0])
+    limits["right"].start(outside)
+    assert in_command("right")["right_arm_1"][0] < outside[1] and in_command("left") == before["left"]
 
 
 def test_real_sdk_builds_the_command(robot):
     targets = BodyTargets(torso(), translation(0.4, -0.2, 0.9), translation(0.4, 0.2, 0.9), head=[0.0, 0.1],
                           right_elbow=np.zeros(7))
-    command = BodyCommandBuilder(rby, robot.dynamics, robot.joint_names, DT).build(targets, no_head=False)
+    command = BodyCommandBuilder(rby, robot.dynamics, robot.joint_names, DT, arm_limits(robot)).build(targets, no_head=False)
     assert isinstance(rby.RobotCommandBuilder().set_command(command), rby.RobotCommandBuilder)
     assert Settings.dt == 0.1, "the grip mode keeps its own period"

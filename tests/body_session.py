@@ -35,6 +35,7 @@ from body_input import CORE_JOINTS, ROBOT_FROM_WEBXR
 FRAME_S = 1 / 72
 SIDES = ("right", "left")
 LINKS = {"torso": TORSO, "right": RIGHT_ARM, "left": LEFT_ARM}
+PARTS = {TORSO: "torso", RIGHT_ARM: "right_arm", LEFT_ARM: "left_arm"}  # as the robot calls them
 GRIPS = {"right_squeeze": 1.0, "left_squeeze": 1.0}
 NO_GRIPS = {"right_squeeze": 0.0, "left_squeeze": 0.0}
 
@@ -47,7 +48,7 @@ class RecordingLimiter:
     nearest = ()
     reach = None  # only TargetPosture uses it
 
-    def __init__(self, dyn_robot, joint_names, model, torso_max_pitch):
+    def __init__(self, dyn_robot, joint_names, model, torso_max_pitch, folded_reach):
         self.model, self.torso_max_pitch, self.calls = model, torso_max_pitch, []
 
     def reset(self, torso_pose, head):
@@ -86,8 +87,27 @@ class RecordingLimiter:
         return self.out_of_reach
 
 
+class RecordingArmLimits:
+    """Limits nothing: the fake dynamics know no joint axes."""
+
+    folded_reach, stretched_reach = 0.2, 0.55
+    at_limit = frozenset()  # sides
+
+    def __init__(self, dyn_robot, joint_names, side):
+        self.side, self.calls = side, []
+
+    def start(self, joints):
+        self.calls.append("start")
+
+    def close_behind(self, planned, age_s):
+        self.calls.append(("close", np.array(planned), age_s))
+
+    def is_reached(self, planned):
+        return self.side in self.at_limit
+
+
 class MeasuredPosture:
-    def __init__(self, dyn_robot, joint_names, torso_reach):
+    def __init__(self, dyn_robot, joint_names, torso_reach, arm_limits):
         pass
 
     def on_the_way(self, measured, torso_measured, torso_target, hands, elbow_angles):
@@ -100,7 +120,7 @@ class MeasuredPosture:
 class RecordingElbow:
     angle = None
 
-    def __init__(self, dyn_robot, joint_names, side):
+    def __init__(self, dyn_robot, joint_names, side, limits):
         self.side, self.calls = side, []
 
     def reset(self):
@@ -120,7 +140,7 @@ class RecordingElbow:
 
 
 class PassingBuilder:
-    def __init__(self, rby_module, dyn_robot, joint_names, period_s):
+    def __init__(self, rby_module, dyn_robot, joint_names, period_s, arm_limits):
         self.period_s = period_s
 
     def build(self, targets, no_head):
@@ -143,8 +163,14 @@ class Sent:
         return pose if getattr(self.targets, f"{part}_reference") == "base" else self.measured[TORSO] @ pose
 
 
+BODY = "component_based_command.body_command.body_component_based_command"
+
+
 class FollowingRobot(TracedRobot):
     """Goes to its last target with a lag while a stream is open, and integrates its base velocity."""
+
+    restart_s = 0.1  # from the end of a stream until the robot is ready for the next one, as in the simulator
+    manipulability = 100.0
 
     def __init__(self, clock, version="1.3"):
         super().__init__(clock)
@@ -153,6 +179,18 @@ class FollowingRobot(TracedRobot):
         self.history = [dict(READY_POSES)]
         self.version, self.following, self.publishes = version, None, True
         self.on_command = lambda targets: None
+        self.ended = set()  # parts ("torso", "right_arm", "left_arm") that ignore the rest of this stream
+        self.busy_until = 0.0
+
+    def end_part(self, *parts):
+        """The robot gives them up by itself, as it does when it finds no joint motion in time."""
+        self.ended |= set(parts)
+
+    def wait_for_control_ready(self, timeout_ms):
+        waits = min(timeout_ms / 1000, max(0.0, self.busy_until - self.clock.now))
+        if waits:
+            self.clock.sleep(waits)
+        return self.ready and not self.fault and self.enabled and self.clock.now >= self.busy_until - 1e-9
 
     def get_robot_info(self):
         return types.SimpleNamespace(robot_model_version=self.version)
@@ -160,13 +198,13 @@ class FollowingRobot(TracedRobot):
     def note(self, event):
         super().note(event)
         if event == "stream.cancel":
-            self.following = None
+            self.following, self.busy_until = None, self.clock.now + self.restart_s
 
     def start_state_update(self, callback, rate):
         self.state_rate = rate
 
         def publish(_):
-            if self.following is not None:
+            if self.following is not None and not self.fault:
                 self._follow(self.following, 1 / rate)
                 self._drive(self.following, 1 / rate)
             q = self._measure()
@@ -176,7 +214,9 @@ class FollowingRobot(TracedRobot):
         self.clock.every(1 / rate, 0.007, publish)
 
     def create_command_stream(self):
+        assert self.wait_for_control_ready(0), "the robot refuses a second stream"
         self.note("stream.create")
+        self.ended.clear()
         return self
 
     def _measure(self):
@@ -194,10 +234,19 @@ class FollowingRobot(TracedRobot):
         if targets is None:
             self.note("ready.start")
             return fake_robot.FakeReadyMotion(self)
+        if self.fault or self.stream_error:
+            raise RuntimeError("This command stream is expired")
         self.following = targets
         self.on_command(targets)
         self.clock.sleep(self.send_delay_s)
-        return fake_robot.command_feedback(*self.finished_parts)
+        return fake_robot.command_feedback(*self.finished_parts, *(f"{BODY}.{part}_command" for part in self.ended),
+                                           values=self._report())
+
+    def _report(self):
+        """What it says about its arms: path in the feedback -> value."""
+        arms = [f"{BODY}.{side}_arm_command.cartesian_impedance_control_command" for side in SIDES]
+        return {f"{arm}.{name}": value for arm in arms
+                for name, value in (("set_position", np.full(7, 0.5)), ("manipulability", self.manipulability))}
 
     def cancel(self):
         self.note("stream.cancel")
@@ -208,6 +257,8 @@ class FollowingRobot(TracedRobot):
                  **{LINKS[side]: poses[TORSO if getattr(targets, f"{side}_reference") == TORSO else "base"]
                     @ getattr(targets, f"{side}_hand") for side in ("right", "left")}}
         for link, goal in goals.items():
+            if PARTS[link] in self.ended:
+                continue
             moved = np.eye(4)
             moved[:3, :3] = Slerp([0, 1], Rotation.from_matrix([poses[link][:3, :3], goal[:3, :3]]))(0.3).as_matrix()
             moved[:3, 3] = 0.7 * poses[link][:3, 3] + 0.3 * goal[:3, 3]
@@ -223,10 +274,16 @@ class JointedRobot(FollowingRobot):
     """Has the kinematics and joint limits of a robot model, and reads its targets from the commands of the SDK.
 
     It solves for its joints step by step, as the robot does, and independently of the closed forms in python/.
-    It has no mass: nothing about forces or balance can be learned from it.
+    It has no mass: nothing about forces or balance can be learned from it. The joints that it plans with and the
+    measured ones are the same.
+    As the robot does, it gives up an arm with a joint outside the limits of the command, and stops with a fault when
+    an arm comes close to a singular posture.
     """
 
     HAND_GAIN, POSTURE_GAIN = 20.0, 4.0  # 1/s
+    stuck_deg = {}  # joint -> angle where something in the way keeps it when the arms go to the ready pose
+    OUTSIDE = np.deg2rad(0.1)
+    SINGULAR = 1e4
     # How late the arms and the torso follow (s). In the MuJoCo simulator, robot software 0.10.6: about 0.5 and 0.25.
     arm_delay_s = torso_delay_s = 0.0
 
@@ -244,6 +301,8 @@ class JointedRobot(FollowingRobot):
         self.lower, self.upper, self.speed = (np.array(limit(self.state)) for limit in (
             dynamics.get_limit_q_lower, dynamics.get_limit_q_upper, dynamics.get_limit_qdot_upper))
         self.joint_history = []  # (time, joint positions)
+        self.arm_reports = []  # (time, side -> the number that is tested for a singular posture)
+        self.command_limits = (self.lower.copy(), self.upper.copy())
         self._update_poses()
 
     def model(self):
@@ -255,7 +314,7 @@ class JointedRobot(FollowingRobot):
     def note(self, event):
         super().note(event)
         if event == "ready.done":
-            self.q = self.robot_model.ready()
+            self.q = self.robot_model.ready(**self.stuck_deg)
             self._update_poses()
 
     def _update_poses(self):
@@ -287,7 +346,33 @@ class JointedRobot(FollowingRobot):
             base_velocity=(*sent.base_linear.tolist(), sent.base_angular), **elbows,
             reset_reference=frozenset(part for part, link in LINKS.items() if sent.resets[link]))
         self.received.append((self.clock.now, targets, postures))
+        self.command_limits = (self.lower.copy(), self.upper.copy())
+        for joint, (lower, upper) in sent.joint_limits.items():
+            index = self.robot_model.joint_names.index(joint)
+            self.command_limits[0][index], self.command_limits[1][index] = lower, upper
+        for link in (RIGHT_ARM, LEFT_ARM):
+            q, lower, upper = (values[self.columns[link]] for values in (self.q, *self.command_limits))
+            if np.any((q < lower - self.OUTSIDE) | (q > upper + self.OUTSIDE)):
+                self.end_part(PARTS[link])
         return targets
+
+    def _report(self):
+        report, numbers = {}, {}
+        for side in SIDES:
+            index = self.links.index(LINKS[side])
+            jacobian = np.array(self.robot_model.dynamics.compute_space_jacobian(
+                self.state, self.links.index(TORSO), index))[:, self.columns[LINKS[side]]]
+            at = np.array(self.robot_model.dynamics.compute_transformation(self.state, self.links.index(TORSO), index))
+            jacobian[3:] += np.cross(jacobian[:3], at[:3, 3], axis=0)  # the velocity of the hand, not at the origin
+            sizes = np.linalg.svd(jacobian, compute_uv=False)
+            numbers[side] = float((sizes[0] / max(sizes[-1], 1e-9)) ** 2)
+            arm = f"{BODY}.{side}_arm_command.cartesian_impedance_control_command"
+            report[f"{arm}.set_position"] = self.q[self.columns[LINKS[side]]].copy()
+            report[f"{arm}.manipulability"] = numbers[side]
+        self.arm_reports.append((self.clock.now, numbers))
+        if max(numbers.values()) > self.SINGULAR:
+            self.fault = "MinorFault"
+        return report
 
     def _received(self, delay_s):
         """What was sent so long ago in this stream, or at its beginning."""
@@ -296,10 +381,13 @@ class JointedRobot(FollowingRobot):
         return ([entry for entry in stream if entry[0] <= self.clock.now - delay_s] or stream[:1])[-1]
 
     def _follow(self, targets, dt):
-        self._reach(TORSO, "base", self._received(self.torso_delay_s)[1].torso, None, dt)
-        self._update_poses()
+        if "torso" not in self.ended:
+            self._reach(TORSO, "base", self._received(self.torso_delay_s)[1].torso, None, dt)
+            self._update_poses()
         _, late, postures = self._received(self.arm_delay_s)
         for side in SIDES:
+            if PARTS[LINKS[side]] in self.ended:
+                continue
             self._reach(LINKS[side], getattr(late, f"{side}_reference"), getattr(late, f"{side}_hand"),
                         postures[side], dt)
         if targets.head is not None:
@@ -314,13 +402,22 @@ class JointedRobot(FollowingRobot):
         shift = (goal[:3, 3] - pose[:3, 3]) * self.HAND_GAIN
         jacobian = np.array(self.robot_model.dynamics.compute_space_jacobian(
             self.state, self.links.index(reference), self.links.index(link)))[:, columns]
-        # A space Jacobian gives the velocity of the point at the origin.
-        inverse = jacobian.T @ np.linalg.inv(jacobian @ jacobian.T + 1e-6 * np.eye(6))
-        velocity = inverse @ np.r_[turn, shift - np.cross(turn, pose[:3, 3])]
-        if posture is not None:
-            velocity += (np.eye(7) - inverse @ jacobian) @ (posture - self.q[columns]) * self.POSTURE_GAIN
-        velocity /= max(1.0, np.max(np.abs(velocity) / self.speed[columns]))
-        self.q[columns] = np.clip(self.q[columns] + velocity * dt, self.lower[columns], self.upper[columns])
+        lower, upper = (np.array(limits[columns]) for limits in self.command_limits)
+        free = np.ones(len(columns), dtype=bool)
+        for _ in range(3):  # joints that stand at a limit leave the hand to the others
+            # A space Jacobian gives the velocity of the point at the origin.
+            inverse = (jacobian * free).T @ np.linalg.inv((jacobian * free) @ jacobian.T + 1e-6 * np.eye(6))
+            velocity = inverse @ np.r_[turn, shift - np.cross(turn, pose[:3, 3])]
+            if posture is not None:
+                wanted = (posture - self.q[columns]) * self.POSTURE_GAIN * free
+                velocity += wanted - inverse @ (jacobian @ wanted)
+            velocity /= max(1.0, np.max(np.abs(velocity) / self.speed[columns]))
+            moved = self.q[columns] + velocity * dt
+            stuck = free & ((moved < lower) & (velocity < 0) | (moved > upper) & (velocity > 0))
+            if not stuck.any():
+                break
+            free &= ~stuck
+        self.q[columns] = np.clip(moved, np.minimum(lower, self.q[columns]), np.maximum(upper, self.q[columns]))
 
 
 @dataclass
@@ -377,6 +474,7 @@ class BodySession:
         self.robot = FollowingRobot(self.clock, version) if model is None else JointedRobot(self.clock, model, version)
         self.converter = PacketConverter(body_tracking=True)
         self.tick_seconds = []  # of computing, for each step() with its command()
+        self.tick_times = []
         self.sent, self.statuses, self.marks, self.failure = [], [], {}, None
         self._script, self._resume_at, self._frozen_body, self._frames = script(self), 0.4, None, 0
         self._last_head = None
@@ -516,6 +614,7 @@ class BodySession:
         step, command = mode.step, mode.command
 
         def timed_step(*arguments):
+            self.tick_times.append(self.clock.now)
             start = time.thread_time()
             step(*arguments)
             self.tick_seconds.append(time.thread_time() - start)
@@ -553,6 +652,7 @@ class BodySession:
         for user in (fake_robot, vr_input, dry_run, body_control):
             monkeypatch.setattr(user, "time", main.time)
         if self.model is None:
+            monkeypatch.setattr(body_control, "ArmLimits", RecordingArmLimits)
             monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)
             monkeypatch.setattr(body_control, "BodyCommandBuilder", PassingBuilder)
             monkeypatch.setattr(body_control, "ElbowHint", RecordingElbow)
