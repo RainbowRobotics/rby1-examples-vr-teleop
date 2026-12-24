@@ -140,13 +140,15 @@ venv/bin/python python/main.py --webxr --rby1_model m --body_tracking
 What is different:
 
 - **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
-- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. The arms stop about 5 cm away from the torso. This comes from a simplified model of the robot without the things in its hands, so take care not to lean or turn over your hands.
+- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. **Keep your hands away from your chest, and do not lean or turn over them.** The program tries to keep the arms 5 cm away from the torso, but this is no protection: with fast, turning hands near a moving torso only 1 to 4 cm were left in the simulator. It knows neither the grippers nor what they hold.
 - **The robot's hand cannot come as close to the shoulder as yours.** It stops where the robot's elbow is bent as far as it goes.
-- **The two arms are not kept apart from each other.** With Model M the arms can touch when its hands are less than about 0.25 m apart, with `--disable elbow` already at 0.4 m.
+- **The two arms can hit each other. Nothing keeps them apart**, because two hands have to be able to work on one thing. With Model M they can touch when its hands are less than about 0.25 m apart, with `--disable elbow` already at 0.4 m. Do not cross your arms.
+- **The robot's hand turns less far than yours**, with version 1.3 much less. At the end of its wrist it keeps its place and stops turning. With your elbow or hand at another place it can turn farther.
 - **When the two arms come close to each other, the elbows stop following yours** and take the robot's own posture, so that they do not push the arms together. The hands go on, but with version 1.3 they can then be up to 3 cm off. At a hand distance of about 0.4 m (version 1.3) or 0.3 m (versions 1.0 to 1.2) about half of your elbow motion is left.
 - **Face the way the robot's chest does when you squeeze.** If your shoulders are turned by more than 30° against it, nothing follows, and the panel says which way to turn. After walking to another place, press right A again.
 - **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
-- **After your body was lost** ("Body lost"), the torso stops at once and the arms within a second. Release the grips and squeeze again.
+- **After your body was lost** ("Body lost"), the program stops moving the targets of the torso at once and those of the arms within a second. The robot is behind its targets and comes to rest later: in the simulator 1.4 to 3.3 s after the loss, its hands up to 16 cm farther. Release the grips and squeeze again.
+- **The robot can stop following by itself.** It sometimes ends the command of an arm or of the torso without a reason that the program could see, in the simulator every one to four minutes. Then the program stops everything and the panel says "The robot stopped following: ...". Press right A to start again.
 - The torso's target moves at up to 0.3 m/s and 45°/s (the torso itself can be faster for a moment, up to 0.45 m/s in the simulator), forward to 0.30 m (Model A 0.15 m), less while the base drives. Within this range it still cannot take every posture: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
 
 ### First run
@@ -172,6 +174,8 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | --- | --- |
 | "Arm length not measured" | hold both arms straight forward, the controllers in view, and keep them there after right A |
 | "The headset does not see your body" | face forward, step away from walls and desks, press right A again |
+| "An arm stays away from the ready pose" | nothing follows yet. Look for what holds the arm back: something in its way or a load in its hand. Without it, right A starts as usual. If the arm still stays away, right A starts from where the arms are |
+| "The arms do not come to rest in the ready pose" | nothing follows yet. Look at the robot, then stretch both arms forward and press right A again |
 | "Body lost", "Not following" | release the grips, then squeeze again |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
 | "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
@@ -200,8 +204,8 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | --- | --- | --- |
 | Right B | control stream ends | stops |
 | Headset off or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
-| Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too |
-| With `--body_tracking`: body not tracked for 0.2 s, or it jumps | torso stops, arms stop within 1 s; both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms stop |
+| Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too, and counts again once you have let go of it or squeezed that grip again |
+| With `--body_tracking`: body not tracked for 0.2 s, or it jumps | the torso gets no new targets, the arms none after 1 s, and the robot comes to rest behind them ([how far](#controls)); both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms get no new targets |
 | With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
