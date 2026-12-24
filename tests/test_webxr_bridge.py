@@ -196,7 +196,8 @@ def test_check_mode_never_sends_to_a_robot_program(bridge):
 
 
 @pytest.mark.parametrize("options, expected", [
-    ((), {}), (("--body",), {"body": True}), (("--session", "vr"), {"session": "vr"})])
+    ((), {}), (("--body",), {"body": True, "neck": True}), (("--session", "vr"), {"session": "vr"}),
+    (("--check",), {"neck": True}), (("--check", "--body", "--log", "/dev/null"), {"body": True})])
 def test_the_page_is_told_only_what_was_asked_for(bridge, options, expected):
     server = bridge("--no_pin", *options)
 
@@ -222,6 +223,30 @@ def test_body_reaches_the_robot_program(bridge):
         assert received[-1]["body"]["neck"][:3] == [0.1, 1.2, 0.3]
 
     with_http(scenario)
+
+
+def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
+    server = bridge("--no_pin", "--body")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a", note="not shown")
+        await stream(page, {"right": hand()}, wear="head")
+        robot.announce(state="press_a", note="Stretch both arms")
+        await stream(page, {"right": hand()}, wear="neck")
+        robot.announce(state="teleoperation", right=True)
+        task = asyncio.create_task(stream(page, {"right": hand()}, 1.2, wear="neck"))
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        assert received[-1]["wear"] == "neck"
+
+    with_http(scenario)
+    server.stop()
+    lines = [line.split(" - ")[-1].strip() for line in server.process.stdout if "Robot: " in line or "headset" in line]
+    assert lines == ["The headset is now around the neck", "Robot: ready, right A starts. Stretch both arms",
+                     "Robot: teleoperation"]
 
 
 def test_the_measurement_labels_the_log(bridge, tmp_path):

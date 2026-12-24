@@ -8,6 +8,7 @@ A frame: {"type": "frame", "time": ms, "tick": [id, received at ms] or null,
           "axes": [...]}}}        pose = [x, y, z, qx, qy, qz, qw]
 With body tracking also "body": {joint: pose} of BODY_JOINTS, or null while the headset loses the
 body; without the key the browser gives none. "session" is then the WebXR session mode.
+"wear" is "neck" while the headset hangs around the operator's neck, otherwise "head".
 """
 import math
 from collections import deque
@@ -61,6 +62,11 @@ def parse_body(body):
         return None
     poses[:, 3:] /= norms[:, None]
     return poses
+
+
+def parse_wear(message):
+    """How the headset is worn, in a frame or a packet: "neck", or "head" for everything else."""
+    return "neck" if message.get("wear") == "neck" else "head"
 
 
 def controller_pose(grip):
@@ -155,6 +161,8 @@ class PacketConverter:
         body = parse_body(frame.get("body"))
         if body is not None:
             packet["body"] = dict(zip(BODY_JOINTS, (body * UNITY_FROM_WEBXR_POSE).round(5).tolist()))
+        if parse_wear(frame) == "neck":
+            packet["wear"] = "neck"
         if "left" not in packet["hands"]:
             self._power_off.interrupt()
         return packet

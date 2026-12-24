@@ -110,6 +110,7 @@ and give way to a contact. With this option **they do not give way**; the motors
 
 **…let the robot follow your whole body** (trial version, **not yet checked on a robot**): on a Quest 3 or 3S add
 `--body_tracking`. The controls change: read [Body tracking](docs/webxr.md#body-tracking) first and begin with `--dry_run`.
+You can then also wear the headset [around the neck](docs/webxr.md#headset-around-the-neck) and look at the robot directly.
 
 ```bash
 venv/bin/python python/main.py --webxr --rby1_model m --body_tracking --dry_run

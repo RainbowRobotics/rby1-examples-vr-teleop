@@ -6,10 +6,12 @@ Both the Unity app and webxr_bridge.py send this JSON:
 Poses use Unity axes (x right, y up, z forward), rotations are [x, y, z, w].
 The bridge adds two optional keys: "paused": true when the operator cannot see the
 robot, and "tracked": false on a hand whose pose is only the last known one. With body
-tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS.
+tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS,
+and "wear": "neck" while the headset hangs around the neck instead of sitting on the face.
 
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
+    so is another way to wear the headset, because its pose then means something else;
   * after an interruption a control counts only once it has been seen released;
     for a grip and a click of the stick, a controller that was not tracked is an interruption too;
   * the stop button (right B) always counts;
@@ -26,7 +28,7 @@ from typing import Optional
 
 import numpy as np
 
-from webxr_packet import BODY_JOINTS
+from webxr_packet import BODY_JOINTS, parse_wear
 
 STALE_AFTER_S = 0.2
 BUTTON_EXPIRES_AFTER_S = 0.3
@@ -59,6 +61,8 @@ class OperatorInput:
     tracked: frozenset = frozenset()
     # The headset's time of the newest packet in seconds: only differences mean something.
     measured_at: Optional[float] = None
+    # How the operator wears the headset: "head" (on the face) or "neck" (hanging from the neck).
+    wear: str = "head"
 
 
 class PoseFilter:
@@ -109,6 +113,8 @@ class VRInput:
         self._body = None
         self._tracked = frozenset()
         self._measured_at = None
+        self._wear = "head"
+        self._wear_changed = False
         self._last_packet = None
         self._paused = True
         # Controls that must be seen released before they count again.
@@ -134,7 +140,7 @@ class VRInput:
         """Returns the input for this tick and clears the events it reports."""
         now = time.monotonic()
         with self._lock:
-            interrupted = self._is_interrupted(now)
+            interrupted = self._is_interrupted(now) or self._wear_changed
             if interrupted:
                 self._interrupt()
             result = OperatorInput(
@@ -146,7 +152,9 @@ class VRInput:
                 stop_pressed=self._stop_pressed,
                 body=self._body,
                 tracked=self._tracked,
-                measured_at=self._measured_at)
+                measured_at=self._measured_at,
+                wear=self._wear)
+            self._wear_changed = False
             self._released.clear()
             self._start_pressed_at = None
             self._stop_pressed = False
@@ -155,7 +163,7 @@ class VRInput:
     def must_stop(self):
         """True when a motion in progress has to end. Leaves the events for read()."""
         with self._lock:
-            return self._stop_pressed or self._is_interrupted(time.monotonic())
+            return self._stop_pressed or self._wear_changed or self._is_interrupted(time.monotonic())
 
     @property
     def status(self):
@@ -231,13 +239,18 @@ class VRInput:
             timestamp = _finite(packet["timestamp"]) if "timestamp" in packet else None
             hands = {side: _parse_hand(hands[side]) for side in ("right", "left") if side in hands}
             head = _parse_pose(packet.get("head"))
+            # A paused packet says nothing about the headset.
+            wear = None if paused else parse_wear(packet)
         except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
             self._warn("packet", f"Ignoring an invalid packet: {error!r}")
             return
         body = self._read_body(packet.get("body"))
         now = time.monotonic()
         with self._lock:
-            if paused or self._is_stale(now):
+            changed = wear not in (None, self._wear)
+            if changed:
+                self._wear, self._wear_changed = wear, True  # read() has to see it as well
+            if paused or changed or self._is_stale(now):
                 self._interrupt()
             self._last_packet = now
             self._paused = paused

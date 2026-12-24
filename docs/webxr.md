@@ -30,6 +30,8 @@ Then squeeze a grip, move the hand about 30 cm forward and release. The headset 
 
 Take the headset off, or open its menu: `input paused` must appear. `input paused: no input` while you wear it means that the network stalled.
 
+The page also offers to test the headset [around the neck](#headset-around-the-neck).
+
 `--log FILE` writes every frame as one JSON line, for a closer look.
 
 ## Measure body tracking
@@ -180,6 +182,72 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
 | "The robot stopped following: ..." | press right A to start again from the ready pose |
 
+## Headset around the neck
+
+With `--body_tracking` the page asks how you wear the headset: **On the face**, the usual way, or **Around the neck**.
+Around the neck you look at the robot directly, for example during long work. The choice is made before **Start VR**, holds
+until you leave VR, and is "On the face" again each time the page is loaded.
+
+> **Not yet checked on a headset**, only with an emulated one. It is not confirmed that the browser keeps the session
+> running, or that the cameras see your hands from there. [Test it without a robot](#test-it-first) first.
+
+| | On the face | Around the neck |
+| --- | --- | --- |
+| The robot's head | looks where you look | stays still |
+| The torso follows | your chest | the headset on your chest |
+| Your shoulders are | measured by body tracking | estimated from the headset |
+| Elbows, and the base following your steps | yes | no. The sticks move the base while a grip is held |
+| Messages | panel in the headset | sound, vibration and the PC's terminal |
+| **Taking the headset off** | **stops the robot** | **does not stop it: only opening the grips or right B does** |
+
+### Prepare the headset
+
+1. **Keep it awake.** Cover the sensor between the lenses with tape. Otherwise the headset falls asleep within seconds after you take it off. Meta Quest Developer Hub can switch the sensor off too (Device Actions, Proximity Sensor), but it comes back some minutes after the program is disconnected.
+2. Open the page, choose **Around the neck**, press **Start VR**.
+3. Hang the headset around your neck: tight and upright on the chest, the cameras forward. If it swings, the robot's torso swings with it.
+4. Keep your hands in front of the headset, where its cameras see the controllers.
+
+Take the tape off afterwards, or the headset runs its battery down.
+
+### Test it first
+
+```bash
+venv/bin/python python/webxr_bridge.py --check
+```
+
+Choose **Around the neck**, press **Start VR**, hang the headset up, hold both grips and move your hands through the whole range in which you want to work, for some minutes. Every 5 seconds the terminal shows, on one line:
+
+```
+around the neck: visible for 185 s, longest gap 0.1 s | headset tracked 100.0 %, longest loss 0.0 s
+  | right hand tracked 99.6 %, longest loss 0.2 s, seen 18 to 61 cm away and -42 to +8 cm high | left hand ...
+```
+
+| Value | Good (proposed) | Otherwise |
+| --- | --- | --- |
+| `visible for` | as long as you work. The line appears once more when it ends | the headset fell asleep: cover the sensor |
+| `longest gap` | below 0.2 s | network, or the headset paused |
+| `headset tracked` | 100 % | more light, nothing in front of the cameras |
+| `right hand`, `left hand` | 99 %, longest loss below 0.2 s. Counts only while that grip is held | keep the hands within the distance and height that are shown; hang the headset higher or straighter |
+
+### Sound and vibration
+
+Both controllers vibrate in the rhythm of the sound.
+
+| You feel and hear | Meaning |
+| --- | --- |
+| short, long, rising | teleoperation has started |
+| 1 long, falling | stopped |
+| 3 short | a message: a start or a squeeze is refused, or you have to do something. The text is in the terminal. While the robot follows, a reminder is heard once |
+| 3 long, low | connection or tracking lost: network, headset asleep or in its menu, headset or a controller in use not tracked. Without controllers there is only the sound |
+| 1 short | it is back. Release the grips, then squeeze again |
+| 1 very long, low | the motor power (48 V) is being cut |
+
+The terminal shows the same as lines that begin with `Robot:`.
+
+### Drive
+
+As in [Body tracking](#body-tracking): **right A** with both arms stretched forward, then a grip for each arm, both grips for the torso too. The direction from the headset to your hands when you press right A becomes the robot's forward. After any loss, and after each change of how you wear the headset, nothing moves until you squeeze again.
+
 ## Start at boot
 
 ```bash
@@ -197,9 +265,10 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | Event | Arms and torso | Base |
 | --- | --- | --- |
 | Right B | control stream ends | stops |
-| Headset off or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
+| Headset off (not [around the neck](#headset-around-the-neck)) or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
 | Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too |
 | With `--body_tracking`: body not tracked for 0.2 s, or it jumps | torso stops, arms stop within 1 s; both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms stop |
+| Headset [around the neck](#headset-around-the-neck): its position is not tracked | hold their pose and follow again only after a new squeeze | stops |
 | With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
@@ -243,4 +312,4 @@ venv/bin/pip install --no-index --find-links wheels -r python/requirements.txt
 
 ## Use the bridge with your own program
 
-`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
+`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. `"wear": "neck"` means that the headset hangs around the neck; the key is missing otherwise. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
