@@ -15,18 +15,18 @@ from typing import Optional
 import numpy as np
 
 from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
-from body_input import SIDES, BodyGuard, body_pose, body_state, body_yaw, controller_state, head_state
+from body_input import SIDES, controller_state, head_state
 from command_feedback import finished_parts
 from control_mode import ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
 from grip_control import T_conv, heading, pose_to_se3
-from rby1_xr_teleop.core import XrTeleopCore
 from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.state import RobotState as CoreState
 from rby1_xr_teleop.xr_frame import ControllerState, XRFrame
 from settings import Settings
+from trunk import STRETCH_ARMS, BodyTrunk, HeadsetTrunk
 from vr_control_state import VRControlState
 from vr_input import GRIP_PRESSED, STICK_RELEASED, OperatorInput
 
@@ -44,13 +44,10 @@ WARNING_PERIOD_S = 1.0
 BASE_BRAKES_S = 0.5  # the robot limits the acceleration, so the base moves on after the last velocity
 BASE_TURN_PER_SPEED = 2.0  # rad/s of turning for each m/s of --base_speed, as in the core's defaults
 
-STRETCH_ARMS = "Stretch both arms straight forward, then press A"
 KEEP_ARMS_STRETCHED = "Keep both arms stretched forward"
 NO_ARM_LENGTH = "Arm length not measured. " + STRETCH_ARMS
-NO_BODY = "The headset does not see your body. Face forward, then press A"
 NO_START = "The robot did not start following. " + STRETCH_ARMS
 SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
-BODY_LOST = "Body lost. Release the grips, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
 STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again"
 TURN_LEFT = "Turn left until you face the way the robot's chest does, then squeeze again"
@@ -59,6 +56,7 @@ ARM_IS_CLOSE = "An arm is close to the robot's body and comes no closer"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
+WEAR_CHANGED = "The way to wear the headset has changed. " + STRETCH_ARMS
 
 # Links of the dynamics state, by their index.
 LINKS = ["base", "link_torso_5", "link_right_arm_6", "link_left_arm_6", "link_right_arm_0", "link_left_arm_0"]
@@ -74,24 +72,28 @@ def arm_version(robot_version: str) -> str:
     return "1.3" if version[1] == "3" else "1.2"
 
 
-def core_settings(args: argparse.Namespace) -> XrTeleopSettings:
+def core_settings(args: argparse.Namespace, wear: str = "head") -> XrTeleopSettings:
     drives = args.base_speed > 0
     speed = args.base_speed if drives else 1.0  # the core refuses 0, also for a base that is not used
     everywhere = {"torso_pos_min": [-10.0] * 3, "torso_pos_max": [10.0] * 3,
                   "torso_rpy_min_deg": [-179.0] * 3, "torso_rpy_max_deg": [179.0] * 3}
+    trunk = dict(torso_engage="always", torso_source="none",  # step() decides in every tick whether the torso follows
+                 shoulder_source="body", body_drive_enabled=can_drive_with_body(args))
+    if wear == "neck":
+        # The shoulders are a guess here, so an arm length measured from them would be one too. HeldTorsoCore decides
+        # about the torso; "both_arms" only makes sure that it never follows without a grip.
+        trunk = dict(wear_mode="neck", torso_engage="both_arms", shoulder_source="headset", arm_length_source="config",
+                     body_drive_enabled=False)
     return XrTeleopSettings(
-        use_torso="torso" not in args.disable, use_right_arm="right_arm" not in args.disable,
+        **trunk, use_torso="torso" not in args.disable, use_right_arm="right_arm" not in args.disable,
         use_left_arm="left_arm" not in args.disable, use_gripper=False, use_mobile_base=drives,
         use_head=not args.no_head and "head" not in args.disable,
         # TargetLimiter limits the torso. A box here would make a torso that starts outside it jump to its edge.
         **everywhere,
-        torso_engage="always", torso_source="none",  # step() decides in every tick whether the torso follows
-        shoulder_source="body",
         arm_posture_hint=False,  # elbow_hint.py does this
         # Taking over the measured pose of a held arm again and again would let a loaded arm sink.
         resync_position_threshold_m=math.inf, resync_rotation_threshold_deg=math.inf,
         base_max_linear=speed, base_max_angular=speed * BASE_TURN_PER_SPEED,
-        body_drive_enabled=can_drive_with_body(args),
         body_drive_max_linear=speed, body_drive_max_angular=speed * BASE_TURN_PER_SPEED)
 
 
@@ -143,15 +145,16 @@ class BodyControl(ControlMode):
         self.limiter = TargetLimiter(dyn_robot, joint_names, args.rby1_model.lower(), np.deg2rad(args.torso_max_pitch))
         self.period_s = self.tick_s * self.send_every  # between two commands
         self.builder = BodyCommandBuilder(rby, dyn_robot, joint_names, self.period_s)
-        self.core = XrTeleopCore(core_settings(args), RobotInfo(version=arm_version(robot_version),
-                                                                holonomic=args.rby1_model.lower() != "a"))
+        info = RobotInfo(version=arm_version(robot_version), holonomic=args.rby1_model.lower() != "a")
+        self.trunks = {trunk.wear: trunk(core_settings(args, trunk.wear), info) for trunk in (BodyTrunk, HeadsetTrunk)}
+        self.trunk = self.trunks["head"]  # right A chooses it
+        self._wear_changed = False
         self.arms = [side for side in SIDES if f"{side}_arm" not in args.disable]
-        self.elbows = {} if "elbow" in args.disable else {
+        self._elbow_hints = {} if "elbow" in args.disable else {
             side: ElbowHint(dyn_robot, joint_names, side) for side in self.arms}
         self.body_drive = can_drive_with_body(args)
         self._base_velocity = np.zeros(3)  # vx, vy, wz
         self._base_moved_at = -math.inf
-        self.guard = BodyGuard()
 
         self._neck_to_head: Optional[np.ndarray] = None  # when the base began to follow the steps
         self._drives = False
@@ -189,11 +192,26 @@ class BodyControl(ControlMode):
     def create(cls, rby, args, robot, joint_names, vr_state) -> "BodyControl":
         return cls(rby, args, robot.get_dynamics(), joint_names, vr_state, robot.get_robot_info().robot_model_version)
 
+    @property
+    def core(self):
+        return self.trunk.core
+
+    @property
+    def guard(self):
+        return self.trunk.guard
+
+    @property
+    def elbows(self) -> dict:
+        """Without a body the robot chooses the elbows, as with --disable elbow."""
+        return self._elbow_hints if self.trunk.sees_body else {}
+
     # Input ------------------------------------------------------------------------
 
     def observe(self, operator: OperatorInput) -> None:
-        if self.guard.update(body_pose(operator.body), operator.measured_at, time.monotonic()):
-            self._body_lost()
+        # All of them, so that right A finds the chosen one steady.
+        lost = [trunk for trunk in self.trunks.values() if trunk.observe(operator, time.monotonic())]
+        if self.trunk in lost:
+            self._trunk_lost()
         closed = {side for side in SIDES if self._button(operator, side, "grip") > GRIP_PRESSED} - operator.released
         if self._y_pressed(operator) and "torso" not in operator.released:
             closed.add("torso")
@@ -206,8 +224,8 @@ class BodyControl(ControlMode):
             del self._arm_deadline[side]
         self._watch_sticks(operator)
 
-    def _body_lost(self) -> None:
-        self._warn("body", "The body was lost or jumped. Release the grips and squeeze again to continue.")
+    def _trunk_lost(self) -> None:
+        self._warn("trunk", self.trunk.warning)
         for side in self._following & set(self.arms):
             self._arm_deadline.setdefault(side, self.guard.last_good + ARM_GRACE_S)
         for elbow in self.elbows.values():
@@ -238,10 +256,8 @@ class BodyControl(ControlMode):
             stick = (0.0, 0.0) if self._sticks_blocked else self._button(operator, side, "thumbstickAxis")
             return controller_state(operator.state["hands"][side], grip=side in grips, stick=stick, primary=primary)
 
-        body = self.guard.body if self.guard.usable else None
         return XRFrame(right=controller("right", start), left=controller("left", drive),
-                       head=head_state(operator.state.get("head")),
-                       body=body_state(body, sides_without_shoulder=self._arm_deadline))
+                       **self.trunk.devices(operator, self._arm_deadline))
 
     # Start and stop ---------------------------------------------------------------
 
@@ -253,7 +269,9 @@ class BodyControl(ControlMode):
 
         A single start would let the first squeeze pull the arms back to where they were before the motion.
         """
-        self._stop_reason = None
+        self._stop_reason, self._wear_changed = None, False
+        self.trunk = self.trunks[operator.wear]
+        self.trunk.forget()
         self._stop_following()
         try:
             problem = self._measure_arms(read_state, next_operator)
@@ -281,16 +299,20 @@ class BodyControl(ControlMode):
         until = time.monotonic() + CALIBRATION_S
         while time.monotonic() < until:
             if not self.guard.usable:
-                return NO_BODY
-            self._step_core(self._frame(next_operator()), read_state())
-        return self._press_a(read_state, next_operator, NO_ARM_LENGTH)
+                return self.trunk.not_seen
+            frame = self._frame(next_operator())
+            self._step_core(frame, read_state())
+        problem = self.trunk.refuses_start(frame) or self._press_a(read_state, next_operator, NO_ARM_LENGTH)
+        if problem is None:
+            self.trunk.first_right_a_done()
+        return problem
 
     def _take_over(self, read_state, next_operator) -> Optional[str]:
         """Starts the core again from where the ready pose has left the robot, with the arm length it knows."""
         moved_at = time.monotonic()
-        while not (self.guard.usable and read_state().received_at > moved_at):
+        while self.trunk.not_ready() or read_state().received_at <= moved_at:
             if time.monotonic() > moved_at + TAKE_OVER_TIMEOUT_S:
-                return NO_START if self.guard.usable else NO_BODY
+                return self.trunk.not_ready() or NO_START
             next_operator()
         self.core.reset(self._measured(read_state()))
         self._step_core(self._frame(next_operator()), read_state())  # the core only sees A after a tick without it
@@ -299,8 +321,8 @@ class BodyControl(ControlMode):
     def _press_a(self, read_state, next_operator, refusal: str) -> Optional[str]:
         operator = next_operator()
         if not self.guard.usable:
-            return NO_BODY  # without the shoulders the core would take the headset's direction for the operator's
-        self._step_core(self._frame(operator, start=True), read_state())
+            return self.trunk.not_seen  # the core would take the headset's direction for the operator's
+        self._step_core(self.trunk.at_right_a(self._frame(operator, start=True)), read_state())
         return None if self.core.started else refusal
 
     def _step_core(self, frame: XRFrame, state: RobotState) -> None:
@@ -311,14 +333,15 @@ class BodyControl(ControlMode):
         self._arm_deadline.clear()
         self._resets.clear()
         self._locked = {"right", "left", "torso"}  # a grip that is held now was not meant for what comes next
-        self.guard.forget_size()
+        self.trunk.followed(False)
         self._base_velocity = np.zeros(3)
         self._neck_to_head, self._drives = None, False
-        self.core.settings.torso_source = "none"
+        self.trunk.let_torso_follow(False)
         self._publish_following()
 
     def stopped(self) -> None:
         self._stop_following()
+        self.trunk.forget()
         if self._core_state is not None:
             stop = ControllerState(np.zeros(3), np.array([0.0, 0.0, 0.0, 1.0]), 0.0, 0.0, np.zeros(2),
                                    primary=False, secondary=True)
@@ -348,10 +371,13 @@ class BodyControl(ControlMode):
         self._state_is_old = now - state.received_at > MAX_STATE_AGE_S
         if self._state_is_old:
             self._state_lost()
+        self._wear_changed |= operator.wear != self.trunk.wear
+        if self._wear_changed:
+            self._lock_all()
         grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
         self._drives = drive = self._base_may_follow_steps(operator)
         torso = self._torso_may_follow(operator, grips) and not drive
-        self.core.settings.torso_source = "body" if torso else "none"
+        self.trunk.let_torso_follow(torso)
         self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
         self._opened.clear()
 
@@ -373,12 +399,15 @@ class BodyControl(ControlMode):
     def _state_lost(self) -> None:
         """The shoulders, the torso and every distance come from the measured joints, so nothing may go on."""
         self._warn("state", STATE_IS_OLD)
+        self._lock_all()
+
+    def _lock_all(self) -> None:
         self._locked |= {"right", "left", "torso"}
         self._sticks_blocked = True
 
     def _base_may_follow_steps(self, operator: OperatorInput) -> bool:
         """The steps are read from the headset, so its position is only good while it stays on the operator's neck."""
-        if not (self.body_drive and self._button(operator, "left", "thumbstickButton")):
+        if not (self.body_drive and self.trunk.sees_body and self._button(operator, "left", "thumbstickButton")):
             self._neck_to_head = None
             return False
         head = head_state(operator.state.get("head"))
@@ -394,12 +423,12 @@ class BodyControl(ControlMode):
         return True
 
     def _heading(self) -> float:
-        """How far the operator's shoulders are turned against the robot's chest since right A (rad), to the left."""
-        body = self.core.last_frame.body  # turned the way right A has set it
-        return math.nan if body is None else wrap_pi(body_yaw(body) - heading(self.robot.pose(TORSO)[:3, :3]))
+        """How far the operator is turned against the robot's chest since right A (rad), to the left, or NaN."""
+        return wrap_pi(self.trunk.turn() - heading(self.robot.pose(TORSO)[:3, :3]))
 
     def _may_start(self) -> bool:
-        return self.guard.usable and abs(self._heading()) <= MAX_HEADING_AT_SQUEEZE
+        return (self.guard.usable and self.trunk.misplaced() is None
+                and abs(self._heading()) <= MAX_HEADING_AT_SQUEEZE)
 
     def _grip_counts(self, operator: OperatorInput, side: str, now: float) -> bool:
         if side in self._opened or side in self._locked or self._button(operator, side, "grip") <= GRIP_PRESSED:
@@ -431,10 +460,7 @@ class BodyControl(ControlMode):
         if "torso" not in following:
             self._out_of_reach = None
         self._following = following
-        if following:
-            self.guard.remember_size()
-        else:
-            self.guard.forget_size()
+        self.trunk.followed(bool(following))
 
     def _limited_base_velocity(self) -> np.ndarray:
         if self._target.base is None or self._core_state.odometry is None:
@@ -448,11 +474,16 @@ class BodyControl(ControlMode):
         """The most important thing the operator should know, or None."""
         if self._state_is_old:
             return STATE_IS_OLD
+        if self._wear_changed:
+            return WEAR_CHANGED
         held = {side for side in self.arms if self._button(operator, side, "grip") > GRIP_PRESSED}
         y_pressed = self._y_pressed(operator)
+        locked = held & self._locked or "torso" in self._locked and y_pressed
+        if (self._arm_deadline or locked) and self.trunk.misplaced():
+            return self.trunk.misplaced()
         if self._arm_deadline or not self.guard.usable and (held or y_pressed):
-            return BODY_LOST
-        if held & self._locked or "torso" in self._locked and y_pressed:
+            return self.trunk.lost
+        if locked:
             if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE:
                 return TURN_RIGHT if self._heading() > 0 else TURN_LEFT
             return SQUEEZE_AGAIN
@@ -538,6 +569,9 @@ class BodyControl(ControlMode):
         return (*self.guard.body.arm(side), self.guard.body.outward(side))
 
     def command_sent(self, feedback) -> bool:
+        if self._wear_changed:
+            self.note = self._stop_reason = WEAR_CHANGED
+            return False
         lost = finished_parts(feedback)
         if lost:
             self.note = self._stop_reason = f"The robot stopped following: {', '.join(sorted(lost))}. Press A"
@@ -554,6 +588,7 @@ class BodyControl(ControlMode):
         warnings += [f"CLOSE: {' and '.join(pair)}" for pair in self.limiter.near_links()]
         return " | ".join([
             f"following: {', '.join(sorted(self._following)) or 'nothing'}",
+            *["headset around the neck"] * (self.trunk.wear == "neck"),
             f"torso {describe_pose(self._sent['torso'])}", *hands, *elbows,
             f"head {np.rad2deg(self._sent['head']).round().tolist()} deg", f"base {vx:.2f} {vy:.2f} m/s {wz:.2f} rad/s",
             *warnings])

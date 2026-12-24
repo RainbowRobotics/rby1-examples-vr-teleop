@@ -6,8 +6,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from body_session import FRAME_S, ScriptedOperator, webxr_values
-from body_input import (BODY_SETTLE_S, CORE_INDICES, BodyGuard, BodyPose, body_pose, body_state, controller_state,
-                        grip_pose, head_state)
+from body_input import (BODY_SETTLE_S, CORE_INDICES, BodyGuard, BodyPose, HeadsetGuard, body_pose, body_state,
+                        controller_state, grip_pose, head_state)
 from vr_input import VRInput
 from webxr_packet import BODY_JOINTS, PacketConverter
 
@@ -133,3 +133,58 @@ def test_a_quick_lean_is_no_jump_even_if_the_body_comes_at_30_hz():
         moved = 1.2 * FRAME_S * (frame // 2 * 2)  # 1.2 m/s, a new body in every second frame
         watch.see(chest=(moved, 0, 0), frozen=True)
     assert not watch.losses and watch.guard.usable
+
+
+# A headset around the neck --------------------------------------------------------------
+
+
+def hanging(**fields):
+    return ScriptedOperator(wear="neck", body_tracked=False, **fields).xr_frame().head
+
+
+@pytest.mark.parametrize("motion, stops", [
+    (lambda t: {"bow_deg": 60 * min(1, t / 0.6)}, False),
+    (lambda t: {"hang": (0.15, 0.0, -0.1 - min(1.0, 4.9 * t * t))}, True),  # it falls
+    (lambda t: {"hang": (0.15, 0.0, -0.1 + min(0.35, 0.3 * t))}, True),  # onto the face
+    (lambda t: {"hang": (0.15, 0.0, -0.1 + min(0.08, 0.3 * t))}, False),  # the operator on the toes
+    (lambda t: {"hang": (0.15 + 0.06 * (t > 0.5), 0.0, -0.1)}, True),
+])
+def test_the_guard_knows_a_bow_from_a_headset_that_leaves_the_neck(motion, stops):
+    guard, lost = HeadsetGuard(), False
+    for frame in range(30):
+        guard.update(hanging(hang=(0.15, 0.0, -0.1 + 1e-5 * (frame % 2))), frame * FRAME_S, frame * FRAME_S)
+    assert guard.usable
+    guard.remember_height()
+    for frame in range(1, 144):
+        fields = motion(frame * FRAME_S)
+        x, y, z = fields.get("hang", (0.15, 0.0, -0.1))
+        now = (30 + frame) * FRAME_S
+        lost |= guard.update(hanging(**{**fields, "hang": (x, y, z + 1e-5 * (frame % 2))}), now, now)
+    assert lost is stops
+
+
+def test_a_headset_that_was_lifted_stays_noted_until_right_a():
+    guard, heights = HeadsetGuard(), [0.0] * 30 + [0.2] * 30 + [0.0] * 30
+    for frame, height in enumerate(heights):
+        now = frame * FRAME_S
+        guard.update(hanging(hang=(0.15, 0.0, -0.1 + height + 1e-5 * (frame % 2))), now, now)
+        if frame == 29:
+            guard.remember_height()
+            assert not guard.lifted
+    assert guard.usable and guard.lifted
+    guard.remember_height()
+    assert not guard.lifted
+
+
+def test_a_repeated_headset_is_a_loss_behind_the_low_pass_of_the_input():
+    """The filter comes closer and closer to a pose that is repeated, but for half a second not exactly."""
+    vr_input, guard, converter, losses = VRInput(), HeadsetGuard(), PacketConverter(), []
+    for frame in range(90):
+        now, seen = frame * FRAME_S, min(frame, 45)  # the tracking is lost in the middle of a bow
+        head = hanging(bow_deg=0.5 * seen)
+        vr_input.feed(json.dumps(converter.convert(
+            {"type": "frame", "time": now * 1000, "tick": None, "hands": {}, "wear": "neck",
+             "head": webxr_values(head.position, head.orientation)}, now)))
+        if guard.update(head_state(vr_input.read().state.get("head")), now, now):
+            losses.append(now)
+    assert len(losses) == 1 and 0.2 < losses[0] - 45 * FRAME_S < 0.36 and not guard.usable
