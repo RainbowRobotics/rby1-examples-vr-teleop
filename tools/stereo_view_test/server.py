@@ -71,6 +71,8 @@ class Viewer:
                 self.under_way.popleft()
         elif message["type"] == "play" and message["name"] in self.videos:
             self.play(message["name"])
+        elif message["type"] == "log":
+            print(f"{time.strftime('%H:%M:%S')} {self.name} {str(message['text'])[:300]!r}", flush=True)
         elif message["type"] == "stats":
             self.results.add(self.name, message)
 

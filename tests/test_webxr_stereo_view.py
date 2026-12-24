@@ -5,6 +5,7 @@ Needs Chromium as test_webxr_browser.py does, and `pip install av opencv-python-
 import csv
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -38,13 +39,20 @@ def videos(tmp_path_factory):
     return folder / "videos"
 
 
+def wait_for_start(server, log):
+    deadline = time.monotonic() + 10
+    while "http://" not in log.read_text():
+        assert server.poll() is None and time.monotonic() < deadline, "the server did not start"
+        time.sleep(0.05)
+
+
 @pytest.fixture
 def viewer(videos, chromium, iwer, tmp_path):
     port = free_port()
     server = subprocess.Popen(
         [sys.executable, TOOL / "server.py", "--http", "--port", str(port), "--videos", videos,
-         "--results", tmp_path / "results.csv"], stdout=subprocess.PIPE, text=True)
-    assert server.stdout.readline().startswith("http://")
+         "--results", tmp_path / "results.csv"], stdout=(tmp_path / "server.log").open("w"), text=True)
+    wait_for_start(server, tmp_path / "server.log")
     headset = Headset(chromium, iwer, f"http://127.0.0.1:{port}/")
     headset.page.evaluate("""() => {
       window.drawn = {};  // middle pixel of what each eye sees, before the panel covers anything
@@ -116,3 +124,23 @@ def test_quality_changes_and_results_are_kept(viewer):
     rows = list(csv.DictReader(results.open()))
     assert {row["video"] for row in rows} == {"small", "large"}
     assert rows[-1]["vr"] == "True" and 0 <= int(rows[-1]["latency_p50_ms"]) < 500
+
+
+def test_the_picture_does_not_wait_for_the_display_rate(viewer):
+    headset, _ = viewer
+    headset.page.evaluate("""() => {
+      Object.defineProperty(XRSession.prototype, "supportedFrameRates", { get: () => [90, 120] });
+      XRSession.prototype.updateTargetFrameRate = () => { window.rateAsked = true; return new Promise(() => {}); };
+    }""")
+    start(headset)
+    assert headset.page.evaluate("window.rateAsked")
+    # The preview on the page fills in the left eye before VR starts; the right eye is drawn in VR only.
+    assert middle(headset, "right"), "nothing was drawn in VR"
+    np.testing.assert_allclose(middle(headset, "right")[:3], RIGHT_EYE, atol=25)
+
+
+def test_an_error_in_vr_is_reported_to_the_server(viewer):
+    headset, results = viewer
+    headset.page.evaluate("() => { XRFrame.prototype.getViewerPose = () => { throw new Error('no pose today'); }; }")
+    start(headset)
+    assert "no pose today" in results.with_name("server.log").read_text()

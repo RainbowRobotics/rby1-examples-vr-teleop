@@ -50,6 +50,8 @@ function connect() {
 }
 
 function send(message) { if (stream.socket.readyState === WebSocket.OPEN) stream.socket.send(JSON.stringify(message)); }
+// The page cannot be seen while the headset shows VR, so the server's terminal has to tell what went wrong.
+function log(text) { if (text !== log.last) send({ type: "log", text: log.last = text }); }
 function ping() { send({ type: "ping", sent: performance.now() }); }
 
 function onMessage(message) {
@@ -338,45 +340,55 @@ function readButtons() {
 }
 
 async function startVR() {
+  log("VR: asking for a session");
   session = await navigator.xr.requestSession(mode, { requiredFeatures: ["local-floor"] });
-  session.addEventListener("end", () => { session = null; view.cut = false; view.heading = 0; drawPreview(); });
+  session.addEventListener("end", () => { log("VR: ended"); session = null; view.cut = false; view.heading = 0; drawPreview(); });
+  log(`VR: ${mode} session, ${session.visibilityState}`);
   await gl.makeXRCompatible();
   // The browser's default picture is smaller than the display and would hide the camera's sharpness.
   const framebufferScaleFactor = XRWebGLLayer.getNativeFramebufferScaleFactor?.(session) ?? 1;
   const layer = new XRWebGLLayer(session, gl, { framebufferScaleFactor, antialias: false });
   if (layer.fixedFoveation != null) layer.fixedFoveation = 0;
   session.updateRenderState({ baseLayer: layer });
-  // 60 pictures per second move evenly on 120 Hz, not on 90 Hz.
-  if (session.supportedFrameRates?.includes(120)) await session.updateTargetFrameRate(120).catch(() => {});
+  log(`VR: picture ${layer.framebufferWidth} x ${layer.framebufferHeight}`);
   const space = await session.requestReferenceSpace("local-floor");
   view.recentre = true;
   statistics.reset();
   session.requestAnimationFrame(function onXRFrame(_, frame) {
     frame.session.requestAnimationFrame(onXRFrame);
-    readButtons();
-    scene.update();
-    statistics.displayed++;
-    panel.write(lines());
-    clear(layer.framebuffer);
-    const viewer = frame.getViewerPose(space);
-    if (!viewer) return;
-    if (view.recentre) {
-      view.recentre = false;
-      view.heading = headingOf(viewer.transform.orientation);
-      panel.place(viewer.transform.position);
-    }
-    for (const eye of viewer.views) {
-      const area = layer.getViewport(eye);
-      gl.viewport(area.x, area.y, area.width, area.height);
-      scene.draw(eye.projectionMatrix, eye.transform.orientation, eye.eye === "right" ? 1 : 0);
-      panel.draw(eye);
-    }
+    try { drawVR(frame, layer, space); } catch (error) { log(`VR: cannot draw: ${error.message}`); }
   });
+  log("VR: waiting for the first picture");
+  // 60 pictures per second move evenly on 120 Hz, not on 90 Hz. Never awaited: the headset may
+  // answer only after it has shown pictures, and the view would stay black for ever.
+  if (session.supportedFrameRates?.includes(120)) session.updateTargetFrameRate(120).catch(() => {});
+}
+
+function drawVR(frame, layer, space) {
+  readButtons();
+  scene.update();
+  statistics.displayed++;
+  panel.write(lines());
+  clear(layer.framebuffer);
+  const viewer = frame.getViewerPose(space);
+  if (!viewer) return;
+  if (view.recentre) {
+    view.recentre = false;
+    view.heading = headingOf(viewer.transform.orientation);
+    panel.place(viewer.transform.position);
+  }
+  for (const eye of viewer.views) {
+    const area = layer.getViewport(eye);
+    gl.viewport(area.x, area.y, area.width, area.height);
+    scene.draw(eye.projectionMatrix, eye.transform.orientation, eye.eye === "right" ? 1 : 0);
+    panel.draw(eye);
+  }
+  log("VR: drawing");
 }
 
 element("quality").onclick = nextQuality;
 element("start").onclick = () => startVR().catch((error) => {
-  problem = `VR did not start: ${error.message}`;
+  log(problem = `VR did not start: ${error.message}`);
   if (session) session.end(); else drawPreview();
 });
 setInterval(() => { statistics.report(); element("message").textContent = lines().join("\n"); }, 1000);
