@@ -501,7 +501,25 @@ def test_the_way_of_wearing_may_not_change_during_the_start(run, monkeypatch, ev
         assert not s.sent
         yield from s.hold(2.0, wear="head", body_tracked=True, right_a=False)
 
-    assert not run(script).sent
+    s = run(script)
+    assert not s.sent
+    # At the end of the motion the program still checks whether the arms have arrived. It ends there, not a step later.
+    assert ("_take_over" in begun) == (event == "_take_over")
+
+
+def test_the_way_of_wearing_may_not_change_before_a_repeated_ready_pose(run, monkeypatch):
+    monkeypatch.setattr(body_control.BodyControl, "_hands_off_ready", lambda mode: 1.0)  # an arm that never gets there
+
+    def script(s):
+        yield from s.hold(0.3, wear="neck", body_tracked=False)
+        yield from s.move(0.4, **OUT)
+        s.op.right_a = True
+        while len(s.robot.events("ready.start")) < 2:
+            yield FRAME_S
+        yield from s.hold(3.0, wear="head", body_tracked=True, right_a=False)
+
+    s = run(script)
+    assert not s.sent and len(s.robot.events("ready.start")) == 2 and s.robot.events("ready.cancel")
 
 
 def test_no_elbow_no_steps_and_a_wrong_body_is_ignored(run):

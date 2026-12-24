@@ -109,8 +109,9 @@ With `--body_tracking` the robot follows your body instead of only your hands: s
 the arms' posture, the chest the torso, the headset the robot's head, and your steps the base.
 
 > **Not yet checked on a robot or with a real headset's body data**, only with a simulated operator: in automatic tests
-> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. All numbers below come from there. Keep the emergency stop
-> in your hand and a second person at the robot.
+> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. The numbers in this section come from there, mostly from a
+> development build of robot software 0.12.0; the section about the [headset around the neck](#headset-around-the-neck)
+> has none from a simulator. Keep the emergency stop in your hand and a second person at the robot.
 
 **You need** a Quest 3 or 3S, and an RB-Y1 Model A or M of version 1.0 to 1.3. [Measure body tracking](#measure-body-tracking) first. If shoulders, dropouts, bones or controllers fail, do not use this mode. If only the elbows fail, add `--disable elbow`; if only the chest fails, `--disable torso`.
 
@@ -122,7 +123,7 @@ venv/bin/python python/main.py --webxr --rby1_model m --body_tracking
 
 1. Allow body tracking when the browser asks. Face the way you want to work, 1 m away from desks and walls.
 2. Clear the robot's surroundings. **Stretch both arms straight forward, press right A, and keep them out** until the robot moves, about 1 second. This measures your arms. If the robot does not move, the panel says why.
-3. The robot goes to the ready pose. Bring your hands to where you want to work.
+3. The robot goes to the ready pose. If an arm does not get there, it tries again, up to three times. Bring your hands to where you want to work.
 4. Squeeze a grip. The arm stays where it is, and from there it follows your hand.
 
 ### Controls
@@ -264,7 +265,7 @@ The terminal shows the same as lines that begin with `Robot:`.
 As in [Body tracking](#body-tracking), with a second person at the robot and the emergency stop in your hand:
 
 1. Stand upright, stretch **both** arms straight ahead, your hands as far apart as your shoulders, and press **right A**. The direction from the headset to your hands becomes the robot's forward. Arms that point 30° or more to one side are refused, smaller errors can pass.
-2. **The robot moves to the ready pose without a grip.** Only right B stops that. Stay upright until the sound for "teleoperation has started".
+2. **The robot moves to the ready pose without a grip, and up to three times if an arm does not get there.** A pause does not mean that it is over. Only right B stops that. Stay upright until the sound for "teleoperation has started".
 3. Now it follows only while you hold a grip or left Y: a grip for each arm, both grips for the torso too. **Begin with both grips and a small bow.** If the robot leans to the side, press right B and start again with straight arms.
 4. **Press right B before you take the headset off. After you have hung it up again, press right A.**
 
