@@ -110,12 +110,54 @@ def test_power_off_needs_one_uninterrupted_second():
     assert not power_off(9.2) and power_off(10.3)
 
 
-@pytest.mark.parametrize("change", [
-    {"grip": [0.0, 1.0]}, {"grip": [math.nan] * 7}, {"grip": [0, 0, 0, 0, 0, 0, 0]}, {"buttons": []}, {"axes": [0]},
-    {"grip": [None] * 7}])
-def test_malformed_hand_is_an_error(change):
+@pytest.mark.parametrize("change", [{"buttons": []}, {"axes": [0]}])
+def test_malformed_buttons_are_an_error(change):
     with pytest.raises((ValueError, TypeError, KeyError, IndexError)):
         PacketConverter().convert(frame(right={**hand(), **change}), 0.0)
+
+
+MALFORMED_POSES = [[0.0, 1.0], [math.nan] * 7, [None] * 7, [0] * 7, ["x"] * 7, [10**400] * 7, {}, "pose", 1]
+
+
+@pytest.mark.parametrize("pose", MALFORMED_POSES, ids=lambda pose: repr(pose)[:20])
+@pytest.mark.parametrize("device", ["head", "right", "left"])
+def test_a_malformed_pose_goes_on_as_one_with_all_buttons(device, pose):
+    """Only vr_input.py knows what it costs."""
+    good = frame(head=grip_pose(), right=hand(pressed=(SECONDARY,)), left=hand(pressed=(GRIP,)))
+    bad = {**good, "hands": dict(good["hands"])}
+    if device == "head":
+        bad["head"] = pose
+    else:
+        bad["hands"][device] = {**good["hands"][device], "grip": pose}
+    converter = PacketConverter()
+    expected, packet = converter.convert(good, 0.0), converter.convert(bad, 0.0)
+    marked = expected["head"] if device == "head" else expected["hands"][device]
+    marked.update(position=None, rotation=None)
+    assert packet == expected
+
+
+@pytest.mark.parametrize("body_tracking", [False, True])
+def test_a_malformed_pose_has_to_settle_only_after_the_time_of_a_gap(body_tracking):
+    def tracked_after(gap):
+        converter = PacketConverter(body_tracking)
+        for now, pose in ((0.0, grip_pose()), (0.2, [math.nan] * 7), (0.2 + gap, [math.nan] * 7)):
+            converter.convert(frame(right=hand(pose), left=hand()), now)
+        hands = converter.convert(frame(right=hand(), left=hand()), 0.21 + gap)["hands"]
+        return {side for side in hands if hands[side]["tracked"]}
+
+    # Without body tracking the whole frame was lost.
+    assert tracked_after(0.1) == {"right", "left"} and tracked_after(0.3) == ({"left"} if body_tracking else set())
+
+
+def test_the_hold_of_left_x_goes_on_through_malformed_poses():
+    converter = PacketConverter()
+
+    def power_off(now, *pressed):
+        left = {**hand(pressed=pressed), "grip": [math.nan] * 7}
+        return converter.convert(frame(left=left), now)["hands"]["left"]["buttons"]["primaryButton"]
+
+    assert not power_off(0.0) and not power_off(0.1, PRIMARY) and not power_off(1.0, PRIMARY)
+    assert power_off(1.2, PRIMARY)
 
 
 def test_frame_age_needs_no_common_clock():

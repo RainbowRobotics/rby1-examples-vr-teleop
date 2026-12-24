@@ -144,6 +144,40 @@ def test_malformed_messages_are_ignored(bridge, junk):
     with_http(scenario)
 
 
+@pytest.mark.parametrize("options", [(), ("--body",)])
+def test_a_malformed_pose_does_not_hold_back_the_buttons(bridge, options):
+    server = bridge("--no_pin", *options)
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="teleoperation")
+        await stream(page, {"right": hand()})
+        task = asyncio.create_task(stream(page, {"right": {**hand(pressed=(SECONDARY,)), "grip": [None] * 7}}))
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        return received[-1]
+
+    packet = with_http(scenario)
+    right = packet["hands"]["right"]
+    assert not packet.get("paused") and right["buttons"]["secondaryButton"] and right["position"] is None
+
+
+def test_the_check_of_the_headset_survives_a_malformed_pose(bridge):
+    server = bridge("--no_pin", "--check")
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        for malformed in ({"grip": [None] * 7}, {"grip": "x"}, {"ray": [0.0]}, {"buttons": []}):
+            await stream(page, {"right": {**hand(), **malformed}}, 0.1)
+        await stream(page, {"right": hand()})
+        assert page.robot["state"] == "check", "still connected"
+
+    with_http(scenario)
+
+
 def test_certificate_is_private_and_reused(bridge, tmp_path):
     bridge().stop()
     key, certificate = tmp_path / ".rby1_webxr/key.pem", tmp_path / ".rby1_webxr/cert.pem"

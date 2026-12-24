@@ -25,7 +25,7 @@ from aiohttp import WSMsgType, web
 from body_check import BodyCheck
 from webxr_certificate import ensure_certificate, ensure_pin, new_pin
 from webxr_check import HeadsetCheck
-from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter, parse_wear
+from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter, device_poses, parse_wear
 
 PAGE = Path(__file__).with_name("webxr_page") / "index.html"
 HANDSHAKE_PORT = 6000
@@ -159,7 +159,7 @@ class Bridge:
         self.robot, self.logins = robot, logins
         self.page_options = page_options or {}  # sent with the welcome: "body", "neck", "check" and "session"
         self.check, self.frame_log = check, frame_log
-        self.converter = PacketConverter()
+        self.converter = PacketConverter(body_tracking=bool(self.page_options.get("body")))
         self.robot_report = RobotReport()
         self.operator = None
         self._fresh_at = None
@@ -235,8 +235,18 @@ class Bridge:
             logging.info(f"The headset is now {'around the neck' if operator.wear == 'neck' else 'on the face'}")
             if not self._offers(operator.wear):
                 logging.warning("This needs --body_tracking. The input is ignored, except right B.")
-        if self.check:
-            self.check.add(message, now, age)
+        self._measure(message, now, age)
+
+    def _measure(self, message, now, age):
+        """For the check and the log. The robot already has the frame, so what is malformed costs only this."""
+        try:
+            if None in device_poses(message).values():
+                return
+            if self.check:
+                self.check.add(message, now, age)
+        except MALFORMED_FRAME as error:
+            logging.debug(f"Not measured: {error!r}")
+            return
         label = self.check.label if self.check else None
         self._log({"received": now, "age": age, **message, **({"check": label} if label else {})})
 

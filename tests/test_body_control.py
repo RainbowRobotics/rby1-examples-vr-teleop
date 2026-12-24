@@ -1,6 +1,7 @@
 """--body_tracking from the headset's frames to the targets: scripted operators, a following robot and faults."""
 import logging
 import subprocess
+import threading
 import types
 
 import numpy as np
@@ -396,6 +397,46 @@ def test_a_loss_of_the_body_also_counts_while_left_y_is_held(run):
 
     s = run(script)
     assert not s.followed("back", "open") and s.followed("open") == {"torso"}
+
+
+@pytest.mark.parametrize("seconds", [0.02, 1.0])
+def test_a_malformed_pose_of_a_controller_stops_only_its_arm(run, seconds):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("malformed")
+        yield from s.hold(seconds, malformed=frozenset({"right"}))
+        s.set(malformed=frozenset())
+        yield 0.3
+        s.mark("over")
+        yield from s.move(0.3, right_hand=HAND_FORWARD, left_hand=HAND_FORWARD)
+        s.mark("squeeze")
+        yield from s.hold(0.1, right_squeeze=0.0)
+        yield from s.hold(0.5, right_squeeze=1.0)
+
+    s = run(script)
+    assert all("left" in sent.following for sent in s.between("malformed"))
+    assert s.followed("over", "squeeze") == {"left"} and s.followed("squeeze") == ALL
+
+
+@pytest.mark.parametrize("device", ["head", "right", "left"])
+def test_right_b_and_a_long_left_x_count_with_a_malformed_pose(run, device):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(1.0, malformed=frozenset({device}))
+        s.mark("b")
+        yield from s.hold(0.1, right_b=True)
+        yield from s.hold(0.5, right_b=False)
+        assert not s.robot.events("power_off")
+        yield from s.hold(1.2, left_x=True)
+
+    s = run(script)
+    assert all(sent.time - s.marks["b"] < 0.04 for sent in s.between("b"))
+    for thread in threading.enumerate():
+        if thread.name == "power_off":
+            thread.join()
+    assert len(s.robot.events("power_off")) == 1
 
 
 def test_one_grip_again_moves_one_arm(run):

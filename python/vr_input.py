@@ -15,7 +15,10 @@ Safety rules, in one place:
     so is another way to wear the headset, because its pose then means something else;
   * after an interruption a control counts only once it has been seen released;
     for a grip and a click of the stick, a controller that was not tracked is an interruption too;
-  * the stop button (right B) always counts;
+  * the stop button (right B) always counts, and so does left X, which cuts the motor power: also in a packet that is
+    malformed otherwise;
+  * a packet with a malformed pose is lost as a whole apart from those two; with body tracking it costs only the
+    device with that pose, which counts as not tracked, and every button counts;
   * a release between two reads is remembered, so an arm restarts from where it is.
 """
 import json
@@ -29,7 +32,7 @@ from typing import Optional
 
 import numpy as np
 
-from webxr_packet import BODY_JOINTS, parse_origin, parse_wear
+from webxr_packet import BODY_JOINTS, NEUTRAL_POSE, parse_origin, parse_wear
 
 STALE_AFTER_S = 0.2
 BUTTON_EXPIRES_AFTER_S = 0.3
@@ -42,6 +45,7 @@ MAX_HAND_TURN_RATE = 40.0  # rad/s
 SHORTEST_FRAME_S = 1 / 90  # frames may arrive closer together than they were sampled
 HANDSHAKE_PERIOD_S = 0.5
 LARGEST_DATAGRAM = 65535  # a truncated packet is lost as a whole, with its stop button
+MALFORMED = (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError)
 
 
 @dataclass(frozen=True)
@@ -109,8 +113,9 @@ class JumpDetector:
 
 
 class VRInput:
-    def __init__(self, on_power_off=None):
+    def __init__(self, on_power_off=None, body_tracking=False):
         self.on_power_off = on_power_off
+        self._body_tracking = body_tracking
         self._lock = threading.Lock()
         self._state = {"hands": {}}
         self._body = None
@@ -128,6 +133,7 @@ class VRInput:
         self._gripping = set()
         self._start_pressed_at = None
         self._stop_pressed = False
+        self._x_open_at = -math.inf  # in a packet that was malformed otherwise
         self._released = set()
         self._filters = {name: PoseFilter() for name in ("right", "left", "head")}
         self._jumps = {side: JumpDetector() for side in ("right", "left")}
@@ -237,18 +243,20 @@ class VRInput:
     # Packets ------------------------------------------------------------------
 
     def feed(self, data):
+        packet = None
         try:
             packet = json.loads(data)
             hands = packet["hands"]
             paused = packet.get("paused") is True
             timestamp = _finite(packet["timestamp"]) if "timestamp" in packet else None
-            hands = {side: _parse_hand(hands[side]) for side in ("right", "left") if side in hands}
-            head = _parse_pose(packet.get("head"))
+            hands = {side: self._read_hand(hands[side]) for side in ("right", "left") if side in hands}
+            head = self._read_pose(packet.get("head"))
             # A paused packet says nothing about the headset.
             wear = None if paused else parse_wear(packet)
             origin = parse_origin(packet)
-        except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+        except MALFORMED as error:
             self._warn("packet", f"Ignoring an invalid packet: {error!r}")
+            self._feed_stops(packet)
             return
         body = self._read_body(packet.get("body"))
         now = time.monotonic()
@@ -266,10 +274,38 @@ class VRInput:
                 self._body = body
                 self._measured_at = timestamp
                 self._origin = origin
-        if power_off and self.on_power_off is not None:
-            # Not a daemon: main.py may exit on the stream error this causes, and the
-            # request must still go out.
-            threading.Thread(target=self._power_off, name="power_off").start()
+        if power_off:
+            self._request_power_off()
+
+    def _feed_stops(self, packet):
+        """The rest of this packet cannot be used, and it does not count as a sign of life either."""
+        now, power_off = time.monotonic(), False
+        stop, x = _is_pressed(packet, "right", "secondaryButton"), _is_pressed(packet, "left", "primaryButton")
+        with self._lock:
+            if stop and not self._pressed.get("stop"):
+                self._stop_pressed = self._pressed["stop"] = True
+            if x is False:
+                self._x_open_at, self._pressed["left"] = now, False
+                self._held_since_interruption.discard(("left", "primary"))
+            elif x and not self._pressed.get("left") and now - self._x_open_at <= STALE_AFTER_S:
+                # Like the release gate, which every read() closes again while no packet counts.
+                power_off = self._pressed["left"] = True
+        if power_off:
+            self._request_power_off()
+
+    def _read_hand(self, data):
+        """(pose or None, buttons, tracked)"""
+        buttons, pose = _parse_buttons(data["buttons"]), self._read_pose(data)
+        return pose, buttons, pose is not None and data.get("tracked", True) is True
+
+    def _read_pose(self, data):
+        try:
+            return _parse_pose(data)
+        except MALFORMED as error:
+            if not self._body_tracking:
+                raise
+            self._warn("pose", f"Ignoring an invalid pose: {error!r}")
+            return None
 
     def _read_body(self, data):
         """A malformed body costs only the body: the packet may carry a press of the stop button."""
@@ -285,6 +321,12 @@ class VRInput:
         if now - self._warned_at.get(topic, -math.inf) >= 1.0:
             self._warned_at[topic] = now
             logging.warning(message)
+
+    def _request_power_off(self):
+        if self.on_power_off is not None:
+            # Not a daemon: main.py may exit on the stream error this causes, and the
+            # request must still go out.
+            threading.Thread(target=self._power_off, name="power_off").start()
 
     def _power_off(self):
         try:
@@ -377,9 +419,14 @@ class VRInput:
                 # otherwise show up as arm motion.
                 self._gripping.add(side)
                 self._filters[side].reset()
-            if pose is None:
+            if pose is not None:
+                place = self._filters[side].update(*pose)
+            elif self._body_tracking:
+                last = self._state["hands"].get(side, NEUTRAL_POSE)
+                place = {"position": last["position"], "rotation": last["rotation"]}
+            else:
                 continue
-            state["hands"][side] = {**self._filters[side].update(*pose),
+            state["hands"][side] = {**place,
                                     "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick,
                                                 "thumbstickButton": click}}
         if "left" in state["hands"]:
@@ -422,9 +469,15 @@ def _parse_body(data):
     return body
 
 
-def _parse_hand(data):
-    """(pose or None, buttons, tracked). Unity omits a button it cannot read."""
-    source = data["buttons"]
+def _is_pressed(packet, side, button):
+    """None without the buttons of that hand. The packet may be anything."""
+    for key in ("hands", side, "buttons"):
+        packet = packet.get(key) if isinstance(packet, dict) else None
+    return packet.get(button) is True if isinstance(packet, dict) else None
+
+
+def _parse_buttons(source):
+    """Unity omits a button it cannot read."""
     buttons = {name: source.get(name) is True for name in ("primaryButton", "secondaryButton", "thumbstickButton")}
     for name in ("trigger", "grip"):
         buttons[name] = min(1.0, max(0.0, _finite(source.get(name, 0.0))))
@@ -432,5 +485,4 @@ def _parse_hand(data):
     if len(stick) != 2:
         raise ValueError("malformed thumbstick")
     buttons["thumbstickAxis"] = stick
-    pose = _parse_pose(data)
-    return pose, buttons, pose is not None and data.get("tracked", True) is True
+    return buttons

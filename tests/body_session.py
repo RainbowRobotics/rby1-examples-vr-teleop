@@ -336,6 +336,8 @@ class ScriptedOperator(Operator):
     chest_pitch_deg: float = 0.0  # bending forwards
     spoil: dict = field(default_factory=dict)  # joint -> pose to send instead
     frozen: bool = False
+    malformed: frozenset = frozenset()  # of "head", "right" and "left": devices with a pose that is none
+    left_x: bool = False
     wear: str = "head"
     # With "neck": the headset from the middle of the shoulders, and how it hangs (roll, down, yaw in deg).
     hang: tuple = (0.15, 0.0, -0.10)
@@ -373,7 +375,7 @@ class BodySession:
         """`model` is a RobotModel, for a session with the real limits, commands and elbows."""
         self.clock, self.op, self.link, self.model = VirtualTime(), ScriptedOperator(), True, model
         self.robot = FollowingRobot(self.clock, version) if model is None else JointedRobot(self.clock, model, version)
-        self.converter = PacketConverter()
+        self.converter = PacketConverter(body_tracking=True)
         self.tick_seconds = []  # of computing, for each step() with its command()
         self.sent, self.statuses, self.marks, self.failure = [], [], {}, None
         self._script, self._resume_at, self._frozen_body, self._frames = script(self), 0.4, None, 0
@@ -457,7 +459,8 @@ class BodySession:
         for side in ("right", "left"):
             inputs = self.op.controller_inputs(side)
             state = getattr(frame, side)
-            pressed = {PRIMARY: inputs["primary"], SECONDARY: inputs["secondary"], GRIP: inputs["squeeze"] > 0.5,
+            pressed = {PRIMARY: inputs["primary"] or side == "left" and self.op.left_x,
+                       SECONDARY: inputs["secondary"], GRIP: inputs["squeeze"] > 0.5,
                        STICK_CLICK: side == "left" and self.op.left_click}
             turn = Rotation.from_euler("y", self.op.hands_down_deg, degrees=True)
             axes = [0.0] * 4
@@ -471,8 +474,11 @@ class BodySession:
         if not (self.op.head_frozen and self._last_head):
             noise = 1e-5 * (self._frames % 2)
             self._last_head = webxr_values(frame.head.position + noise, frame.head.orientation) if frame.head else None
+        nothing = [float("nan")] * 7
+        for side in self.op.malformed & hands.keys():
+            hands[side].update(grip=nothing, tracked=True)
         return {"type": "frame", "time": self.clock.now * 1000, "tick": None, "hands": hands, "wear": self.op.wear,
-                "origin": self.op.origin, "head": self._last_head,
+                "origin": self.op.origin, "head": nothing if "head" in self.op.malformed else self._last_head,
                 "body": self._webxr_body(frame.body)}
 
     def _webxr_body(self, body):

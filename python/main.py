@@ -225,7 +225,7 @@ def publish_gv(sock: zmq.Socket):
 
 def main(args: argparse.Namespace):
     bridge = None
-    vr_input = VRInput()
+    vr_input = VRInput(body_tracking=args.body_tracking)
     try:
         if args.webxr:
             bridge = start_webxr_bridge(args)

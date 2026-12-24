@@ -61,6 +61,14 @@ def test_a_malformed_packet_is_survived(session, data):
     assert not s.failures and s.robot.events("stream.cancel")
 
 
+def test_the_stop_button_counts_in_a_packet_with_a_malformed_pose(session):
+    s = session()
+    s.begin()
+    s.headset.show(hand(secondary=True), {**hand(), "position": [None] * 3})
+    s.wait(0.1)
+    assert not s.failures and s.robot.events("stream.cancel")
+
+
 def test_random_corruption_never_stops_the_receiver(session):
     s = session()
     s.begin()

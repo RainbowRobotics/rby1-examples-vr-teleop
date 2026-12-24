@@ -42,12 +42,29 @@ UNITY_FROM_WEBXR_POSE = np.array([1, 1, -1, -1, -1, 1, 1])
 RELEASED_BUTTONS = {"primaryButton": False, "secondaryButton": False, "trigger": 0.0, "grip": 0.0,
                     "thumbstickButton": False, "thumbstickAxis": [0.0, 0.0]}
 NEUTRAL_POSE = {"position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0]}
+# Goes on to vr_input.py, which decides what a malformed pose costs. The buttons of the same frame must arrive there.
+MALFORMED_POSE = {"position": None, "rotation": None}
 
 
 def parse_pose(values):
     if len(values) != 7 or not all(math.isfinite(v) for v in values):
         raise ValueError("malformed pose")
     return np.array(values[:3], dtype=float), Rotation.from_quat(values[3:])
+
+
+def device_poses(frame):
+    """{"head"|"right"|"left": pose} of what the headset tracks, with None for a malformed pose."""
+    values = {"head": frame.get("head"),
+              **{side: hand["grip"] for side, hand in frame["hands"].items() if hand["tracked"] is True}}
+    poses = {}
+    for device, pose in values.items():
+        if pose is None:
+            continue
+        try:
+            poses[device] = parse_pose(pose)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            poses[device] = None
+    return poses
 
 
 def parse_body(body):
@@ -147,23 +164,29 @@ class PowerOffHold:
 
 
 class PacketConverter:
-    def __init__(self):
+    def __init__(self, body_tracking=False):
+        """`body_tracking`: a malformed pose costs only its own device. See vr_input.py."""
+        self._body_tracking = body_tracking
         self._power_off = PowerOffHold()
         self._last_pose = {}
         self._tracked_since = {}
+        self._malformed_since = {}  # device -> when
 
     @property
     def power_off_progress(self):
         return self._power_off.progress
 
     def convert(self, frame, now):
-        """Raises ValueError, TypeError, KeyError or IndexError for a malformed frame."""
-        packet = {"timestamp": frame["time"] / 1000, "hands": {}}
-        if frame.get("head") is not None:
-            packet["head"] = to_unity_axes(parse_pose(frame["head"]))
+        """Raises ValueError, TypeError, KeyError, IndexError or AttributeError for a frame that is malformed in
+        anything but a pose.
+        """
+        packet, poses = {"timestamp": frame["time"] / 1000, "hands": {}}, device_poses(frame)
+        self._note_malformed({device for device, pose in poses.items() if pose is None}, now)
+        if "head" in poses:
+            packet["head"] = to_unity_axes(poses["head"]) if poses["head"] else MALFORMED_POSE
         for side in ("right", "left"):
             if side in frame["hands"]:
-                packet["hands"][side] = self._convert_hand(side, frame["hands"][side], now)
+                packet["hands"][side] = self._convert_hand(side, frame["hands"][side], poses, now)
         # Never an error: the same frame may carry a press of the stop button.
         body = parse_body(frame.get("body"))
         if body is not None:
@@ -190,26 +213,38 @@ class PacketConverter:
         buttons = frame["hands"].get("right", {}).get("buttons", [])
         return len(buttons) > SECONDARY and buttons[SECONDARY][0] is True
 
-    def _convert_hand(self, side, hand, now):
+    def _note_malformed(self, malformed, now):
+        """A pose has to settle after this as after any other gap of the same length."""
+        for device in self._malformed_since.keys() - malformed:
+            if now - self._malformed_since.pop(device) > MAX_FRAME_AGE_S:
+                self._tracked_since.pop(device, None)
+                if not self._body_tracking:
+                    self._tracked_since.clear()
+        for device in malformed:
+            self._malformed_since.setdefault(device, now)
+
+    def _convert_hand(self, side, hand, poses, now):
         """A controller out of the headset's view keeps its buttons; its pose does not count.
 
         The grip keeps its real value: a zero sent in its place would look like a release,
         and the arm would follow again without a new squeeze.
         """
-        tracked = hand["tracked"] is True and hand["grip"] is not None
-        if tracked:
-            self._last_pose[side] = to_unity_axes(controller_pose(parse_pose(hand["grip"])))
-            self._tracked_since.setdefault(side, now)
-        else:
+        pose = self._last_pose.get(side, NEUTRAL_POSE)
+        if side not in poses:
             self._tracked_since.pop(side, None)
-        settled = tracked and now - self._tracked_since[side] >= TRACKING_SETTLE_S
+        elif poses[side] is None:
+            pose = MALFORMED_POSE
+        else:
+            pose = self._last_pose[side] = to_unity_axes(controller_pose(poses[side]))
+            self._tracked_since.setdefault(side, now)
+        settled = now - self._tracked_since.get(side, now) >= TRACKING_SETTLE_S
 
         pressed = [button[0] is True for button in hand["buttons"]]
         value = [float(button[1]) for button in hand["buttons"]]
         primary = pressed[PRIMARY]
         if side == "left":
             primary = self._power_off.update(primary, now)
-        return {**self._last_pose.get(side, NEUTRAL_POSE), "tracked": settled, "buttons": {
+        return {**pose, "tracked": settled, "buttons": {
             "primaryButton": primary, "secondaryButton": pressed[SECONDARY],
             "trigger": value[TRIGGER], "grip": value[GRIP],
             "thumbstickButton": pressed[STICK_CLICK],
