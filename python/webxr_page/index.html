@@ -122,9 +122,10 @@ function panelText() {
       return ["MOTOR POWER IS NOT CUT", "Release X, then hold it again"];
     return ["KEEP HOLDING X TO CUT MOTOR POWER", "█".repeat(Math.round(link.powerOff * 20))];
   }
-  const lines = ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
+  const lines = [...ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
     ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
-    "B: stop"];
+    "B: stop"]];
+  if (robot.note) lines.push(robot.note);
   return robot.dry_run ? [lines[0] + " (dry run, robot does not move)", ...lines.slice(1)] : lines;
 }
 

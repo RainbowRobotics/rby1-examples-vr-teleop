@@ -127,6 +127,22 @@ class FakeDynamics:
         return np.linalg.inv(poses[state.links[reference]]) @ poses[state.links[target]]
 
 
+def command_feedback(*finished):
+    """An rby.RobotCommandFeedback in which the commands at these paths have finished. The SDK's own is read-only."""
+
+    class Node:
+        def __init__(self, real, path=""):
+            self.real, self.path = real, path
+
+        def __getattr__(self, name):
+            value = getattr(self.real, name)  # a name that the SDK does not have must fail here too
+            if name == "command_header":
+                return types.SimpleNamespace(valid=True, finished=self.path in finished)
+            return Node(value, f"{self.path}.{name}".lstrip(".")) if isinstance(value, rby.Feedback) else value
+
+    return Node(rby.RobotCommandFeedback())
+
+
 class FakeStream:
     def __init__(self, robot):
         self.robot = robot
@@ -136,6 +152,7 @@ class FakeStream:
             raise RuntimeError("This command stream is expired")
         self.robot.sent.append(SentCommand.parse(builder))
         time.sleep(self.robot.send_delay_s)
+        return command_feedback(*self.robot.finished_parts)
 
     def cancel(self):
         self.robot.note("stream.cancel")
@@ -174,8 +191,11 @@ class FakeRobot:
         self.power_off_s = 0.05
         self.send_delay_s = 0.0
         self.stream_error = False
+        self.finished_parts = []  # paths in the feedback, see command_feedback()
+        self.odometry = np.eye(3)
         self.joint_range = 10.0
         self.enabled = True
+        self.closed = False
         self.power_off_error = False
         self.sent, self.log = [], []
 
@@ -218,11 +238,13 @@ class FakeRobot:
         return True
 
     def start_state_update(self, callback, rate):
+        self.state_rate = rate
         count = len(self.model().robot_joint_names)
 
         def publish():
-            while True:
-                callback(types.SimpleNamespace(position=np.zeros(count), center_of_mass=np.zeros(3)))
+            while not self.closed:  # it would write into the state of the next session
+                callback(types.SimpleNamespace(position=np.zeros(count), center_of_mass=np.zeros(3),
+                                               odometry=self.odometry))
                 time.sleep(0.02)
 
         threading.Thread(target=publish, daemon=True).start()
@@ -368,6 +390,7 @@ class Session:
         monkeypatch.setattr(teleop.Settings, "vr_control_local_port", self.port)
         monkeypatch.setattr(teleop.Settings, "vr_control_meta_quest_port", self.quest_port)
         monkeypatch.setattr(teleop.SystemContext, "vr_state", teleop.VRControlState())
+        monkeypatch.setattr(teleop.SystemContext, "robot_state", None, raising=False)
         monkeypatch.setattr(threading, "excepthook",
                             lambda a: self.failures.setdefault(a.thread.name, repr(a.exc_value)))
 
@@ -380,7 +403,7 @@ class Session:
 
     def close(self):
         self.stopping = self.thread.stopping = True
-        self.headset.closed = True
+        self.headset.closed = self.robot.closed = True
         self.thread.join(3)
 
     @staticmethod

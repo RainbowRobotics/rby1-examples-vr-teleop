@@ -1,0 +1,39 @@
+"""Fixed parameters of the teleoperation."""
+from dataclasses import dataclass
+from typing import ClassVar
+
+import numpy as np
+
+# rby1-sdk 0.10.1 corrected the range from -150 deg. Robots with an older core still report the old one.
+TORSO_2_LOWER_LIMIT = np.deg2rad(-140)
+
+
+@dataclass(frozen=True)
+class Settings:
+    dt: float = 0.1
+    hand_offset: ClassVar[np.ndarray] = np.array([0.0, 0.0, 0.0])
+
+    T_hand_offset: ClassVar[np.ndarray] = np.identity(4)
+    T_hand_offset[0:3, 3] = hand_offset
+
+    vr_control_local_port: int = 5005
+    vr_control_meta_quest_port: int = 6000
+
+    mobile_linear_acceleration_gain: float = 0.3
+    mobile_angular_acceleration_gain: float = 0.7
+    mobile_linear_damping_gain: float = 0.3
+    mobile_angular_damping_gain: float = 0.5
+    # Speed at which the gains above settle with the stick fully deflected (m/s, rad/s).
+    mobile_full_speed: float = 0.7
+    webxr_base_speed: float = 0.3
+    # Shorter than the arms': the base must not travel on if this program hangs.
+    mobile_control_hold_time: float = 0.5
+
+    # Where link_torso_5 may be sent in the base frame (m). Outside it the center of mass of a Model M
+    # with outstretched arms and 3 kg in each hand comes close to the wheels, and the robot can tip over.
+    torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
+    torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
+
+    # A Cartesian position command takes no joint limits, and the robot stops with a "Singularity" fault
+    # when an elbow gets straighter than this (rad).
+    stretched_elbow: float = -0.6
