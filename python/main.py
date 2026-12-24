@@ -10,7 +10,7 @@ import rby1_sdk as rby
 from typing import Callable, Union
 import numpy as np
 from scipy.spatial.transform import Rotation as R, Slerp
-from control_mode import ControlMode, RobotState, StartCancelled
+from control_mode import ControlLoss, ControlMode, RobotState, StartCancelled
 from dry_run import DryRunRobot
 from grip_control import GripControl
 # The tests reach these through this module, so that they also run against older versions of it.
@@ -20,6 +20,9 @@ from settings import Settings
 from vr_control_state import VRControlState
 from vr_input import OperatorInput, VRInput
 import pickle
+
+# A new command stream is there within 0.12 s of the end of the old one.
+STREAM_TIMEOUT_S = 2.0
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s"
@@ -49,6 +52,10 @@ def measured_state() -> RobotState:
     return SystemContext.robot_state
 
 
+def used_servos(no_head: bool) -> str:
+    return "^(?!head_).*" if no_head else ".*"
+
+
 def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run: bool = False,
                  standard_mode: bool = False, state_rate_hz: float = 1 / Settings.dt,
                  check_robot: Callable = lambda robot: None):
@@ -64,7 +71,7 @@ def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run:
     logging.info("Successfully connected to RB-Y1.")
     check_robot(robot)
 
-    servo_pattern = "^(?!head_).*" if no_head else ".*"
+    servo_pattern = used_servos(no_head)
     if not robot.is_power_on(".*"):
         logging.warning("Robot power is off. Turning it on...")
         if not robot.power_on(".*"):
@@ -164,24 +171,51 @@ def move_to_ready_pose(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput
     return not vr_input.must_stop()
 
 
+def has_minor_fault(robot) -> bool:
+    return (not isinstance(robot, DryRunRobot)
+            and robot.get_control_manager_state().state == rby.ControlManagerState.State.MinorFault)
+
+
+def is_ready_to_move(robot: Union[rby.Robot_A, rby.Robot_M], mode: ControlMode, no_head: bool,
+                     standard_mode: bool) -> bool:
+    """Resets a minor fault, through which power and servos stay on. After anything worse this ends the program:
+    power, servos, faults and grippers are all prepared at its start.
+    """
+    if isinstance(robot, DryRunRobot) or (
+            robot.get_control_manager_state().state == rby.ControlManagerState.State.Enabled):
+        return True
+    if not (mode.recovers and has_minor_fault(robot)
+            and robot.is_power_on(".*") and robot.is_servo_on(used_servos(no_head))):
+        sys.exit("The robot was powered off or stopped by a fault. Start this program again.")
+    logging.warning("Resetting the minor fault of the robot.")
+    if robot.reset_fault_control_manager() and robot.enable_control_manager(unlimited_mode_enabled=not standard_mode):
+        return True
+    logging.error("The robot does not leave the fault.")
+    mode.control_lost(ControlLoss.FAULT)
+    return False
+
+
 def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, mode: ControlMode,
                            operator: OperatorInput, next_operator: Callable[[], OperatorInput], no_head: bool,
-                           cartesian_position: bool = False):
+                           cartesian_position: bool = False, standard_mode: bool = False):
     if operator.stop_pressed:
         logging.info("Right B button pressed. Stopping.")
         SystemContext.vr_state.is_stopped = True
         return True
 
     if operator.start_pressed:
-        if (not isinstance(robot, DryRunRobot)
-                and robot.get_control_manager_state().state != rby.ControlManagerState.State.Enabled):
-            # Power, servo, faults and grippers are all prepared at the start of the program.
-            sys.exit("The robot was powered off or stopped by a fault. Start this program again.")
+        if not is_ready_to_move(robot, mode, no_head, standard_mode):
+            SystemContext.vr_state.is_stopped = True
+            return True
 
         def move() -> bool:
             logging.info("Right A button pressed. Moving robot to ready pose.")
             vr_input.set_status(state="ready_pose")
-            return move_to_ready_pose(robot, vr_input, no_head, cartesian_position)
+            arrived = move_to_ready_pose(robot, vr_input, no_head, cartesian_position)
+            if mode.recovers and has_minor_fault(robot):
+                mode.control_lost(ControlLoss.FAULT)
+                return False
+            return arrived
 
         try:
             started = mode.start(operator, measured_state, next_operator, move)
@@ -315,13 +349,46 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     next_time = time.monotonic()
     stream = None
     last_command_time = 0.0
+    stream_awaited_since = None
     tick = 0
 
     def cancel_stream():
-        nonlocal stream
+        nonlocal stream, stream_awaited_since
+        stream_awaited_since = None
         if stream is not None:
             stream.cancel()
             stream = None
+
+    def is_late(now: float) -> bool:
+        """The base part of the stream has expired while the arms still follow."""
+        return stream is not None and now - last_command_time > Settings.mobile_control_hold_time
+
+    def answer_to(command):
+        """None when the robot has ended the whole stream, which the SDK tells with an exception."""
+        try:
+            return stream.send_command(command)
+        except RuntimeError as error:
+            enabled = rby.ControlManagerState.State.Enabled
+            # Without power or servos and after a major fault the program ends. So it does without a connection.
+            if not mode.recovers or not (has_minor_fault(robot) or robot.get_control_manager_state().state == enabled):
+                raise
+            logging.warning(f"The robot has ended the command stream: {error}")
+            return None
+
+    def replaces_stream(why: ControlLoss) -> bool:
+        """Whether the mode goes on after the robot has stopped following, with a new stream."""
+        if not mode.recovers:
+            return False
+        wanted = mode.control_lost(ControlLoss.FAULT if has_minor_fault(robot) else why)
+        if wanted:
+            cancel_stream()  # the robot refuses a second stream next to it
+        return wanted
+
+    def end_teleoperation():
+        logging.warning(mode.note or "The control mode stopped teleoperation.")
+        cancel_stream()
+        SystemContext.vr_state.is_stopped = True
+        mode.stopped()
 
     def wait_for_tick() -> float:
         """Returns the time before the wait."""
@@ -370,7 +437,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             continue
 
         if handle_vr_button_event(robot, vr_input, mode, operator, next_operator_during_start, args.no_head,
-                                  args.cartesian_position):
+                                  args.cartesian_position, args.standard_mode):
             cancel_stream()
             if SystemContext.vr_state.is_stopped:
                 mode.stopped()
@@ -395,15 +462,20 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
 
         # logging.info(f"{SystemContext.vr_state.center_of_mass = }")
 
-        if stream is not None and now - last_command_time > Settings.mobile_control_hold_time:
-            # The base part of the stream has expired while the arms still follow.
+        if is_late(now):
             logging.warning("The control loop was late. Restarting the command stream.")
             cancel_stream()
         if stream is None:
+            stream_awaited_since = stream_awaited_since or now
             if robot.wait_for_control_ready(0):
                 stream = robot.create_command_stream()
                 last_command_time = time.monotonic()
+                stream_awaited_since = None
                 mode.stream_started()
+            elif now - stream_awaited_since > STREAM_TIMEOUT_S and mode.recovers:
+                if not replaces_stream(ControlLoss.TAKEN):
+                    end_teleoperation()
+                continue
 
         mode.step(operator, state)
         tick += 1
@@ -411,16 +483,19 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             continue
         try:
             command = rby.RobotCommandBuilder().set_command(mode.command())
+            if mode.recovers and is_late(time.monotonic()):
+                continue  # frozen since the last command. The next tick begins again from the measured pose
             last_command_time = time.monotonic()
-            may_continue = mode.command_sent(stream.send_command(command))
+            answer = answer_to(command)
+            if answer is None:
+                may_continue = replaces_stream(ControlLoss.TAKEN)
+            else:
+                may_continue = mode.command_sent(answer) or replaces_stream(ControlLoss.PART)
         except Exception as e:
             logging.error(e)
             exit(1)
         if not may_continue:
-            logging.warning(mode.note or "The control mode stopped teleoperation.")
-            cancel_stream()
-            SystemContext.vr_state.is_stopped = True
-            mode.stopped()
+            end_teleoperation()
 
 
 BODY_TRACKING_PARTS = {"head", "body_drive", "elbow"}

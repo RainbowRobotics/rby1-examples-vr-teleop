@@ -466,19 +466,22 @@ def test_b_during_the_ready_pose_leaves_nothing_moving(run, model):
     assert len(s.robot.events("ready.cancel")) == 1 and not s.sent and s.robot.following is None
 
 
-def test_a_part_that_the_robot_gave_up_stops_all(run, model):
+def test_a_part_that_the_robot_gave_up_goes_on(run, model):
+    """The real limits begin again from the measured pose, and so do the elbows."""
     def script(s):
         yield from s.start()
         yield from s.hold(1.0, **GRIPS)
-        s.robot.finished_parts = [
-            "component_based_command.body_command.body_component_based_command.right_arm_command"]
-        s.mark("finished")
+        yield from s.move(0.4, right_hand=HAND_FORWARD)
+        s.mark("ended")
+        s.robot.end_part("right_arm")
+        yield 0.3
+        s.mark("back")
         yield 1.0
-        s.mark("end")
 
     s = run(model, script)
-    assert len(s.between("finished")) == 1 and "right_arm" in s.note_at("end")
-    assert s.robot.events("stream.cancel")
+    assert len(s.robot.events("stream.create")) == 2 and s.followed("back") == ALL
+    assert_close(s.robot.poses[RIGHT_ARM], s.sent[-1].pose("right"), 0.01, 2)
+    assert max(joint_motion(s, "ended", "back").values()) < 15, "the arm swung"
 
 
 # Limits of the arms ------------------------------------------------------------------------------

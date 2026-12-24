@@ -11,6 +11,7 @@ import math
 import re
 import sys
 import time
+from collections import deque
 from typing import Optional
 
 import numpy as np
@@ -20,8 +21,8 @@ from arm_limits import ArmLimits
 from arm_watch import ArmWatch
 from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
 from body_input import SIDES, controller_state, head_state
-from command_feedback import arm_report, finished_parts
-from control_mode import ControlMode, RobotState, StartCancelled
+from command_feedback import ALL_PARTS, arm_report, finished_parts
+from control_mode import ControlLoss, ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
 from grip_control import T_conv, heading, pose_to_se3
 from rby1_xr_teleop.retargeters import wrap_pi
@@ -50,6 +51,12 @@ MAX_HEADING_AT_SQUEEZE = math.radians(30)
 MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
 WARNING_PERIOD_S = 1.0
+# The robot ends the command of a part now and then without a reason in the motion: less than once per minute in the
+# simulator. More often there is a reason, which a new stream does not take away.
+RESTARTS_PER_MINUTE = 3
+# A part goes on by itself after such an end only if it was this close to its target. That is how far a soft arm is
+# behind a hand that moves with 0.4 m/s. What is farther off is held back by something, and would jump there.
+GOES_ON_WITHIN_M, GOES_ON_WITHIN_TURN = 0.10, math.radians(30)
 BASE_BRAKES_S = 0.5  # the robot limits the acceleration, so the base moves on after the last velocity
 BASE_TURN_PER_SPEED = 2.0  # rad/s of turning for each m/s of --base_speed, as in the core's defaults
 
@@ -70,6 +77,9 @@ BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you fre
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
 NEAR_SINGULAR = "An arm is close to a posture in which the robot stops itself. Move that hand back"
 HAND_STAYS_BEHIND = "A hand stays behind: its arm is at the end of its range. Bring your hand lower or closer"
+CONTROL_TAKEN = "Somebody else has ended the control of the robot. " + STRETCH_ARMS
+FAULT = f"The robot has stopped itself with a fault. Look at the robot. {STRETCH_ARMS} to reset the fault and start again"
+SINGULARITY_FAULT = "An arm came to a posture that the robot does not allow. " + FAULT
 WEAR_CHANGED = "The way to wear the headset has changed. " + STRETCH_ARMS
 
 # Links of the dynamics state, by their index.
@@ -150,6 +160,7 @@ class BodyControl(ControlMode):
     send_every = 2
     state_rate_hz = 100.0
     keeps_pace = True
+    recovers = True
 
     def __init__(self, rby, args: argparse.Namespace, dyn_robot, joint_names: list, vr_state: VRControlState,
                  robot_version: str):
@@ -180,6 +191,9 @@ class BodyControl(ControlMode):
         self._drives = False
 
         self._new_stream = False
+        self._ended_parts = frozenset()  # by the robot, in its last answer
+        self._goes_on = False  # the next stream replaces one that the robot has ended
+        self._restarted_at = deque(maxlen=RESTARTS_PER_MINUTE)
         self._state_is_old = False
         self._core_state: Optional[CoreState] = None
         self._target = None  # the core's TeleopCommand of the last step
@@ -303,6 +317,7 @@ class BodyControl(ControlMode):
         A single start would let the first squeeze pull the arms back to where they were before the motion.
         """
         self._stop_reason, self._wear_changed = None, False
+        self._restarted_at.clear()
         self.trunk = self.trunks[operator.wear]
         self.trunk.forget()
         self._stop_following()
@@ -313,7 +328,7 @@ class BodyControl(ControlMode):
                 problem = (self._reach_ready_pose(move_to_ready_pose, read_state, next_operator)
                            or self._take_over(read_state, next_operator))
         except StartCancelled:
-            self.note = None
+            self.note = self._stop_reason  # a fault, or nothing after a stop
             raise
         self.note = self._stop_reason = problem
         if problem is not None:
@@ -404,6 +419,7 @@ class BodyControl(ControlMode):
         self._target = self.core.step(frame, self._measured(state), time.monotonic())
 
     def _stop_following(self) -> None:
+        self._goes_on = False
         self._following.clear()
         self._arm_deadline.clear()
         self._resets.clear()
@@ -426,7 +442,9 @@ class BodyControl(ControlMode):
         self._new_stream = True
 
     def _begin_stream(self) -> None:
+        going_on = self._parts_that_go_on() if self._goes_on else set()
         self._stop_following()
+        self._following, self._locked = going_on, self._locked - going_on
         self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._held = {side: self._sent[side] for side in SIDES}
@@ -434,6 +452,24 @@ class BodyControl(ControlMode):
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
         self.limiter.reset(self._sent["torso"], self._sent["head"])
+
+    def _parts_that_go_on(self) -> set:
+        """What follows the operator through a change of the stream that nobody has asked for, without a new squeeze.
+
+        step() has gone on meanwhile, so what was lost or let go of in between no longer follows.
+        """
+        if time.monotonic() - self._commanded_at > Settings.mobile_control_hold_time:
+            return set()  # the program was frozen, and the operator's hands may be anywhere
+
+        def is_close(part: str) -> bool:
+            measured = self.robot.pose(TORSO if part == "torso" else HAND[part])
+            sent = self._sent["torso"] if part == "torso" else self._hand_in_base(part)
+            off = np.linalg.inv(measured) @ sent
+            return np.linalg.norm(off[:3, 3]) < GOES_ON_WITHIN_M and turn_of(off) < GOES_ON_WITHIN_TURN
+
+        parts = {part for part in self._following - self._locked - self._arm_deadline.keys() if is_close(part)}
+        logging.warning(f"A new command stream is open. Still following: {', '.join(sorted(parts)) or 'nothing'}")
+        return parts
 
     # A tick -------------------------------------------------------------------------
 
@@ -673,10 +709,35 @@ class BodyControl(ControlMode):
             watch.answered(arm_report(feedback, side), float(np.linalg.norm(off)), now)
             if watch.near_singular(now) and not was_near_singular:
                 logging.warning(f"{side}_arm: {NEAR_SINGULAR}")
-        lost = finished_parts(feedback)
-        if lost:
-            self.note = self._stop_reason = f"The robot stopped following: {', '.join(sorted(lost))}. Press A"
-        return not lost
+        self._ended_parts = finished_parts(feedback)
+        return not self._ended_parts
+
+    def control_lost(self, why: ControlLoss) -> bool:
+        if self._wear_changed:  # nothing goes on after that
+            return False
+        ended, everything_ended = ", ".join(sorted(self._ended_parts)), self._ended_parts == ALL_PARTS
+        if why is ControlLoss.FAULT:
+            now = time.monotonic()
+            singular = any(watch.near_singular(now) for watch in self.watches.values())
+            self.note = self._stop_reason = SINGULARITY_FAULT if singular else FAULT
+            return False
+        if why is ControlLoss.TAKEN:
+            self.note = self._stop_reason = CONTROL_TAKEN
+            return False
+        if self._may_replace_stream(everything_ended):
+            logging.warning(f"The robot has ended the command of {ended} by itself. Opening a new command stream.")
+            self._goes_on = True
+            return True
+        self.note = self._stop_reason = f"The robot stopped following: {ended}. Press A"
+        return False
+
+    def _may_replace_stream(self, everything_ended: bool) -> bool:
+        now, allowed = time.monotonic(), self._restarted_at.maxlen
+        too_often = len(self._restarted_at) == allowed and now - self._restarted_at[0] < 60
+        if everything_ended or too_often:  # the robot does not end all parts by itself, so somebody has asked for it
+            return False
+        self._restarted_at.append(now)
+        return True
 
     # Reports ------------------------------------------------------------------------
 

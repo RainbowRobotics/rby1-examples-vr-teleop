@@ -874,19 +874,311 @@ def test_right_b_stops_everything_before_the_core_hears_of_it(run):
     assert not (s.vr_state.is_right_following or s.vr_state.is_torso_following)
 
 
-def test_a_part_that_the_robot_gave_up_stops_everything_and_is_named(run):
+# The robot gives up by itself ----------------------------------------------------------------
+
+
+def end_part(s, *parts):
+    """As the robot does it now and then, without a message."""
+    s.mark("ended")
+    s.robot.end_part(*parts)
+
+
+def states_after(s, mark):
+    return {status["state"] for t, status in s.statuses if t > s.marks[mark]}
+
+
+@pytest.mark.parametrize("part", ["right_arm", "torso"])
+def test_a_part_that_the_robot_gave_up_goes_on_without_a_new_squeeze(run, part, caplog):
     def script(s):
         yield from s.start()
-        yield from s.hold(0.5, **GRIPS)
-        s.robot.finished_parts = [
-            "component_based_command.body_command.body_component_based_command.torso_command"]
-        yield 0.1
-        s.mark("stopped")
+        yield from s.hold(1.0, **GRIPS)
+        end_part(s, part)
+        yield 0.3
+        s.mark("back")
+        yield from s.move(0.5, right_hand=(0.45, 0.0, -0.25), lean=(0.05, 0.0))
         yield 0.5
+
+    s = run(script)
+    assert s.robot.events("stream.cancel")[0] < s.robot.events("stream.create")[1] < s.marks["back"]
+    assert s.between("ended")[1].targets.reset_reference == {"right", "left", "torso"}, "a new stream has no reference"
+    assert s.followed("back") == ALL and s.moved("right", "back")[0] > 0.05 and s.moved("torso", "back")[0] > 0.03
+    assert states_after(s, "ended") <= {"teleoperation"}
+    assert max(np.diff([t for t in s.tick_times if t > s.marks["ended"]])) < 0.02, "no tick waited for the robot"
+    assert any(part in record.message and "new command stream" in record.message for record in caplog.records)
+
+
+def hold_back(s, link):
+    """Something in the way keeps this arm where it is."""
+    place = s.robot.poses[link]
+
+    def keep(_):
+        s.robot.poses = {**s.robot.poses, link: place}
+
+    s.clock.every(0.01, 0.0069, keep)
+
+
+@pytest.mark.parametrize("motion, goes_on", [
+    ({"right_hand": np.add(HAND_REST, (0.05, 0.0, 0.0))}, True), ({"right_hand": np.add(HAND_REST, (0.15, 0.0, 0.0))}, False),
+    ({"hands_down_deg": 20.0}, True), ({"hands_down_deg": 45.0}, False)])
+def test_only_a_part_that_is_close_to_its_target_goes_on(run, motion, goes_on):
+    """Otherwise a held arm would jump to the hand as soon as it is free."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        hold_back(s, RIGHT_ARM)
+        yield from s.move(0.5, **motion)
+        yield 0.5
+        end_part(s, "left_arm")
+        yield 0.3
+        s.mark("back")
+        yield 0.5
+        s.mark("squeeze")
+        yield from s.hold(0.1, right_squeeze=0.0)
+        yield from s.hold(0.5, right_squeeze=1.0)
+
+    s = run(script)
+    if goes_on:
+        assert s.followed("back", "squeeze") == ALL
+        return
+    # Both hands turn, and only the right one is held back.
+    assert "right" not in s.followed("back", "squeeze") and "left" in s.followed("back", "squeeze")
+    np.testing.assert_allclose(s.between("back")[0].pose("right"), s.robot.poses[RIGHT_ARM], atol=STILL)
+    assert s.note_at("squeeze") == body_control.SQUEEZE_AGAIN and "right" in s.followed("squeeze")
+
+
+def release_right(s):
+    yield from s.hold(0.1, right_squeeze=0.0)
+    yield from s.hold(0.1, right_squeeze=0.0)
+
+
+@pytest.mark.parametrize("cause, follows", [
+    (release_right, {"left"}), (lambda s: lose_body(s, 0.5), set()), (cut_link, set())], ids=["grip", "body", "link"])
+def test_a_loss_during_the_change_of_the_stream_wins(run, cause, follows):
+    def script(s):
+        s.robot.restart_s = 0.45
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        end_part(s, "left_arm")
+        yield 0.05
+        yield from cause(s)
+        yield 0.5
+        s.mark("back")
+        yield from s.move(0.5, right_hand=HAND_FORWARD, left_hand=HAND_FORWARD)
+
+    s = run(script)
+    assert len(s.robot.events("stream.create")) == 2 and s.between("back")
+    assert s.followed("ended") - ALL == set() and s.followed("back") == follows
+
+
+def test_right_b_during_the_change_of_the_stream_wins(run):
+    def script(s):
+        s.robot.restart_s = 0.45
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        end_part(s, "left_arm")
+        yield 0.05
+        yield from s.hold(0.1, right_b=True)
+        s.set(right_b=False)
+        s.mark("b")
+        yield 1.0
+
+    s = run(script)
+    assert not s.between("b") and len(s.robot.events("stream.create")) == 1 and states_after(s, "b") <= {"press_a"}
+
+
+def test_a_part_that_ends_again_and_again_stops_everything_and_is_named(run, caplog):
+    allowed = body_control.RESTARTS_PER_MINUTE
+
+    def end_every(s, seconds, times):
+        for _ in range(times):
+            end_part(s, "torso")
+            yield seconds
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from end_every(s, 61 / allowed, allowed + 2)  # one at a time is no reason to stop
+        s.mark("often")
+        yield 61.0
+        yield from end_every(s, 2.0, allowed)
+        s.mark("last")
+        assert s.robot.following is not None
+        end_part(s, "torso")
+        yield 1.0
         s.mark("end")
 
     s = run(script)
-    assert not s.between("stopped") and "torso" in s.note_at("end") and "Press A" in s.note_at("end")
+    assert s.followed("often", "last") == ALL
+    assert len(s.robot.events("stream.create")) == 1 + 2 * allowed + 2 and len(s.between("last")) == 1
+    assert "torso" in s.note_at("end") and "Press A" in s.note_at("end") and states_after(s, "end") <= {"press_a"}
+    assert sum("Opening a new command stream" in record.message for record in caplog.records) == 2 * allowed + 2
+
+
+def test_a_new_start_may_replace_the_stream_again(run):
+    def script(s):
+        yield from s.start()
+        for _ in range(body_control.RESTARTS_PER_MINUTE + 1):
+            s.robot.end_part("torso")
+            yield 0.5
+        s.mark("stopped")
+        yield 0.3
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        end_part(s, "torso")
+        yield 0.5
+        s.mark("back")
+        yield 0.5
+
+    s = run(script)
+    assert s.note_at("stopped").startswith("The robot stopped following: torso") and s.followed("back") == ALL
+
+
+@pytest.mark.parametrize("way", ["all parts", "expired", "never ready"])
+def test_control_that_somebody_else_has_ended_is_not_taken_back(run, way):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        if way == "all parts":
+            end_part(s, "torso", "right_arm", "left_arm")
+            s.robot.finished_parts = ["component_based_command"]
+        elif way == "expired":
+            s.mark("ended")
+            s.robot.stream_error = True
+        else:
+            end_part(s, "torso")
+            s.robot.restart_s = 60.0
+        yield 2.5
+        s.robot.finished_parts, s.robot.stream_error, s.robot.busy_until = (), False, 0.0
+        s.mark("end")
+        yield 1.0
+        s.mark("a")
+        s.set(**NO_GRIPS)
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert len(s.between("ended", "a")) <= 1 and len(s.robot.events("stream.create")) == 2
+    note = s.note_at("end")
+    assert note == body_control.CONTROL_TAKEN or way == "all parts" and note.startswith("The robot stopped following")
+    assert s.followed("a") == ALL
+
+
+@pytest.mark.parametrize("frozen_in, stream_ended", [
+    ("observe", False), ("step", False), ("command", False), ("observe", True), ("step", True)])
+def test_after_a_frozen_program_everything_begins_again_from_the_measured_pose(run, frozen_in, stream_ended):
+    """The part of the base has expired by then, and the operator's hands may be anywhere."""
+    frozen = body_control.Settings.mobile_control_hold_time + 0.1
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("frozen")
+        mode = s.mode
+        original = getattr(mode, frozen_in)
+        if stream_ended:
+            end_part(s, "torso")
+            yield 0.05
+
+        def freeze_once(*arguments):
+            setattr(mode, frozen_in, original)
+            s.clock.sleep(frozen)
+            return original(*arguments)
+
+        setattr(mode, frozen_in, freeze_once)
+        yield from s.move(0.1, right_hand=(0.45, 0.0, -0.15))
+        yield frozen + 0.5
+        s.mark("over")
+        yield 0.3
+
+    s = run(script)
+    sent = [sent for sent in s.between("frozen") if sent.time > s.marks["frozen"] + 0.1]
+    assert len(s.robot.events("stream.create")) == 2 and s.robot.events("stream.create")[1] <= sent[0].time
+    assert not any(sent.following for sent in sent) and s.note_at("over") == body_control.SQUEEZE_AGAIN
+    np.testing.assert_allclose(sent[0].pose("right"), sent[0].measured[RIGHT_ARM], atol=STILL)
+
+
+# A minor fault -------------------------------------------------------------------------------
+
+
+def test_a_minor_fault_ends_the_motion_but_not_the_program(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("fault")
+        s.robot.fault = "MinorFault"
+        yield 1.0
+        yield from s.hold(0.5, **NO_GRIPS)
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("a")
+        s.set(**NO_GRIPS)
+        yield from s.start()
+        s.mark("again")
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert s.note_at("a") == body_control.FAULT
+    assert [event for t, event in s.robot.log if t > s.marks["fault"]] == [
+        "stream.cancel", "reset_fault", "enable unlimited=True", "ready.start", "ready.done", "stream.create"]
+    assert min(s.robot.events("reset_fault")) > s.marks["a"], "only right A resets it"
+    assert not s.between("fault", "a") and s.followed("again") == ALL
+
+
+def test_the_operator_is_told_when_an_arm_was_close_to_a_singular_posture_before_the_fault(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.robot.manipulability = 9000.0
+        yield 0.1
+        s.robot.fault = "MinorFault"
+        yield 0.5
+        s.mark("end")
+
+    assert run(script).note_at("end") == body_control.SINGULARITY_FAULT
+
+
+def test_a_fault_that_stays_is_told_and_moves_nothing(run):
+    def script(s):
+        yield from s.start()
+        yield 0.5
+        s.mark("fault")
+        s.robot.fault, s.robot.leaves_fault = "MinorFault", False
+        yield 0.5
+        s.mark("a")
+        yield from s.start()
+        s.mark("end")
+
+    s = run(script)
+    assert not s.between("fault") and ready_motions(s) == 1 and s.note_at("end") == body_control.FAULT
+    assert s.robot.events("reset_fault") and s.statuses[-1][1]["state"] == "press_a"
+
+
+def test_a_fault_during_the_ready_pose_ends_the_start(run):
+    def script(s):
+        s.clock.every(0.01, 0.0, lambda _: setattr(
+            s.robot, "fault", "MinorFault" if s.robot.events("ready.start") and "a" not in s.marks else None))
+        yield from s.start()
+        yield 0.5
+        s.mark("a")
+        yield from s.start()
+        yield 0.5
+
+    s = run(script)
+    assert s.note_at("a") == body_control.FAULT
+    assert s.sent and min(sent.time for sent in s.sent) > s.marks["a"]
+
+
+@pytest.mark.parametrize("fault", ["MajorFault", "power", "servo"])
+def test_the_program_ends_after_anything_worse_than_a_minor_fault(run, fault):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.robot.fault = fault if fault == "MajorFault" else "MinorFault"
+        s.robot.powered, s.robot.servos_on = fault != "power", fault != "servo"
+        yield 0.5
+        yield from s.start()
+
+    with pytest.raises(SystemExit):
+        run(script)
 
 
 # What the robot says about its arms ------------------------------------------------------------
@@ -915,16 +1207,6 @@ def test_the_operator_is_warned_before_the_robot_stops_itself(run, caplog):
     assert s.note_at("fine") is None and s.note_at("near") == body_control.NEAR_SINGULAR and s.note_at("over") is None
     assert s.note_at("open") == body_control.ARM_WILL_MOVE, "it concerns an arm that follows"
     assert any("right_arm" in record.message and body_control.NEAR_SINGULAR in record.message for record in caplog.records)
-
-
-def hold_back(s, link):
-    """Something in the way keeps this arm where it is."""
-    place = s.robot.poses[link]
-
-    def keep(_):
-        s.robot.poses = {**s.robot.poses, link: place}
-
-    s.clock.every(0.01, 0.0069, keep)
 
 
 def test_a_hand_that_its_arm_cannot_follow_is_explained(run, monkeypatch):

@@ -1,6 +1,7 @@
 """What main.py expects from a way of controlling the robot, and what it promises in return."""
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from enum import Enum
 from typing import Callable, Optional
 
 import numpy as np
@@ -15,6 +16,14 @@ class RobotState:
     joint_positions: np.ndarray
     odometry: np.ndarray  # pose of the base on the floor, a 3x3 SE(2) matrix
     received_at: float  # time.monotonic()
+
+
+class ControlLoss(Enum):
+    """Why the robot no longer does what the stream asks for although nobody has pressed stop."""
+
+    PART = "the robot has ended the command of one of its parts"
+    TAKEN = "somebody else has ended this program's control"
+    FAULT = "the robot has stopped itself with a minor fault"
 
 
 class StartCancelled(Exception):
@@ -38,6 +47,9 @@ class ControlMode(ABC):
     state_rate_hz: float = 10.0
     # A late tick is followed by a whole free period, or with True by shorter ones that keep the average rate.
     keeps_pace: bool = False
+    # True: control_lost() may ask for a new command stream, and right A resets a minor fault. False: the first stops
+    # teleoperation, and the other one ends the program.
+    recovers: bool = False
 
     # Shown to the operator while it is set, for example why start() refused.
     note: Optional[str] = None
@@ -72,7 +84,7 @@ class ControlMode(ABC):
         return move_to_ready_pose()
 
     def stream_started(self) -> None:
-        """The robot listens to a new command stream, after a start or a late control loop.
+        """The robot listens to a new command stream: after a start, a late control loop or control_lost().
 
         The next step() begins from the measured pose; targets of an earlier stream no longer hold.
         """
@@ -88,9 +100,17 @@ class ControlMode(ABC):
     def command_sent(self, feedback) -> bool:
         """Gets the robot's answer to command(), an rby.RobotCommandFeedback: see command_feedback.finished_parts().
 
-        Returning False stops teleoperation; `note` can say why.
+        Returning False stops teleoperation; `note` can say why. With `recovers`, control_lost() is asked first.
         """
         return True
+
+    def control_lost(self, why: ControlLoss) -> bool:
+        """The robot no longer follows. Only called with `recovers`; in start() and idle() only for a fault.
+
+        Returning True asks for a new stream. step() goes on until stream_started() tells that it is there. Returning
+        False stops teleoperation; `note` can say why.
+        """
+        return False
 
     def describe_targets(self) -> Optional[str]:
         """What a dry run prints about once per second in place of a motion. None prints that nothing is sent."""
