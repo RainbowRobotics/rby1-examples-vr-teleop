@@ -11,7 +11,7 @@ tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_pac
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
   * after an interruption a control counts only once it has been seen released;
-    for a grip, a controller that was not tracked is an interruption too;
+    for a grip and a click of the stick, a controller that was not tracked is an interruption too;
   * the stop button (right B) always counts;
   * a release between two reads is remembered, so an arm restarts from where it is.
 """
@@ -57,6 +57,8 @@ class OperatorInput:
     body: Optional[dict] = None
     # Hands whose pose in `state` is measured. The others keep their last known pose there.
     tracked: frozenset = frozenset()
+    # The headset's time of the newest packet in seconds: only differences mean something.
+    measured_at: Optional[float] = None
 
 
 class PoseFilter:
@@ -106,6 +108,7 @@ class VRInput:
         self._state = {"hands": {}}
         self._body = None
         self._tracked = frozenset()
+        self._measured_at = None
         self._last_packet = None
         self._paused = True
         # Controls that must be seen released before they count again.
@@ -142,7 +145,8 @@ class VRInput:
                 and now - self._start_pressed_at <= BUTTON_EXPIRES_AFTER_S,
                 stop_pressed=self._stop_pressed,
                 body=self._body,
-                tracked=self._tracked)
+                tracked=self._tracked,
+                measured_at=self._measured_at)
             self._released.clear()
             self._start_pressed_at = None
             self._stop_pressed = False
@@ -152,6 +156,10 @@ class VRInput:
         """True when a motion in progress has to end. Leaves the events for read()."""
         with self._lock:
             return self._stop_pressed or self._is_interrupted(time.monotonic())
+
+    @property
+    def status(self):
+        return self._status
 
     def set_status(self, **status):
         """Robot-side state that webxr_bridge.py shows to the operator."""
@@ -237,6 +245,7 @@ class VRInput:
             if not paused:
                 self._update_state(hands, head, timestamp)
                 self._body = body
+                self._measured_at = timestamp
         if power_off and self.on_power_off is not None:
             # Not a daemon: main.py may exit on the stream error this causes, and the
             # request must still go out.
@@ -280,7 +289,7 @@ class VRInput:
 
     def _arm_release_gate(self):
         self._held_since_interruption = {
-            (side, control) for side in ("right", "left") for control in ("primary", "grip", "stick")}
+            (side, control) for side in ("right", "left") for control in ("primary", "grip", "stick", "click")}
         self._held_since_interruption.add(("left", "secondary"))
 
     def _release(self, *names):
@@ -327,7 +336,7 @@ class VRInput:
             pose, buttons, tracked = hands.get(side, (None, None, False))
             if pose is None or not tracked:
                 self._release(side)
-                self._held_since_interruption.add((side, "grip"))
+                self._held_since_interruption |= {(side, "grip"), (side, "click")}
             elif self._jumps[side].jumped(*pose, timestamp):
                 logging.warning(f"The {side} controller pose jumped. Squeeze the grip again to continue.")
                 self._release(side)
@@ -339,6 +348,7 @@ class VRInput:
                 grip = 0.0
             if self._is_blocked(side, "stick", max(map(abs, stick)) > STICK_RELEASED):
                 stick = [0.0, 0.0]
+            click = not self._is_blocked(side, "click", buttons["thumbstickButton"]) and buttons["thumbstickButton"]
             if grip <= GRIP_PRESSED:
                 self._released.add(side)
                 self._gripping.discard(side)
@@ -350,7 +360,8 @@ class VRInput:
             if pose is None:
                 continue
             state["hands"][side] = {**self._filters[side].update(*pose),
-                                    "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick}}
+                                    "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick,
+                                                "thumbstickButton": click}}
         if "left" in state["hands"]:
             state["hands"]["left"]["buttons"]["secondaryButton"] = torso_button
         if head is None:

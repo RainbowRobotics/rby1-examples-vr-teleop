@@ -185,6 +185,24 @@ def test_body_and_tracked_hands_end_with_an_interruption():
     assert operator.body is None and operator.tracked == frozenset()
 
 
+@pytest.mark.parametrize("fault", ["paused", "not tracked"])
+def test_a_click_of_the_stick_held_through_a_fault_does_not_count(fault):
+    vr = VRInput()
+
+    def clicked(click, **packet):
+        buttons = {"thumbstickButton": click}
+        hand_packet = {"position": [0, 0, 0], "rotation": [0, 0, 0, 1], "buttons": buttons,
+                       "tracked": packet.pop("tracked", True)}
+        vr.feed(json.dumps({"hands": {"left": hand_packet}, **packet}))
+        return vr.read().state["hands"].get("left", {}).get("buttons", {}).get("thumbstickButton", False)
+
+    assert not clicked(True), "held since before the start"
+    assert not clicked(False) and clicked(True)
+    assert not clicked(True, **({"paused": True} if fault == "paused" else {"tracked": False}))
+    assert not clicked(True)
+    assert not clicked(False) and clicked(True)
+
+
 def test_the_largest_packet_arrives():
     receiver, port = VRInput(), free_port(socket.SOCK_DGRAM)
     receiver.open("127.0.0.1", port, "127.0.0.1", free_port(socket.SOCK_DGRAM))
