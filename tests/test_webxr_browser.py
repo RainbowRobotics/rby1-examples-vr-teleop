@@ -3,6 +3,7 @@
 Needs `pip install playwright && playwright install chromium`; skipped without it.
 """
 import json
+from functools import partial
 
 import numpy as np
 import pytest
@@ -26,8 +27,15 @@ QUEST_3 = """
   window.device = new IWER.XRDevice(IWER.metaQuest3);
   device.installRuntime({ forceInstall: true });  // Chromium's own navigator.xr has no device
   // The emulator marks every controller pose as emulated; let the tests decide.
-  window.trackingLost = false;
-  Object.defineProperty(IWER.XRPose.prototype, "emulatedPosition", { get: () => window.trackingLost });
+  window.trackingLost = false; window.headLost = false;
+  Object.defineProperty(IWER.XRPose.prototype, "emulatedPosition", {
+    get() { return this instanceof IWER.XRViewerPose ? headLost : trackingLost; } });
+  window.pulses = [];  // of the right controller: [strength, ms]
+  const actuator = device.controllers.right.inputSource.gamepad.hapticActuators[0];
+  actuator.pulse = (strength, milliseconds) => { pulses.push([strength, milliseconds]); return Promise.resolve(true); };
+  window.tones = [];  // Hz
+  const play = OscillatorNode.prototype.start;
+  OscillatorNode.prototype.start = function (at) { tones.push(this.frequency.value); play.call(this, at); };
   device.position.set(0, 1.6, 0);
   for (const [side, x, rotation] of [["left", -0.2, %s], ["right", 0.2, %s]]) {
     device.controllers[side].position.set(x, 1.0, -0.3);
@@ -46,7 +54,7 @@ BODY = """
   });
   const granted = %s, body = new Map(joints);
   const request = navigator.xr.requestSession.bind(navigator.xr);
-  navigator.xr.requestSession = (mode, init) => { fakeBody.requested.push([mode, init]); return request(mode, init); };
+  navigator.xr.requestSession = (mode, init) => { fakeBody.requested.push([mode, init]); return request(mode, init).then((session) => window.vr = session); };
   Object.defineProperty(IWER.XRFrame.prototype, "body", {
     get: () => granted && fakeBody.requested.at(-1)[1].optionalFeatures?.includes("body-tracking") ? body : null });
   const getPose = IWER.XRFrame.prototype.getPose;
@@ -56,10 +64,15 @@ BODY = """
 """
 
 
+# Strength and length (ms) of the vibrations in docs/webxr.md, "Headset around the neck".
+SIGNALS = {"started": [(0.6, 100), (0.6, 350)], "stopped": [(0.8, 300), (0.8, 400)], "note": [(0.6, 80)] * 3,
+           "lost": [(1, 350)] * 3, "back": [(0.4, 80)], "power off": [(1, 1500)]}
+
+
 class Headset:
     """The browser and the emulated device in it."""
 
-    def __init__(self, chromium, iwer, url, body_granted=True):
+    def __init__(self, chromium, iwer, url, body_granted=True, script=""):
         self.context = chromium.new_context(ignore_https_errors=True)
         self.page = self.context.new_page()
         self.requests, self.errors = [], []
@@ -67,7 +80,7 @@ class Headset:
         self.page.on("pageerror", lambda error: self.errors.append(str(error)))
         self.page.on("console", lambda m: self.errors.append(m.text) if m.type == "error" else None)
         self.page.add_init_script(path=iwer)
-        self.page.add_init_script(QUEST_3 + BODY % (json.dumps(BODY_JOINTS), json.dumps(body_granted)))
+        self.page.add_init_script(QUEST_3 + BODY % (json.dumps(BODY_JOINTS), json.dumps(body_granted)) + script)
         self.page.goto(url)
 
     def start_vr(self):
@@ -89,6 +102,18 @@ class Headset:
           }
         }""", [side, [x / frames, y / frames, z / frames], frames])
         self.page.wait_for_timeout(300)
+
+    @property
+    def signals(self):
+        """What the right controller's vibrations said since the last call."""
+        pulses = [tuple(pulse) for pulse in self.page.evaluate("pulses.splice(0)")]
+        names = []
+        while pulses:
+            name = next((n for n, rhythm in SIGNALS.items() if pulses[:len(rhythm)] == rhythm), None)
+            assert name, (names, pulses)
+            names.append(name)
+            del pulses[:len(SIGNALS[name])]
+        return names
 
     @property
     def requested(self):
@@ -270,14 +295,16 @@ def test_the_operator_reads_why_the_robot_did_not_start(teleoperation, monkeypat
 
 
 @pytest.fixture
-def body_bridge(chromium, iwer, tmp_path):
-    """webxr_bridge.py with --body and the operator in VR."""
+def any_bridge(chromium, iwer, tmp_path):
+    """webxr_bridge.py and the operator in VR."""
     running = []
 
-    def start(*options, body_granted=True):
-        server = BridgeProcess(tmp_path, "--no_pin", "--body", *options)
-        headset = Headset(chromium, iwer, server.url, body_granted)
+    def start(*options, body_granted=True, neck=False, script=""):
+        server = BridgeProcess(tmp_path, "--no_pin", *options)
+        headset = Headset(chromium, iwer, server.url, body_granted, script)
         running.append((server, headset))
+        if neck:
+            headset.page.click("text=Around the neck")
         headset.start_vr()
         headset.page.wait_for_timeout(500)
         return server, headset
@@ -288,26 +315,42 @@ def body_bridge(chromium, iwer, tmp_path):
         server.stop()
 
 
+@pytest.fixture
+def body_bridge(any_bridge):
+    return partial(any_bridge, "--body")
+
+
+class RobotProgram:
+    """Stands in for main.py: the page shows what it announces."""
+
+    def __init__(self, server, headset):
+        self.side, self.headset = RobotSide(server.handshake_port), headset
+
+    def run(self, seconds=0.4, **status):
+        """Returns the packets of this time. The link is alive only while the program announces itself."""
+        received = []
+        for _ in range(round(seconds / 0.2)):
+            self.side.announce(**{"state": "teleoperation", **status})
+            self.headset.page.wait_for_timeout(200)  # the page runs only while Playwright does
+            self.side.socket.setblocking(False)
+            try:
+                while True:
+                    received.append(json.loads(self.side.socket.recv(8192)))
+            except BlockingIOError:
+                pass
+        return received
+
+
 def test_body_is_sent_and_its_loss_is_shown(body_bridge):
     server, headset = body_bridge()
     assert headset.page.locator("#body-controls").is_visible() and headset.page.locator("#grip-controls").is_hidden()
-    robot = RobotSide(server.handshake_port)
-
-    def packets():
-        """The connection is alive only while the program announces itself."""
-        robot.announce(state="teleoperation")
-        headset.page.wait_for_timeout(400)  # the page runs only while Playwright does
-        robot.socket.setblocking(False)
-        received = []
-        while True:
-            try:
-                received.append(json.loads(robot.socket.recv(8192)))
-            except BlockingIOError:
-                return received
+    packets = RobotProgram(server, headset).run
 
     mode, options = headset.requested[0]
     assert mode == "immersive-ar" and options == {"requiredFeatures": ["local-floor"], "optionalFeatures": ["body-tracking"]}
-    body = packets()[-1]["body"]
+    packet = packets()[-1]
+    body = packet["body"]
+    assert "wear" not in packet
     assert list(body) == list(BODY_JOINTS)
     np.testing.assert_allclose(body["neck"], [0.1235, 1.2, 0.2, 0, 0, 0, 1], atol=1e-6)
     assert "Body" not in headset.panel
@@ -348,4 +391,299 @@ def test_guided_measurement_in_the_headset(body_bridge, tmp_path):
     headset.run("device.updateVisibilityState('hidden')", wait=0.6)
     headset.run("device.updateVisibilityState('visible')")
     assert "again, interrupted" in headset.panel
+    assert not headset.errors
+
+
+# The headset around the neck ------------------------------------------------------
+
+
+def test_the_operator_chooses_how_to_wear_the_headset(body_bridge):
+    _, headset = body_bridge()
+    page = headset.page
+    assert page.is_disabled("#around-neck") and headset.requested[0][1]["optionalFeatures"] == ["body-tracking"]
+    assert page.is_hidden("#neck-notes") and page.locator("text=let the base follow your steps").is_visible()
+
+    page.reload()
+    page.click("text=Around the neck")
+    assert page.is_visible("#neck-notes") and page.is_hidden("text=let the base follow your steps")
+    assert page.is_hidden("text=with your chest too") and page.is_visible("text=torso with the headset too")
+    headset.start_vr()
+    page.wait_for_timeout(300)
+    assert headset.requested == [["immersive-ar", {"requiredFeatures": ["local-floor"]}]]
+    assert page.is_disabled("#around-neck") and page.is_checked("#around-neck")
+
+    headset.run("vr.end()")
+    assert page.is_enabled("#around-neck") and page.is_checked("#on-face"), "it is a new decision every time"
+    assert page.is_hidden("#neck-notes") and page.is_visible("text=with your chest too")
+
+    page.click("text=Around the neck")
+    page.reload()
+    page.locator("#wear").wait_for()
+    assert page.is_checked("#on-face"), "every page load begins with the usual way"
+    assert not headset.errors
+
+
+# The Quest browser opens a page in 1280x670 and lets the operator make it smaller.
+@pytest.mark.parametrize("width, height", [(1280, 670), (1024, 600), (980, 560)])
+def test_start_vr_and_what_must_be_known_before_it_fit_into_a_small_window(body_bridge, width, height):
+    _, headset = body_bridge()
+    page = headset.page
+    page.set_viewport_size({"width": width, "height": height})
+    page.reload()
+    page.click("text=Around the neck")
+    page.locator("#start:enabled").wait_for()
+    warning, start = page.locator("#neck-warning").bounding_box(), page.locator("#start").bounding_box()
+    assert page.evaluate("scrollY") == 0 and start["y"] + start["height"] <= height
+    text = page.inner_text("#neck-warning")
+    assert "tape" in text and "Press right B before" in text and "First read the steps below" in text
+    assert "no robot" not in text
+    assert warning["y"] + warning["height"] <= start["y"] < page.locator("#neck-notes").bounding_box()["y"]
+
+
+def test_the_panel_says_that_the_headset_moves_the_torso(body_bridge):
+    line = "Headset around the neck: it moves the torso"
+    server, headset = body_bridge(neck=True)
+    robot = RobotProgram(server, headset).run
+    for state in ("press_a", "ready_pose", "teleoperation"):
+        robot(state=state, note="Stretch both arms")
+        assert line in headset.panel and "Stretch both arms" in headset.panel
+    headset.run("vr.end()")
+    headset.start_vr()
+    robot()
+    assert "TELEOPERATION" in headset.panel and line not in headset.panel and not headset.errors
+
+
+def test_a_program_without_the_choice_ends_the_session_around_the_neck(body_bridge, tmp_path):
+    server, headset = body_bridge(neck=True)
+    server.stop()
+    restarted = BridgeProcess(tmp_path, "--no_pin", "--port", str(server.port))  # the last --port counts
+    try:
+        headset.page.locator("#message", has_text="cannot be used").wait_for(timeout=10000)
+        assert headset.page.is_enabled("#start") and headset.page.is_hidden("#wear")
+        headset.start_vr()
+        robot = RobotProgram(restarted, headset).run
+        assert "wear" not in robot()[-1] and "TELEOPERATION" in headset.panel
+    finally:
+        headset.context.close()
+        restarted.stop()
+
+
+def test_a_program_that_withdraws_the_choice_while_the_browser_asks_ends_the_session(any_bridge, tmp_path):
+    asks = """
+      const ask = navigator.xr.requestSession.bind(navigator.xr);
+      const answer = new Promise((allow) => { window.allow = allow; });
+      navigator.xr.requestSession = (...options) => answer.then(() => ask(...options));"""
+    server, headset = any_bridge("--body", neck=True, script=asks)
+    server.stop()
+    restarted = BridgeProcess(tmp_path, "--no_pin", "--port", str(server.port))  # the last --port counts
+    try:
+        headset.page.locator("#wear").wait_for(state="hidden", timeout=10000)
+        headset.run("allow()")
+        headset.page.locator("#message", has_text="cannot be used").wait_for(timeout=3000)
+        assert headset.page.is_enabled("#start") and not headset.errors[1:], "only the lost connection"
+    finally:
+        headset.context.close()
+        restarted.stop()
+
+
+def test_without_body_tracking_there_is_no_choice(teleoperation):
+    _, headset = teleoperation
+    headset.start_vr()
+    headset.page.wait_for_timeout(300)
+    assert headset.page.is_hidden("#wear") and headset.page.is_hidden("#neck-notes")
+    assert headset.page.is_visible("#grip-controls")
+
+
+def test_around_the_neck_no_body_and_no_guessed_head_is_sent(body_bridge):
+    server, headset = body_bridge(neck=True)
+    packets = RobotProgram(server, headset).run
+    packet = packets()[-1]
+    assert packet["wear"] == "neck" and "body" not in packet
+    assert packet["head"]["position"] == pytest.approx([0, 1.6, 0])
+    assert "Body" not in headset.panel
+    headset.run("headLost = true")
+    packets()
+    assert "head" not in packets()[-1]
+    assert not headset.errors
+
+
+def test_another_origin_of_the_poses_has_another_number(body_bridge):
+    server, headset = body_bridge(neck=True)
+    packets = RobotProgram(server, headset).run
+
+    def origin():
+        packets()  # what is still on its way
+        [number] = {packet["origin"] for packet in packets() if "paused" not in packet}
+        return number
+
+    first = origin()
+    assert first == origin()
+    headset.run("device.recenter()")
+    second = origin()
+    headset.run("vr.end()")
+    headset.page.click("text=Around the neck")
+    headset.start_vr()
+    assert len({first, second, origin()}) == 3
+    headset.run("vr.end()")
+    headset.start_vr()
+    packets()
+    assert "origin" not in packets()[-1] and not headset.errors
+
+
+@pytest.fixture
+def around_the_neck(body_bridge):
+    """The operator in VR and a robot program that waits for right A."""
+
+    def start(**options):
+        server, headset = body_bridge(neck=True, **options)
+        robot = RobotProgram(server, headset).run
+        robot(2.6, state="press_a")
+        assert headset.signals == ["lost", "back"], "there was no robot program when VR started"
+        return server, headset, robot
+
+    return start
+
+
+def test_sound_and_vibration_replace_the_panel_around_the_neck(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.6, state="press_a", note="Stretch both arms")
+    assert headset.signals == ["note"], "how to begin"
+    robot(0.4, state="press_a", note="Keep both arms stretched")
+    robot(1.0, state="ready_pose")
+    assert headset.signals == [], "a note that the operator already acts on"
+    headset.page.evaluate("tones.length = 0")
+    robot(1.0)
+    assert headset.signals == ["started"] and headset.page.evaluate("tones") == [523, 784]
+
+    headset.press("right", "squeeze", wait=0)
+    robot(1.0, right=True)
+    headset.press("right", "squeeze", 0, wait=0)
+    robot(1.8, note="A squeeze moves the arm")
+    assert headset.signals == ["note"]
+    headset.press("right", "squeeze", wait=0)
+    robot(1.0, right=True)
+    headset.press("right", "squeeze", 0, wait=0)
+    robot(1.8, note="A squeeze moves the arm")
+    assert headset.signals == [], "a reminder is heard once"
+
+    headset.press("right", "squeeze", wait=0)
+    robot(1.0, right=True)
+    robot(1.4)
+    assert headset.signals == ["note"], "the arm has let go although the grip is held"
+    for _ in range(2):  # every refused squeeze, also with the same note
+        headset.press("right", "squeeze", 0, wait=0)
+        robot(0.6)
+        headset.press("right", "squeeze", wait=0)
+        robot(1.6, note="Not following")
+        assert headset.signals == ["note"]
+    headset.press("left", "squeeze", wait=0)
+    robot(1.2)
+    assert headset.signals == [], "a part that is switched off gives no answer"
+
+    robot(2.0, state="press_a", note="Stretch both arms")
+    assert headset.signals == ["stopped"], "the note only explains the stop"
+    robot(1.6, state="press_a", note="Arm length not measured")
+    assert headset.signals == ["note"], "a refused start"
+    assert not headset.errors
+
+
+@pytest.mark.parametrize("loss, recovery", [
+    ("headLost = true", "headLost = false"), ("trackingLost = true", "trackingLost = false"),
+    ("device.controllers.right.connected = false", "device.controllers.right.connected = true"),
+    ("device.updateVisibilityState('visible-blurred')", "device.updateVisibilityState('visible')")])
+def test_a_loss_and_its_end_are_signalled_around_the_neck(around_the_neck, loss, recovery):
+    _, headset, robot = around_the_neck()
+    robot(1.0)
+    headset.press("right", "squeeze", wait=0)
+    robot(1.0, right=True)
+    headset.page.evaluate("tones.length = 0")
+    headset.run(loss, wait=0)
+    robot(2.0)
+    # Only the sound is certain: without its controller nothing vibrates.
+    assert headset.page.evaluate("tones.splice(0)") == [330] * 3
+    headset.run(recovery, wait=0)
+    robot(1.4)
+    assert headset.page.evaluate("tones") == [784] and not headset.errors
+
+
+def test_a_controller_that_is_not_used_may_lie_on_the_table(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.0)
+    headset.run("trackingLost = true", wait=0)
+    robot(1.0)
+    assert headset.signals == ["started"]
+
+
+def test_the_end_of_the_connection_and_of_the_motor_power_are_signalled(around_the_neck):
+    server, headset, robot = around_the_neck()
+    headset.press("left", "x-button", wait=0)
+    robot(3.2, state="press_a")
+    assert headset.signals == ["power off"]
+    headset.press("left", "x-button", 0)
+    server.process.kill()
+    headset.run("", wait=3.0)
+    assert headset.signals == ["lost"]
+
+
+def test_the_terminal_says_what_only_the_page_notices(around_the_neck):
+    server, headset, robot = around_the_neck()
+    headset.run("headLost = true", wait=0)
+    robot(1.0, state="press_a")
+    headset.run("headLost = false", wait=0)
+    robot(1.0, state="press_a")
+    headset.press("left", "x-button", wait=0.3)
+    headset.run(STALL, wait=0.8)
+    robot(0.4, state="press_a")
+    headset.press("left", "x-button", 0)
+    headset.press("left", "x-button", wait=0)
+    robot(1.6, state="press_a")
+    signals = ["lost", "back", *headset.signals]  # around_the_neck() has read the first two
+    server.stop()
+    said = [line.split("Robot: ")[1].strip() for line in server.process.stdout if "Robot: " in line]
+    words = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
+             "note": "the motor power is not cut. Release X, then hold it again",
+             "power off": "the motor power is being cut"}
+    assert set(signals) == set(words)
+    # The other lines are the robot's state.
+    assert [line for line in said if line in words.values()] == [words[signal] for signal in signals]
+
+
+def test_a_session_does_not_begin_with_the_signals_of_the_last_one(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.2)
+    headset.run("vr.end()", wait=1.0)
+    headset.page.evaluate("pulses.length = 0")
+    headset.start_vr()  # now on the face, where these signals have no meaning
+    robot(1.2)
+    assert headset.page.evaluate("pulses") == [] and not headset.errors
+
+
+def test_signals_need_no_sound(around_the_neck):
+    _, headset, robot = around_the_neck(script="delete window.AudioContext;")
+    robot(1.2)
+    assert headset.signals == ["started"] and headset.page.evaluate("tones") == [] and not headset.errors
+
+
+def test_on_the_face_the_panel_is_enough(body_bridge):
+    server, headset = body_bridge()
+    robot = RobotProgram(server, headset).run
+    robot(1.2, state="press_a", note="Stretch both arms")
+    robot(1.0)
+    assert headset.page.evaluate("tones") == []
+    assert set(headset.signals) <= {"back"}, "only the connection makes itself felt, as without the choice"
+
+
+def test_check_mode_measures_a_headset_around_the_neck(any_bridge):
+    server, headset = any_bridge("--check", neck=True)
+    assert headset.page.is_hidden("#grip-controls") and headset.page.is_hidden("#body-controls")
+    assert headset.page.is_hidden("#neck-notes") and headset.page.is_hidden("text=the robot also moves")
+    assert "tape" in headset.page.inner_text("#neck-warning") and headset.page.is_visible("text=There is no robot")
+    headset.press("right", "squeeze", wait=1.0)
+    assert "HEADSET CHECK" in headset.panel and "Hold both grips" in headset.panel
+    headset.run("device.updateVisibilityState('hidden')", wait=0.5)
+    server.stop()
+    output = server.process.stdout.read()
+    paused, _, result = output.partition("input paused: headset menu or taken off")
+    assert result.startswith("\naround the neck: visible for 1 s") or "visible for 2 s" in result, output
+    assert "right hand tracked 100.0 %" in result and "left grip not held" in result, output
     assert not headset.errors

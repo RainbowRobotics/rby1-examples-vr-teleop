@@ -203,6 +203,65 @@ def test_a_click_of_the_stick_held_through_a_fault_does_not_count(fault):
     assert not clicked(False) and clicked(True)
 
 
+def test_only_a_headset_around_the_neck_changes_the_packet():
+    plain = frame(right=hand())
+    before = PacketConverter().convert(plain, 0.0)
+    assert PacketConverter().convert({**plain, "wear": "neck"}, 0.0) == {**before, "wear": "neck"}
+    for wear in ("head", "", "Neck", None, 1, ["neck"], {}):
+        assert PacketConverter().convert({**plain, "wear": wear}, 0.0) == before
+
+
+def neck_packet(grip=1.0, **packet):
+    hand_packet = {"position": [0, 0, 0], "rotation": [0, 0, 0, 1], "buttons": {"grip": grip}}
+    return json.dumps({"wear": "neck", "hands": {"right": hand_packet}, **packet})
+
+
+def test_another_way_to_wear_the_headset_is_an_interruption():
+    vr = VRInput()
+    assert vr.read().wear == "head"
+
+    def read(*packets):
+        for packet in packets:
+            vr.feed(packet)
+        operator = vr.read()
+        grip = operator.state["hands"].get("right", {}).get("buttons", {}).get("grip")
+        return operator.wear, operator.interrupted, grip
+
+    read(neck_packet(grip=0, wear="head"))
+    assert read(neck_packet(wear="head")) == ("head", False, 1.0)
+    vr.feed(neck_packet())
+    assert vr.must_stop() and vr.is_connected(), "main.py waits for a connection before it reads"
+    # The first packet of the new kind must not be missed when several arrive between two reads.
+    assert read(neck_packet()) == ("neck", True, None)
+    assert not vr.must_stop()
+    assert read(neck_packet()) == ("neck", False, 0.0), "the grip is still the old squeeze"
+    assert read(neck_packet(grip=0), neck_packet()) == ("neck", False, 1.0)
+    assert read(neck_packet(wear=["neck"])) == ("head", True, None), "what is not known means on the face"
+
+
+def test_the_origin_of_the_poses_goes_along_only_around_the_neck():
+    def passed_on(**fields):
+        vr = VRInput()
+        vr.feed(json.dumps(PacketConverter().convert({**frame(right=hand()), **fields}, 0.0)))
+        vr.feed(json.dumps(PacketConverter().pause()))  # says nothing about it
+        return vr.read().origin
+
+    assert passed_on(wear="neck", origin=1735000000000) == 1735000000000
+    assert passed_on(wear="head", origin=1) is None and passed_on(wear="neck") is None
+    for malformed in ("1", 1.5, True, [1], {}, None):
+        assert passed_on(wear="neck", origin=malformed) is None
+
+
+def test_a_pause_does_not_say_how_the_headset_is_worn():
+    vr = VRInput()
+    vr.feed(neck_packet())
+    vr.read()
+    vr.feed(json.dumps(PacketConverter().pause()))
+    assert vr.read().wear == "neck" and vr.read().interrupted
+    vr.feed(neck_packet())
+    assert not vr.read().interrupted
+
+
 def test_the_largest_packet_arrives():
     receiver, port = VRInput(), free_port(socket.SOCK_DGRAM)
     receiver.open("127.0.0.1", port, "127.0.0.1", free_port(socket.SOCK_DGRAM))
@@ -228,6 +287,67 @@ def test_check_mode_counts_a_stalled_network_as_a_gap():
             check.event("no input")
         check.add(frame(time=now), now, 0.01)
     assert "max 4100" in lines[-1] and "p50 1000" in lines[-1]
+
+
+def neck_frame(now, head=True, **hands):
+    return {**frame(now, head=[0.0, 1.3, 0.0, 0.0, 0.0, 0.0, 1.0] if head else None, **hands), "wear": "neck"}
+
+
+def test_check_mode_judges_a_headset_around_the_neck():
+    lines = []
+    check = HeadsetCheck(lines.append)
+    held = {side: hand(grip_pose((0.0, 0.9, -0.3)), pressed=(GRIP,)) for side in ("right", "left")}
+    lost = {**held["left"], "tracked": False}
+    far = hand(grip_pose((0.3, 1.4, -0.4)), pressed=(GRIP,))
+    for step in range(100):
+        now = step / 10
+        hands = {"right": held["right"]}
+        if step < 40:  # hands that hang down do not count
+            hands = {"right": {**hand(), "tracked": False}, "left": hand()}
+        elif step == 40:
+            hands["left"] = held["left"]
+        elif step < 45:
+            hands["left"] = lost
+        elif step >= 50:  # between these two the controller has disappeared
+            hands["left"] = far
+        check.add(neck_frame(now, head=step not in (60, 61), **hands), now, 0.01)
+    assert "hold both grips" in check.message.lower() and any(check.message in line for line in lines)
+    check.event("headset menu or taken off")
+    assert lines[-2] == "input paused: headset menu or taken off"
+    result = lines[-1].split(" | ")
+    assert result == [
+        "around the neck: visible for 10 s, longest gap 0.1 s",
+        "headset tracked 98.0 %, longest loss 0.2 s",
+        "right hand tracked 100.0 %, longest loss 0.0 s, seen 30 to 30 cm away and -40 to -40 cm high",
+        "left hand tracked 85.0 %, longest loss 0.9 s, seen 30 to 50 cm away and -40 to +10 cm high"]
+    # After the pause it begins again, with the headset on the face as before.
+    check.add(neck_frame(20.0), 20.0, 0.01)
+    check.event("VR ended")
+    assert "visible for 0 s" in lines[-1] and "left grip not held" in lines[-1]
+    check.add(frame(30.0), 30.0, 0.01)
+    check.event("VR ended")
+    assert lines[-1] == "input paused: VR ended"
+
+
+def test_check_mode_begins_again_after_the_headset_has_slept():
+    """A headset that falls asleep sends nothing, not even that VR has ended."""
+    lines = []
+    check = HeadsetCheck(lines.append)
+    for now in (0.0, 0.5, 1.0, 2.5, 3.0):  # a stall of 1.5 s is a gap
+        if now == 2.5:
+            check.event("no input")
+        check.add(neck_frame(now), now, 0.01)
+    check.event("no input")
+    assert lines[-2] == "input paused: no input" and "visible for 3 s, longest gap 1.5 s" in lines[-1]
+    check.add(neck_frame(60.0), 60.0, 0.01)
+    check.add(neck_frame(61.0), 61.0, 0.01)
+    check.event("VR ended")
+    assert "visible for 1 s, longest gap 1.0 s" in lines[-1]
+    check.add(neck_frame(70.0), 70.0, 0.01)
+    check.event("no input")
+    check.add(frame(90.0), 90.0, 0.01)
+    check.event("VR ended")
+    assert lines[-1] == "input paused: VR ended", "on the face there is nothing to say about the neck"
 
 
 def test_check_mode_reports_the_slide_direction():

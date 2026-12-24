@@ -4,7 +4,8 @@ Drive the **RB-Y1** with a **Meta Quest 3**: your controllers move its arms, tor
 You open a page in the headset's browser. No app to install, no developer mode, no Unity.
 
 > **Safety**: keep the emergency stop in your hand and people out of the robot's range. **Right B stops the
-> robot.** It also stops following when you take the headset off, open its menu or lose the network.
+> robot.** It also stops following when you take the headset off, open its menu or lose the network. While the headset's
+> sensor is covered for wearing it [around the neck](docs/webxr.md#headset-around-the-neck), taking it off stops nothing.
 
 **Contents**: [Quick start](#quick-start) · [Controls](#controls) · [How to…](#how-to) · [Options](#options) ·
 [If something does not work](#if-something-does-not-work) · [More](#more)
@@ -110,6 +111,8 @@ and give way to a contact. With this option **they do not give way**; the motors
 
 **…let the robot follow your whole body** (trial version, **not yet checked on a robot**): on a Quest 3 or 3S add
 `--body_tracking`. The controls change: read [Body tracking](docs/webxr.md#body-tracking) first and begin with `--dry_run`.
+You can then also wear the headset [around the neck](docs/webxr.md#headset-around-the-neck) and look at the robot directly.
+Taking the headset off does not stop the robot then: press right B first.
 
 ```bash
 venv/bin/python python/main.py --webxr --rby1_model m --body_tracking --dry_run

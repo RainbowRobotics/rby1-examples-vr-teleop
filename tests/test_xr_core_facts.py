@@ -211,3 +211,52 @@ def test_the_body_drive_ignores_the_sticks_until_it_is_lost():
     assert s.tick(head_tracked=False).base != (0.0, 0.0, 0.0)  # still pressed
     assert s.tick(head_tracked=True).base != (0.0, 0.0, 0.0)
     assert s.tick(left_stick=(0.0, 0.0), right_stick=(0.0, 0.0)).base == (0.0, 0.0, 0.0)
+
+
+# The headset around the neck ----------------------------------------------------------
+
+NECK = {"wear_mode": "neck", "shoulder_source": "headset", "arm_length_source": "config"}
+
+
+def test_torso_source_does_not_hold_the_torso_in_the_neck_mode():
+    # Therefore trunk.HeldTorsoCore. If this ever changes, that class can go.
+    s = CoreSession(**NECK, torso_engage="always", torso_source="none")
+    s.start()
+    assert np.linalg.norm(position(s.move(0.5, lean=(0.1, 0.0)).torso) - position(s.commands[-31].torso)) > 0.05
+
+
+def test_the_torso_of_the_neck_mode_can_be_held_and_forgets_the_pause():
+    from trunk import HeldTorsoCore
+    s = CoreSession(**NECK)
+    s.core = HeldTorsoCore(XrTeleopSettings(**NECK), RobotInfo())
+    s.core.reset(s.robot.state)
+    s.step = s.core.step
+    s.start()
+    start = position(s.robot.state.torso)
+    s.hold(0.5, **GRIPS)
+    np.testing.assert_allclose(position(s.move(0.5, lean=(0.2, 0.0)).torso), start, atol=1e-12)
+    s.core.torso_may_follow = True
+    np.testing.assert_allclose(position(s.hold(0.5).torso), start, atol=1e-9)
+    s.move(0.5, lean=(0.3, 0.0))
+    np.testing.assert_allclose(position(s.hold(0.5).torso), start + [0.1, 0, 0], atol=1e-3)
+    s.core.torso_may_follow = False
+    held = position(s.hold(0.5).torso)
+    s.move(0.5, xy=(1.0, 0.0))
+    s.core.torso_may_follow = True
+    np.testing.assert_allclose(position(s.hold(1.0).torso), held, atol=1e-9)
+
+
+def test_hanging_hands_turn_the_front_of_the_neck_mode_around_but_a_line_of_shoulders_goes_first():
+    from body_input import body_facing
+    s = CoreSession(**NECK)
+    s.operator.body_tracked = False
+    s.hold(0.1, right_hand=(-0.1, 0.0, -0.5), left_hand=(-0.1, 0.0, -0.5))
+    s.press_a()
+    forward = s.core.last_frame.right.position - s.core.last_frame.head.position
+    assert forward[0] > 0.05  # behind the operator has become in front
+    frame = replace(s.operator.xr_frame(), body=body_facing(0.0))
+    frame = replace(frame, right=replace(frame.right, primary=True))
+    s.core.step(s.operator.xr_frame(), s.robot.state, s.now + DT)
+    s.core.step(frame, s.robot.state, s.now + 2 * DT)
+    np.testing.assert_allclose(s.core.last_frame.right.position, s.operator.hand("right"), atol=1e-9)
+    assert s.core._shoulder_fed["right"] == "headset"

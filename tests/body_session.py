@@ -336,6 +336,36 @@ class ScriptedOperator(Operator):
     chest_pitch_deg: float = 0.0  # bending forwards
     spoil: dict = field(default_factory=dict)  # joint -> pose to send instead
     frozen: bool = False
+    wear: str = "head"
+    # With "neck": the headset from the middle of the shoulders, and how it hangs (roll, down, yaw in deg).
+    hang: tuple = (0.15, 0.0, -0.10)
+    mount: tuple = (10.0, 40.0, 8.0)
+    bow_deg: float = 0.0  # about the hips; the shoulders, hands and headset come along
+    head_frozen: bool = False  # the browser goes on returning the last pose of the headset
+    origin: int = 1  # of the poses; the headset may reset it
+
+    def trunk(self):
+        return Rotation.from_matrix(self.body_rotation()) * Rotation.from_euler("y", self.bow_deg, degrees=True)
+
+    def on_trunk(self, point):
+        hips = np.array([0.0, 0.0, 0.95])
+        return self._chest() + hips + self.trunk().apply(np.array(point) - hips)
+
+    def shoulder(self, side):
+        return self.on_trunk([0.0, -0.2 if side == "right" else 0.2, 1.40]) if self.bow_deg else super().shoulder(side)
+
+    def head_position(self):
+        if self.wear == "head":
+            return super().head_position()
+        return self.on_trunk(np.array([0.0, 0.0, 1.40]) + self.hang)
+
+    def head_orientation(self):
+        if self.wear == "head":
+            return super().head_orientation()
+        roll, down, yaw = self.mount
+        hangs = (Rotation.from_euler("z", yaw, degrees=True) * Rotation.from_euler("y", down, degrees=True)
+                 * Rotation.from_euler("x", roll, degrees=True))
+        return (self.trunk() * hangs * Rotation.from_matrix(ROBOT_FROM_WEBXR)).as_quat()
 
 
 class BodySession:
@@ -347,6 +377,7 @@ class BodySession:
         self.tick_seconds = []  # what each step() with its command() really took
         self.sent, self.statuses, self.marks, self.failure = [], [], {}, None
         self._script, self._resume_at, self._frozen_body, self._frames = script(self), 0.4, None, 0
+        self._last_head = None
         self.robot.on_command = self._record
         self._run(monkeypatch, options)
 
@@ -437,8 +468,11 @@ class BodySession:
                 "tracked": state is not None,
                 "axes": axes, "buttons": [[bool(pressed.get(i)), inputs["squeeze"] if i == GRIP else 0.0]
                                           for i in range(7)]}
-        return {"type": "frame", "time": self.clock.now * 1000, "tick": None, "hands": hands,
-                "head": webxr_values(frame.head.position, frame.head.orientation) if frame.head else None,
+        if not (self.op.head_frozen and self._last_head):
+            noise = 1e-5 * (self._frames % 2)
+            self._last_head = webxr_values(frame.head.position + noise, frame.head.orientation) if frame.head else None
+        return {"type": "frame", "time": self.clock.now * 1000, "tick": None, "hands": hands, "wear": self.op.wear,
+                "origin": self.op.origin, "head": self._last_head,
                 "body": self._webxr_body(frame.body)}
 
     def _webxr_body(self, body):

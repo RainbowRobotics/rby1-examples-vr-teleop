@@ -1,0 +1,242 @@
+"""Where --body_tracking measures the operator's trunk: at the tracked body, or at a headset that hangs from the neck.
+
+Strategy pattern: BodyControl has one set of rules for losses, squeezes and turns, and asks the trunk only for what
+differs, so that no rule can be forgotten in one of the two ways to wear the headset.
+"""
+import math
+from abc import ABC, abstractmethod
+from dataclasses import replace
+from typing import Optional
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from body_input import (BodyGuard, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state, body_yaw,
+                        head_state)
+from grip_control import heading
+from rby1_xr_teleop.core import XrTeleopCore
+from rby1_xr_teleop.settings import XrTeleopSettings
+from rby1_xr_teleop.state import RobotInfo
+from rby1_xr_teleop.xr_frame import XRFrame
+from vr_input import OperatorInput
+
+# Each hand has to be this far in front of the headset at right A. Hands that hang down are behind it, and the robot
+# would bow backwards. Arms of 0.52 m and more pass, also 12 deg off straight. A hand that hangs is at 0.12 m at most,
+# but its middle with a stretched arm can be at 0.3 m, so the middle alone says nothing.
+MIN_ARM_OUT_M = 0.25
+# The front is the direction from the headset to the hands. It is wrong when both arms point beside the chest or the
+# headset is not at the neck, and then a bow would lean the robot sideways. The line between the hands gives the front
+# a second time. The limit refuses arms that are 30 deg beside the chest, and about 3 % of careless good starts (arms
+# up to 20 deg off, one stretched 8 cm farther). Hands that are close together have no such line.
+MAX_FRONT_ERROR = math.radians(25)
+MIN_HANDS_APART_M = 0.15
+# Stretched arms are at the height of the shoulders, at most this far above a headset that hangs from the neck.
+MAX_HANDS_ABOVE_HEADSET_M = 0.45
+# Between the two right A. Farther off, the operator is bent or the headset has moved on the chest.
+MAX_TILT_CHANGE = math.radians(15)
+
+STRETCH_ARMS = "Stretch both arms straight forward, then press A"
+NO_FRONT = ("The robot cannot tell where you face. Stretch both arms straight ahead, your hands as far apart as your "
+            "shoulders, then press A")
+STAND_UPRIGHT = "Stand upright. " + STRETCH_ARMS
+TOO_LOW = "The headset is too low. Hang it around your neck, stand upright and try again"
+LIFTED = "The headset was lifted. Hang it around your neck. " + STRETCH_ARMS
+OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset around your neck. " + STRETCH_ARMS
+
+
+class Trunk(ABC):
+    """One way to wear the headset, with the core that works for it."""
+
+    wear: str
+    sees_body: bool  # and with it the operator's elbows and steps
+    not_seen: str
+    lost: str
+    warning: str
+
+    def __init__(self, core: XrTeleopCore, guard: TrackingGuard):
+        self.core, self.guard = core, guard
+
+    @abstractmethod
+    def observe(self, operator: OperatorInput, now: float) -> bool:
+        """Sees every input. True when a usable trunk was lost."""
+
+    @abstractmethod
+    def devices(self, operator: OperatorInput, arms_in_grace) -> dict:
+        """The headset and the body for the core. `arms_in_grace` must not get a new shoulder."""
+
+    @abstractmethod
+    def let_torso_follow(self, follows: bool) -> None:
+        """Decides in every tick, before the core's step()."""
+
+    @abstractmethod
+    def turn(self) -> float:
+        """How far the operator has turned since right A (rad, to the left), or NaN."""
+
+    def misplaced(self) -> Optional[str]:
+        """Why nothing may begin to follow although the trunk is tracked, or None."""
+        return None
+
+    def followed(self, anything: bool) -> None:
+        """Whether anything follows the operator."""
+
+    # The core gets right A twice, before and after the motion to the ready pose.
+
+    def refuses_start(self, frame: XRFrame) -> Optional[str]:
+        """Why the first right A cannot work, beyond what the core notices itself, or None."""
+        return None
+
+    def first_right_a_done(self) -> None:
+        """The core has started from stretched arms."""
+
+    def robot_has_moved(self) -> None:
+        """The motion to the ready pose is over. Nothing was observed meanwhile."""
+
+    def not_ready(self) -> Optional[str]:
+        """Why the second right A has to wait, or None."""
+        return None if self.guard.usable else self.not_seen
+
+    def at_right_a(self, frame: XRFrame) -> XRFrame:
+        """What the core gets together with right A."""
+        return frame
+
+    def forget(self) -> None:
+        """Teleoperation has ended or begins again."""
+
+
+class BodyTrunk(Trunk):
+    """The headset is on the face, and the browser tracks the body."""
+
+    wear, sees_body = "head", True
+    not_seen = "The headset does not see your body. Face forward, then press A"
+    lost = "Body lost. Release the grips, then squeeze again"
+    warning = "The body was lost or jumped. Release the grips and squeeze again to continue."
+
+    def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
+        super().__init__(XrTeleopCore(settings, robot), BodyGuard())
+
+    def observe(self, operator, now):
+        return self.guard.update(body_pose(operator.body), operator.measured_at, now)
+
+    def devices(self, operator, arms_in_grace):
+        body = self.guard.body if self.guard.usable else None
+        return {"head": head_state(operator.state.get("head")),
+                "body": body_state(body, sides_without_shoulder=arms_in_grace)}
+
+    def let_torso_follow(self, follows):
+        self.core.settings.torso_source = "body" if follows else "none"
+
+    def turn(self):
+        body = self.core.last_frame.body  # turned the way right A has set it
+        return math.nan if body is None else body_yaw(body)
+
+    def followed(self, anything):
+        if anything:
+            self.guard.remember_size()
+        else:
+            self.guard.forget_size()
+
+
+class HeadsetTrunk(Trunk):
+    """The headset hangs from the neck and moves with the chest.
+
+    The body is not used: the browser takes it for granted that the headset sits on a face, so its shoulders would be
+    wrong. The core guesses the shoulders from the headset instead.
+    """
+
+    wear, sees_body = "neck", False
+    not_seen = "The headset is not tracked. Hold still, then press A"
+    lost = "Headset lost or moved too fast. Release the grips, then squeeze again"
+    warning = "The headset was lost, jumped or was lifted. Release the grips and squeeze again to continue."
+
+    def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
+        super().__init__(HeldTorsoCore(settings, robot), HeadsetGuard())
+        # The headset at the first right A, seen from the operator's front. It may hang askew and look anywhere.
+        self._at_a: Optional[Rotation] = None
+        # Of the poses. Another one means that the headset has reset its view, or a new VR session, before which it was
+        # in the operator's hand. What right A has measured does not hold any longer then.
+        self._origin = self._origin_at_a = None
+
+    def observe(self, operator, now):
+        self._origin = operator.origin
+        return self.guard.update(head_state(operator.state.get("head")), operator.measured_at, now)
+
+    def devices(self, operator, arms_in_grace):
+        # The headset gives both shoulders, so an arm in its grace keeps it from the other one too. Without a headset
+        # turn() is NaN and nothing starts. The guard's pose is also there in a short gap, in which the core would
+        # otherwise let go of the torso.
+        return {"head": self.guard.pose if self.guard.usable and not arms_in_grace else None}
+
+    def let_torso_follow(self, follows):
+        self.core.torso_may_follow = follows
+
+    def turn(self):
+        head = self.core.last_frame.head
+        return math.nan if head is None else float(heading(self._change_since_a(head)))
+
+    def _change_since_a(self, head) -> np.ndarray:
+        """How the trunk has turned. The way the headset hangs is in both poses and drops out."""
+        return (Rotation.from_quat(head.orientation) * self._at_a.inv()).as_matrix()
+
+    def misplaced(self):
+        if self._at_a is not None and self._origin != self._origin_at_a:
+            return OTHER_ORIGIN
+        if self.guard.lifted:
+            return LIFTED
+        return TOO_LOW if self.guard.is_too_low() else None
+
+    def refuses_start(self, frame):
+        if self._at_a is not None:  # the hands may be anywhere now, and not_ready() has seen the headset
+            return None
+        if frame.head is None:
+            return self.not_seen
+        if frame.right is None or frame.left is None:
+            return NO_FRONT
+        hands = np.array([frame.right.position, frame.left.position]) - frame.head.position
+        if hands.mean(axis=0)[2] > MAX_HANDS_ABOVE_HEADSET_M:
+            return TOO_LOW
+        forward, right_to_left = hands.mean(axis=0)[:2], (hands[1] - hands[0])[:2]
+        distance, apart = np.linalg.norm(forward), np.linalg.norm(right_to_left)
+        if (hands[:, :2] @ forward).min() <= MIN_ARM_OUT_M * distance or apart < MIN_HANDS_APART_M:
+            return NO_FRONT
+        across_hands = np.array([right_to_left[1], -right_to_left[0]])
+        return NO_FRONT if across_hands @ forward < math.cos(MAX_FRONT_ERROR) * apart * distance else None
+
+    def first_right_a_done(self):
+        self._at_a = Rotation.from_quat(self.core.last_frame.head.orientation)
+        self._origin_at_a = self._origin
+        self.guard.remember_height()
+
+    def robot_has_moved(self):
+        # The browser may have gone on returning an old pose, and the operator may have turned since.
+        self.guard.start_anew()
+
+    def not_ready(self):
+        problem = self.misplaced() or super().not_ready()
+        if problem is None and self._change_since_a(self.guard.pose)[2, 2] < math.cos(MAX_TILT_CHANGE):
+            return STAND_UPRIGHT
+        return problem
+
+    def at_right_a(self, frame):
+        """The core takes the operator's front from the hands, which are anywhere at the second right A.
+
+        A line of shoulders goes before the hands, and this one faces the way that the stretched arms have shown.
+        """
+        if self._at_a is None:  # these are the stretched arms
+            return frame
+        return replace(frame, body=body_facing(heading(self._change_since_a(frame.head))))
+
+    def forget(self):
+        self._at_a = None
+        self.guard.forget_height()
+
+
+class HeldTorsoCore(XrTeleopCore):
+    """The core with a torso that only moves while BodyControl lets it: torso_source has no effect around the neck."""
+
+    torso_may_follow = False
+
+    def _torso_engage_allowed(self) -> bool:
+        if not self.torso_may_follow:
+            # The average would go on from where the headset was before the pause and pull the torso back there.
+            self._neck_driver = None
+        return self.torso_may_follow

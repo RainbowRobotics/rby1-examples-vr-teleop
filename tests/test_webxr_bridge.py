@@ -196,7 +196,8 @@ def test_check_mode_never_sends_to_a_robot_program(bridge):
 
 
 @pytest.mark.parametrize("options, expected", [
-    ((), {}), (("--body",), {"body": True}), (("--session", "vr"), {"session": "vr"})])
+    ((), {}), (("--body",), {"body": True, "neck": True}), (("--session", "vr"), {"session": "vr"}),
+    (("--check",), {"neck": True, "check": True}), (("--check", "--body", "--log", "/dev/null"), {"body": True})])
 def test_the_page_is_told_only_what_was_asked_for(bridge, options, expected):
     server = bridge("--no_pin", *options)
 
@@ -222,6 +223,77 @@ def test_body_reaches_the_robot_program(bridge):
         assert received[-1]["body"]["neck"][:3] == [0.1, 1.2, 0.3]
 
     with_http(scenario)
+
+
+def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
+    server = bridge("--no_pin", "--body")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a", note="not shown")
+        await stream(page, {"right": hand()}, wear="head")
+        robot.announce(state="press_a", note="Stretch both arms")
+        await stream(page, {"right": hand()}, wear="neck")
+        robot.announce(state="teleoperation", right=True)
+        task = asyncio.create_task(stream(page, {"right": hand()}, 1.2, wear="neck"))
+        received = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        assert received[-1]["wear"] == "neck"
+        for event in ("lost", "started", ["lost"], None):  # only what the state above does not say
+            await page.socket.send_json({"type": "signal", "event": event})
+
+    with_http(scenario)
+    server.stop()
+    lines = [line.split(" - ")[-1].strip() for line in server.process.stdout if "Robot: " in line or "headset" in line]
+    assert lines == ["The headset is now around the neck", "Robot: ready, right A starts. Stretch both arms",
+                     "Robot: teleoperation", "Robot: connection or tracking lost"]
+
+
+def test_a_neck_session_that_outlived_the_choice_steers_nothing_but_right_b_works(bridge):
+    """main.py was started again without --body_tracking, where the head means something else."""
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="press_a")
+        await stream(page, {"right": hand()}, wear="neck")
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(PRIMARY, GRIP))}, wear="neck"))
+        steered = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        task = asyncio.create_task(stream(page, {"right": hand(pressed=(SECONDARY,))}, wear="neck"))
+        stopped = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        robot.announce(state="press_a")
+        task = asyncio.create_task(stream(page, {"right": hand()}))
+        on_the_face = await asyncio.to_thread(robot.packets, 0.3)
+        await task
+        return steered, stopped, on_the_face
+
+    steered, stopped, on_the_face = with_http(scenario)
+    assert steered and all(packet == {"hands": {}, "paused": True} for packet in steered)
+    pressed = [packet["hands"]["right"]["buttons"]["secondaryButton"] for packet in stopped if packet["hands"]]
+    assert all(packet["paused"] for packet in stopped) and pressed and all(pressed)
+    assert "paused" not in on_the_face[-1]
+
+
+def test_a_headset_around_the_neck_that_falls_silent_gets_its_result(bridge):
+    server = bridge("--no_pin", "--check")
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        await stream(page, {"right": hand()}, wear="neck")
+        await stream(page, {"right": hand()}, wear="neck")
+        await asyncio.sleep(0.6)  # asleep: the page runs no more, but its connection stays
+
+    with_http(scenario)
+    server.stop()
+    lines = server.process.stdout.read().split("\n")
+    assert lines[lines.index("input paused: no input") + 1].startswith("around the neck: visible for 1 s"), lines
 
 
 def test_the_measurement_labels_the_log(bridge, tmp_path):

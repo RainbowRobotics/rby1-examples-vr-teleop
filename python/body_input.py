@@ -5,6 +5,7 @@ WebXR axes of a device to robot axes. So the change of axes goes on the left onl
 grip_control.py, a level headset would read as one that looks straight down.
 """
 import math
+from abc import ABC, abstractmethod
 from collections import deque
 from dataclasses import dataclass
 from typing import Optional
@@ -30,15 +31,26 @@ ARM_ROWS = {side: [BODY_JOINTS.index(f"{side}-{joint}") for joint in ("arm-upper
             for side in SIDES}
 
 # Starting values, to be revised after measurements with the headset.
-MAX_BODY_GAP_S = 0.2
+MAX_TRACKING_GAP_S = 0.2
 MAX_GAP_SHIFT_M, MAX_GAP_TURN = 0.05, math.radians(10)
 MAX_CHEST_SPEED, MAX_CHEST_TURN_RATE = 1.5, 4.0  # m/s, rad/s
 MAX_SHOULDER_SPEED = 2.5  # m/s, faster than the chest because a turning body swings them
 MAX_BONE_CHANGE = 0.10
 BONE_WINDOW_S = 0.5
 MIN_BONE_SAMPLES = 5
-BODY_SETTLE_S = 0.25
+TRACKING_SETTLE_S = 0.25
 SHORTEST_FRAME_S = 1 / 90
+# A headset around the neck never gets this much higher than at right A, except in a hand that takes it off.
+MAX_HEADSET_RISE_M = 0.15
+# Something may only begin to follow above this. A bow of 45 deg, the most that --torso_max_pitch allows, lowers the
+# headset by 0.31 m at most, one of 60 deg by 0.21 to 0.46 m. On a table it is about 0.5 m lower, on a chair 0.8 m.
+MAX_HEADSET_DROP_M = 0.35
+# Below this nothing goes on either. The torso of the robot goes down by 0.34 m at most, so a deeper crouch would move
+# nothing.
+LOWEST_HEADSET_M = 0.50
+# Less than what a headset at rest changes by. Behind the low-pass of vr_input.py a pose that is repeated only comes
+# closer and closer to the last one.
+SAME_POSE = 1e-6  # m, and for each number of a quaternion
 
 
 @dataclass(frozen=True)
@@ -121,15 +133,21 @@ def body_pose(body: Optional[dict]) -> Optional[BodyPose]:
     return BodyPose(np.array(positions), np.array(orientations))
 
 
+def unseen_body() -> BodyState:
+    """To be filled in: none of its joints counts yet."""
+    return BodyState(np.zeros((NUM_BODY_JOINTS, 3)), np.tile([0.0, 0.0, 0.0, 1.0], (NUM_BODY_JOINTS, 1)),
+                     np.zeros(NUM_BODY_JOINTS, dtype=bool))
+
+
 def body_state(body: Optional[BodyPose], sides_without_shoulder=()) -> Optional[BodyState]:
     if body is None:
         return None
-    positions, orientations = np.zeros((NUM_BODY_JOINTS, 3)), np.tile([0.0, 0.0, 0.0, 1.0], (NUM_BODY_JOINTS, 1))
-    valid = np.zeros(NUM_BODY_JOINTS, dtype=bool)
-    positions[CORE_INDICES], orientations[CORE_INDICES], valid[CORE_INDICES] = body.positions, body.orientations, True
+    state = unseen_body()
+    state.positions[CORE_INDICES], state.orientations[CORE_INDICES] = body.positions, body.orientations
+    state.valid[CORE_INDICES] = True
     for side in sides_without_shoulder:
-        valid[CORE_JOINTS[f"{side}-arm-upper"]] = False
-    return BodyState(positions, orientations, valid)
+        state.valid[CORE_JOINTS[f"{side}-arm-upper"]] = False
+    return state
 
 
 def body_yaw(body: BodyState) -> float:
@@ -138,49 +156,137 @@ def body_yaw(body: BodyState) -> float:
     return math.atan2(right[0] - left[0], left[1] - right[1])
 
 
+def body_facing(yaw: float) -> BodyState:
+    """A body with nothing but the line of the shoulders, which tells the core where the operator faces."""
+    state = unseen_body()
+    for side, distance in (("left", 0.2), ("right", -0.2)):
+        joint = CORE_JOINTS[f"{side}-arm-upper"]
+        state.positions[joint] = [-distance * math.sin(yaw), distance * math.cos(yaw), 0.0]
+        state.valid[joint] = True
+    return state
+
+
 # Whether the body can be trusted ------------------------------------------------
 
 
-class BodyGuard:
-    """Notices a lost body, also one that comes back at another place or with another size.
+class TrackingGuard(ABC):
+    """Notices a lost pose, also one that comes back at another place.
 
-    A short gap keeps the last body. After a loss the body counts again once it has been steady for a moment.
-    WebXR reports no quality, so only what a real body cannot do gives a loss away.
+    A short gap keeps the last pose. After a loss the pose counts again once it has been steady for a moment.
+    WebXR reports no quality, so only what a real operator cannot do gives a loss away.
+    Template method: update() has the rules, the subclasses say what a jump and a wrong pose are.
     """
 
     def __init__(self):
-        self.body: Optional[BodyPose] = None
+        self.pose = None
         self.usable = False
-        self.last_good = -math.inf  # when the body was last seen before a loss
+        self.last_good = -math.inf  # when the pose was last seen before a loss
         self._seen_at = -math.inf
         self._measured_at = None  # on the headset's clock
         self._steady_since = None
         self._gap = False
+
+    def update(self, pose, measured_at: Optional[float], now: float) -> bool:
+        """True when a usable pose was lost. `measured_at` is the headset's time of the packet, if it has one."""
+        measured_at = now if measured_at is None else measured_at
+        # A browser may go on returning the last pose after the tracking was lost. A real one never repeats exactly.
+        if pose is None or self.pose is not None and self._same(pose, self.pose):
+            self._gap |= pose is None
+            return self._lose() if now - self._seen_at > MAX_TRACKING_GAP_S else False
+        elapsed = math.inf if self._gap or self.pose is None else max(SHORTEST_FRAME_S, measured_at - self._measured_at)
+        jumped = self.pose is not None and self._jumped(pose, elapsed)
+        good_until = self._seen_at
+        self.pose, self._seen_at, self._measured_at, self._gap = pose, now, measured_at, False
+        lost = False
+        if jumped:
+            lost = self._lose(good_until)
+            self.pose = pose
+        if self._looks_wrong(now):
+            lost |= self._lose(good_until)
+            self.pose = pose
+        if self._steady_since is None:
+            self._steady_since = now
+        self.usable = now - self._steady_since >= TRACKING_SETTLE_S
+        return lost
+
+    def start_anew(self) -> None:
+        """Call after a time without update(): what was seen before it says nothing about now."""
+        self._lose()
+
+    def _lose(self, good_until: Optional[float] = None) -> bool:
+        was_usable = self.usable
+        if was_usable:
+            self.last_good = self._seen_at if good_until is None else good_until
+        self.pose, self.usable, self._steady_since, self._gap = None, False, None, False
+        return was_usable
+
+    @abstractmethod
+    def _same(self, pose, last) -> bool:
+        """Whether the headset has only repeated its last pose."""
+
+    @abstractmethod
+    def _jumped(self, pose, elapsed: float) -> bool:
+        """Whether nobody moves like this in `elapsed` seconds, which is infinite after a gap."""
+
+    @abstractmethod
+    def _looks_wrong(self, now: float) -> bool:
+        """Whether self.pose cannot be right, however it got there."""
+
+
+def turn_between(a: np.ndarray, b: np.ndarray) -> float:
+    return 2 * math.acos(min(1.0, abs(float(a @ b))))
+
+
+class HeadsetGuard(TrackingGuard):
+    """For a headset that hangs from the neck, where it may slip, fall or be taken off."""
+
+    def __init__(self):
+        super().__init__()
+        self._height_at_a: Optional[float] = None
+        # Since right A. Taken off over the head, it may be anywhere by now, also at the same height as before.
+        self.lifted = False
+
+    def remember_height(self) -> None:
+        """Call at right A, while the operator stands upright."""
+        self._height_at_a, self.lifted = self.pose.position[2], False
+
+    def forget_height(self) -> None:
+        self._height_at_a, self.lifted = None, False
+
+    def is_too_low(self) -> bool:
+        """Whether it lies somewhere, or the operator is bent too far to begin."""
+        return None not in (self._height_at_a, self.pose) and self._rise() < -MAX_HEADSET_DROP_M
+
+    def _rise(self) -> float:
+        return self.pose.position[2] - self._height_at_a
+
+    def _same(self, pose: HeadState, last: HeadState) -> bool:
+        return (np.abs(pose.position - last.position).max() < SAME_POSE
+                and np.abs(pose.orientation - last.orientation).max() < SAME_POSE)
+
+    def _jumped(self, pose: HeadState, elapsed: float) -> bool:
+        return (np.linalg.norm(pose.position - self.pose.position) > min(MAX_GAP_SHIFT_M, MAX_CHEST_SPEED * elapsed)
+                or turn_between(pose.orientation, self.pose.orientation)
+                > min(MAX_GAP_TURN, MAX_CHEST_TURN_RATE * elapsed))
+
+    def _looks_wrong(self, now: float) -> bool:
+        if self._height_at_a is None:
+            return False
+        self.lifted |= self._rise() > MAX_HEADSET_RISE_M
+        return not -LOWEST_HEADSET_M <= self._rise() <= MAX_HEADSET_RISE_M
+
+
+class BodyGuard(TrackingGuard):
+    """For the tracked body, which may also come back with another size."""
+
+    def __init__(self):
+        super().__init__()
         self._bones = deque()
         self._reference_bones = None
 
-    def update(self, body: Optional[BodyPose], measured_at: Optional[float], now: float) -> bool:
-        """True when a usable body was lost. `measured_at` is the headset's time of the packet, if it has one."""
-        measured_at = now if measured_at is None else measured_at
-        # A browser may go on returning the last pose after the tracking was lost. A real one never repeats exactly.
-        if body is None or self._repeats(body):
-            self._gap |= body is None
-            return self._lose() if now - self._seen_at > MAX_BODY_GAP_S else False
-        moved_too_far = self.body is not None and self._moved_too_far(body, measured_at)
-        good_until = self._seen_at
-        self.body, self._seen_at, self._measured_at, self._gap = body, now, measured_at, False
-        lost = False
-        if moved_too_far:
-            lost = self._lose(good_until)
-            self.body = body
-        self._measure_bones(now)
-        if self._bones_changed():
-            lost |= self._lose(good_until)
-            self.body = body
-        if self._steady_since is None:
-            self._steady_since = now
-        self.usable = now - self._steady_since >= BODY_SETTLE_S
-        return lost
+    @property
+    def body(self) -> Optional[BodyPose]:
+        return self.pose
 
     def remember_size(self) -> None:
         """Call when the robot begins to follow: from now on a change of the bones is a loss."""
@@ -190,27 +296,21 @@ class BodyGuard:
     def forget_size(self) -> None:
         self._reference_bones = None
 
-    def _repeats(self, body: BodyPose) -> bool:
-        return (self.body is not None and np.array_equal(body.positions, self.body.positions)
-                and np.array_equal(body.orientations, self.body.orientations))
+    def _same(self, body: BodyPose, last: BodyPose) -> bool:
+        return np.array_equal(body.positions, last.positions) and np.array_equal(body.orientations, last.orientations)
 
-    def _moved_too_far(self, body: BodyPose, measured_at: float) -> bool:
-        elapsed = math.inf if self._gap else max(SHORTEST_FRAME_S, measured_at - self._measured_at)
+    def _jumped(self, body: BodyPose, elapsed: float) -> bool:
         shift = np.linalg.norm(body.positions - self.body.positions, axis=1)
-        cosine = abs(float(body.orientations[CHEST] @ self.body.orientations[CHEST]))
         shoulders = [ARM_ROWS[side][0] for side in SIDES]
         return (shift[CHEST] > min(MAX_GAP_SHIFT_M, MAX_CHEST_SPEED * elapsed)
                 or shift[shoulders].max() > min(MAX_GAP_SHIFT_M, MAX_SHOULDER_SPEED * elapsed)
-                or 2 * math.acos(min(1.0, cosine)) > min(MAX_GAP_TURN, MAX_CHEST_TURN_RATE * elapsed))
+                or turn_between(body.orientations[CHEST], self.body.orientations[CHEST])
+                > min(MAX_GAP_TURN, MAX_CHEST_TURN_RATE * elapsed))
 
     def _lose(self, good_until: Optional[float] = None) -> bool:
-        was_usable = self.usable
-        if was_usable:
-            self.last_good = self._seen_at if good_until is None else good_until
-        self.body, self.usable, self._steady_since, self._gap = None, False, None, False
         self._bones.clear()
         self._reference_bones = None
-        return was_usable
+        return super()._lose(good_until)
 
     def _measure_bones(self, now: float) -> None:
         lengths = [np.linalg.norm(np.diff(self.body.arm(side), axis=0), axis=1) for side in SIDES]
@@ -224,7 +324,8 @@ class BodyGuard:
             return None
         return np.median([lengths for _, lengths in self._bones], axis=0)
 
-    def _bones_changed(self) -> bool:
+    def _looks_wrong(self, now: float) -> bool:
+        self._measure_bones(now)
         lengths = self._median_bones()
         if lengths is None or self._reference_bones is None:
             return False

@@ -66,8 +66,8 @@ class ControlMode(ABC):
 
         The control loop stands still meanwhile, so a mode that needs time or fresh input must wait with
         next_operator(), never with a sleep: it cancels an earlier command stream, waits for the next tick, passes
-        its input to observe() and returns it. It raises StartCancelled after a stop or a lost headset link; let
-        that pass, main.run() handles it and calls stopped().
+        its input to observe() and returns it. It raises StartCancelled after a stop, a lost headset link or a change
+        of how the headset is worn; let that pass, main.run() handles it and calls stopped().
         """
         return move_to_ready_pose()
 

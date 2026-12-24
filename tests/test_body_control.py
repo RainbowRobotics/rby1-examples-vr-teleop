@@ -10,6 +10,7 @@ from scipy.spatial.transform import Rotation
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
+from trunk import BodyTrunk
 
 ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
 
@@ -75,7 +76,7 @@ def test_a_later_squeeze_takes_the_arm_to_the_hand_in_a_ramp(run):
 
 
 @pytest.mark.parametrize("fault, note", [
-    ({"hands": HAND_REST}, body_control.NO_ARM_LENGTH), ({"body_tracked": False}, body_control.NO_BODY)])
+    ({"hands": HAND_REST}, body_control.NO_ARM_LENGTH), ({"body_tracked": False}, BodyTrunk.not_seen)])
 def test_a_start_that_cannot_work_moves_nothing_and_says_why(run, fault, note):
     def script(s):
         s.set(**{name: value for name, value in fault.items() if name != "hands"})
@@ -232,7 +233,7 @@ def test_a_body_that_is_lost_during_the_ready_pose_ends_the_start(run):
         s.mark("end")
 
     s = run(script)
-    assert ready_motions(s) == 1 and not s.sent and s.note_at("end") == body_control.NO_BODY
+    assert ready_motions(s) == 1 and not s.sent and s.note_at("end") == BodyTrunk.not_seen
 
 
 def test_grips_held_through_the_start_do_not_count(run):
@@ -342,7 +343,7 @@ def test_after_a_loss_nothing_moves_without_a_new_squeeze(run, fault):
     held_head = tuple(s.between("over")[0].targets.head)
     assert {tuple(sent.targets.head) for sent in s.between("over", "open")} == {held_head}
     # After a lost link vr_input.py reports held grips as open.
-    assert s.note_at("open") in (body_control.BODY_LOST, body_control.SQUEEZE_AGAIN) or fault is cut_link
+    assert s.note_at("open") in (BodyTrunk.lost, body_control.SQUEEZE_AGAIN) or fault is cut_link
     assert s.followed("open") == ALL and s.moved("right", "open")[0] > 0.05
 
 

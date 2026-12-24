@@ -25,13 +25,20 @@ from aiohttp import WSMsgType, web
 from body_check import BodyCheck
 from webxr_certificate import ensure_certificate, ensure_pin, new_pin
 from webxr_check import HeadsetCheck
-from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter
+from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter, parse_wear
 
 PAGE = Path(__file__).with_name("webxr_page") / "index.html"
 HANDSHAKE_PORT = 6000
 TICK_PERIOD_S = 0.05
 ROBOT_LOST_AFTER_S = 1.5
 LOGIN_TIMEOUT_S = 10.0
+REPORT_PERIOD_S = 1.0
+ROBOT_STATES = {"starting": "robot is starting", "ready_pose": "moving to the ready pose",
+                "press_a": "ready, right A starts"}
+# What the page signals and the robot's state does not say.
+SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
+           "powerOff": "the motor power is being cut",
+           "powerOffIgnored": "the motor power is not cut. Release X, then hold it again"}
 MALFORMED_FRAME = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
                    RecursionError)
 PAGE_HEADERS = {
@@ -111,6 +118,32 @@ class RobotLink(asyncio.DatagramProtocol):
         return self._status
 
 
+class RobotReport:
+    """The robot's state and notes in the terminal: a headset around the neck shows its panel to nobody."""
+
+    def __init__(self):
+        self._line, self._printed_at = None, float("-inf")
+
+    def update(self, status, now):
+        line = self.describe(status)
+        # A note may come and go with every movement.
+        if line != self._line and now - self._printed_at >= REPORT_PERIOD_S:
+            self._line, self._printed_at = line, now
+            logging.info(f"Robot: {line}")
+
+    @staticmethod
+    def signal(event):
+        if event in SIGNALS:
+            logging.info(f"Robot: {SIGNALS[event]}")
+
+    @staticmethod
+    def describe(status):
+        if not isinstance(status, dict):
+            return "its program is not running"
+        state = ROBOT_STATES.get(status.get("state"), "teleoperation")
+        return f"{state}. {status['note']}" if status.get("note") else state
+
+
 class Operator:
     """One authenticated connection of the page."""
 
@@ -118,14 +151,16 @@ class Operator:
         self.socket, self.token = socket, token
         self.clock = FrameClock()
         self.heard = None  # time of the last frame, on the page's clock
+        self.wear = "head"
 
 
 class Bridge:
     def __init__(self, robot, logins, check=None, frame_log=None, page_options=None):
         self.robot, self.logins = robot, logins
-        self.page_options = page_options or {}  # sent with the welcome: "body" and "session"
+        self.page_options = page_options or {}  # sent with the welcome: "body", "neck", "check" and "session"
         self.check, self.frame_log = check, frame_log
         self.converter = PacketConverter()
+        self.robot_report = RobotReport()
         self.operator = None
         self._fresh_at = None
 
@@ -181,8 +216,12 @@ class Bridge:
             if message["type"] == "paused":
                 self._pause(str(message.get("reason"))[:40])
                 return
+            if message["type"] == "signal":
+                if not self.check:
+                    self.robot_report.signal(message["event"])
+                return
             age = operator.clock.age(message, now)
-            fresh = age <= MAX_FRAME_AGE_S
+            fresh = age <= MAX_FRAME_AGE_S and self._offers(parse_wear(message))
             packet = self.converter.convert(message, now) if fresh else self.converter.pause(message)
         except MALFORMED_FRAME as error:
             logging.debug(f"Ignoring a malformed frame: {error!r}")
@@ -191,10 +230,19 @@ class Bridge:
             self._fresh_at = now
         self.robot.send(packet)
         operator.heard = message["time"]
+        if parse_wear(message) != operator.wear:
+            operator.wear = parse_wear(message)
+            logging.info(f"The headset is now {'around the neck' if operator.wear == 'neck' else 'on the face'}")
+            if not self._offers(operator.wear):
+                logging.warning("This needs --body_tracking. The input is ignored, except right B.")
         if self.check:
             self.check.add(message, now, age)
         label = self.check.label if self.check else None
         self._log({"received": now, "age": age, **message, **({"check": label} if label else {})})
+
+    def _offers(self, wear):
+        """A page that outlived a restart of this program may still go on with what the last one offered."""
+        return wear == "head" or bool(self.page_options.get("neck"))
 
     def _log(self, record):
         if self.frame_log and record:
@@ -219,6 +267,8 @@ class Bridge:
             if operator is None or operator.socket.closed:
                 continue
             status = {"state": "check", "message": self.check.message} if self.check else self.robot.status
+            if operator.wear == "neck" and not self.check:
+                self.robot_report.update(status, now)
             try:
                 # A stalled connection must not stall this loop.
                 await asyncio.wait_for(operator.socket.send_json(
@@ -317,6 +367,18 @@ def local_addresses():
     return addresses
 
 
+def page_options(args):
+    """What the page has to ask the operator or the headset for."""
+    options = {"body": True} if args.body else {}
+    if args.body != args.check:  # the measurement of --check --body needs the headset on the face
+        options["neck"] = True
+        if args.check:  # the page tells how to drive the robot otherwise
+            options["check"] = True
+    if args.session:
+        options["session"] = args.session
+    return options
+
+
 def print_instructions(addresses, port, pin):
     print("\n  Open one of these addresses in the headset's browser:")
     for address in addresses or ["<IP address of this PC>"]:
@@ -344,8 +406,7 @@ async def serve(args):
     check = None
     if args.check:
         check = BodyCheck(args.high_fidelity_flag, args.log) if args.body else HeadsetCheck()
-    page_options = {**({"body": True} if args.body else {}), **({"session": args.session} if args.session else {})}
-    bridge = Bridge(robot, Logins(pin), check, frame_log, page_options)
+    bridge = Bridge(robot, Logins(pin), check, frame_log, page_options(args))
 
     async def page(_):
         return web.FileResponse(PAGE, headers=PAGE_HEADERS)
