@@ -139,10 +139,12 @@ venv/bin/python python/main.py --webxr --rby1_model m --body_tracking
 What is different:
 
 - **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
-- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on, the robot's hands come closer to its chest. Nothing stops them there: take care not to lean over your hands.
+- **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest. The arms stop about 5 cm away from the torso. This comes from a simplified model of the robot without the things in its hands, so take care not to lean or turn over your hands.
+- **The two arms are not kept apart from each other.** With Model M the arms can touch when its hands are less than about 0.3 m apart.
+- **Face the way the robot's chest does when you squeeze.** If your shoulders are turned by more than 30° against it, nothing follows, and the panel says which way to turn. After walking to another place, press right A again.
 - **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
 - **After your body was lost** ("Body lost"), the torso stops at once and the arms within a second. Release the grips and squeeze again.
-- The torso moves at up to 0.3 m/s and 45°/s, forward to 0.30 m (Model A 0.15 m), less while the base drives. It may not take every posture inside this range: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
+- The torso moves at up to 0.3 m/s and 45°/s, forward to 0.30 m (Model A 0.15 m), less while the base drives. Within this range it still cannot take every posture: "The torso cannot reach this posture" means that it keeps the lean and stays higher than you.
 
 ### First run
 
@@ -150,7 +152,7 @@ One step after the other, with free hands and nothing in the grippers. Right A a
 
 | Step | Add to the command | Try |
 | --- | --- | --- |
-| 1 | `--dry_run` | everything. The terminal prints the targets once per second; the robot stays where it is, so they begin there and not at the ready pose. With hanging arms it says "ARM CLOSE TO THE BODY", and the torso's target does not move |
+| 1 | `--dry_run` | everything. The terminal prints the targets once per second; the robot stays where it is, so they begin there and not at the ready pose. With hanging arms it says "CLOSE: ..." with the names of the links, and the targets may not move |
 | 2 | `--disable right_arm,left_arm,elbow,head,base` | left Y: the torso. Right B, and covering the headset's view of your body |
 | 3 | `--disable torso,elbow,head,base` | one arm, then both. Squeeze again with the hand at another place |
 | 4 | `--disable elbow,head,base` | both grips, then left Y |
@@ -169,7 +171,11 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 | "The headset does not see your body" | face forward, step away from walls and desks, press right A again |
 | "Body lost", "Not following" | release the grips, then squeeze again |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
-| "An arm is close to the robot's body" | move your hands away from your chest |
+| "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
+| "No new data from the robot" | check the network to the robot; then release the grips and squeeze again |
+| "An arm is close to the robot's body" | move your hands away from your chest, or turn back |
+| "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
+| "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
 | "The robot stopped following: ..." | press right A to start again from the ready pose |
 
@@ -191,8 +197,9 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | --- | --- | --- |
 | Right B | control stream ends | stops |
 | Headset off or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
-| Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works |
+| Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too |
 | With `--body_tracking`: body not tracked for 0.2 s, or it jumps | torso stops, arms stop within 1 s; both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms stop |
+| With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
 | `main.py` ends or hangs | command expires | command expires after 0.5 s |
 | Left X held for 1 s | **48 V motor power is cut** | **cut** |
 
