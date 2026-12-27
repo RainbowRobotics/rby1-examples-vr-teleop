@@ -47,8 +47,9 @@ class ControlMode(ABC):
     state_rate_hz: float = 10.0
     # A late tick is followed by a whole free period, or with True by shorter ones that keep the average rate.
     keeps_pace: bool = False
-    # True: control_lost() may ask for a new command stream, and right A resets a minor fault. False: the first stops
-    # teleoperation, and the other one ends the program.
+    # True: control_lost() may ask for a new command stream, right A resets a minor fault, and the stream with the
+    # robot's state is opened again. False: the first stops teleoperation, the second ends the program, and the state
+    # stays as it is.
     recovers: bool = False
 
     # Shown to the operator while it is set, for example why start() refused.

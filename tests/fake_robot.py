@@ -208,7 +208,7 @@ class FakeRobot:
         self.leaves_fault = True
         self.powered = self.servos_on = False
         self.stream = None
-        self.closed = False
+        self.closed = self.state_stopped = False
         self.power_off_error = False
         self.sent, self.log = [], []
 
@@ -265,12 +265,15 @@ class FakeRobot:
         count = len(self.model().robot_joint_names)
 
         def publish():
-            while not self.closed:  # it would write into the state of the next session
+            while not (self.closed or self.state_stopped):  # it would write into the state of the next session
                 callback(types.SimpleNamespace(position=np.zeros(count), center_of_mass=np.zeros(3),
                                                odometry=self.odometry))
                 time.sleep(0.02)
 
         threading.Thread(target=publish, daemon=True).start()
+
+    def stop_state_update(self):
+        self.state_stopped = True
 
     def wait_for_control_ready(self, timeout_ms):
         return True

@@ -179,6 +179,8 @@ class FollowingRobot(TracedRobot):
                       LEFT_ARM: translation(0.3, 0.3, 0.7)}
         self.history = [dict(READY_POSES)]
         self.version, self.following, self.publishes = version, None, True
+        self.state_rate = self.state_callback = None
+        self.state_ended = False
         self.on_command = lambda targets: None
         self.ended = set()  # parts ("torso", "right_arm", "left_arm") that ignore the rest of this stream
         self.busy_until = 0.0
@@ -203,18 +205,31 @@ class FollowingRobot(TracedRobot):
         if event == "stream.cancel":
             self.following, self.busy_until = None, self.clock.now + self.restart_s
 
+    def end_state_stream(self):
+        """As the robot does it: without a word, and the SDK keeps the dead stream until it is told to stop it."""
+        self.state_ended = True
+
+    def stop_state_update(self):
+        self.state_callback = None
+
     def start_state_update(self, callback, rate):
-        self.state_rate = rate
+        if self.state_callback is not None:
+            return
+        first_time, self.state_rate = self.state_rate is None, rate
+        self.state_callback, self.state_ended = callback, False
+        if first_time:
+            self.clock.every(1 / rate, 0.007, self._move_and_publish)
+        else:
+            self.note("state.again")
 
-        def publish(_):
-            if self.following is not None and not self.fault:
-                self._follow(self.following, 1 / rate)
-                self._drive(self.following, 1 / rate)
-            q = self._measure()
-            if self.publishes:
-                callback(types.SimpleNamespace(position=q, center_of_mass=np.zeros(3), odometry=self.odometry.copy()))
-
-        self.clock.every(1 / rate, 0.007, publish)
+    def _move_and_publish(self, _):
+        if self.following is not None and not self.fault:
+            self._follow(self.following, 1 / self.state_rate)
+            self._drive(self.following, 1 / self.state_rate)
+        q = self._measure()
+        if self.publishes and self.state_callback is not None and not self.state_ended:
+            self.state_callback(types.SimpleNamespace(position=q, center_of_mass=np.zeros(3),
+                                                      odometry=self.odometry.copy()))
 
     def create_command_stream(self):
         assert self.wait_for_control_ready(0), "the robot refuses a second stream"

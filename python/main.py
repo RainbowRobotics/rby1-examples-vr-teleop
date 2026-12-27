@@ -24,6 +24,7 @@ import pickle
 
 # A new command stream is there within 0.12 s of the end of the old one.
 STREAM_TIMEOUT_S = 2.0
+STATE_TIMEOUT_S = 1.0  # the state comes 100 times per second
 # When the SDK (0.10.2) has waited this long for the answer to a command, it hangs for good. So this has to be longer
 # than any wait: the operating system gives up a dead connection after about 15 minutes, which ends the wait too.
 ANSWER_TIMEOUT_MS = 3_600_000
@@ -34,6 +35,7 @@ logging.basicConfig(
 )
 
 class SystemContext:
+    robot: Union[rby.Robot_A, rby.Robot_M, DryRunRobot, None] = None
     robot_model: Union[rby.Model_A, rby.Model_M] = None
     vr_state: VRControlState = VRControlState()
     robot_state: Union[RobotState, None] = None
@@ -55,6 +57,23 @@ def robot_state_callback(robot_state: rby.RobotState_A):
 
 def measured_state() -> RobotState:
     return SystemContext.robot_state
+
+
+class StateStreamKeeper:
+    """Opens the stream with the robot's state again. The SDK does not tell when it has ended, so its silence has to."""
+
+    def __init__(self, robot, rate_hz: float):
+        self._robot, self._rate_hz = robot, rate_hz
+        self._opened_at = time.monotonic()
+
+    def check(self) -> None:
+        now, state = time.monotonic(), measured_state()
+        if now - max(self._opened_at, state.received_at if state else self._opened_at) < STATE_TIMEOUT_S:
+            return
+        logging.warning("No data from the robot. Opening the stream with its state again.")
+        self._robot.stop_state_update()  # the SDK ignores a second start
+        self._robot.start_state_update(robot_state_callback, self._rate_hz)
+        self._opened_at = now
 
 
 def used_servos(no_head: bool) -> str:
@@ -110,7 +129,7 @@ def connect_rby1(address: str, model: str = "a", no_head: bool = False, dry_run:
         exit(1)
     logging.info(f"Control Manager successfully enabled. (Unlimited Mode: {'disabled' if standard_mode else 'enabled'})")
 
-    SystemContext.robot_model = robot.model()
+    SystemContext.robot, SystemContext.robot_model = robot, robot.model()
     robot.start_state_update(robot_state_callback, state_rate_hz)
 
     return robot
@@ -292,6 +311,9 @@ def main(args: argparse.Namespace):
         run(args, vr_input, bridge)
     finally:
         vr_input.close()
+        if SystemContext.robot is not None:
+            # A thread of the SDK that calls Python while the interpreter ends would abort the program.
+            SystemContext.robot.stop_state_update()
         if bridge is not None:
             bridge.stdin.close()
             bridge.wait()
@@ -340,6 +362,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     mode_class = select_control_mode(args)
     robot = connect_rby1(args.rby1, args.rby1_model, args.no_head, args.dry_run, args.standard_mode,
                          mode_class.state_rate_hz, mode_class.check_robot)
+    state_stream = StateStreamKeeper(robot, mode_class.state_rate_hz)
 
     def power_off():
         logging.warning("Left X button pressed. Shutting down power.")
@@ -435,6 +458,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             cancel_stream()
             sys.exit("The WebXR bridge stopped. See its message above.")
 
+        if mode.recovers:
+            state_stream.check()
         operator = vr_input.read()
         SystemContext.vr_state.controller_state = operator.state
         mode.observe(operator)

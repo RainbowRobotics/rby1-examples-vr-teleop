@@ -297,3 +297,10 @@ def test_an_untracked_controller_needs_a_new_squeeze(session):
     s.headset.move(hand(pose(0, 0, 0.1), grip=1.0), hand())
     s.wait(0.3)
     np.testing.assert_allclose(s.moved(RIGHT_ARM, before), 0, atol=1e-9)
+
+
+def test_the_state_stream_is_closed_when_the_program_ends(session):
+    """Otherwise its thread calls Python while the interpreter ends: 'FATAL: exception not rethrown', exit code -6."""
+    s = session()
+    s.close()
+    assert not s.thread.is_alive() and s.robot.state_stopped

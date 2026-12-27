@@ -1324,6 +1324,69 @@ def test_a_robot_that_does_not_become_ready_is_not_an_arm_in_the_way(run):
     assert s.note_at("end") == CONTROL_TAKEN and not s.robot.events("ready.start") and not s.sent
 
 
+# The stream with the state of the robot ------------------------------------------------------
+
+
+@pytest.mark.parametrize("moment", [in_idle, in_teleoperation])
+def test_the_stream_with_the_state_is_opened_again_when_it_has_ended(run, moment):
+    def script(s):
+        yield from moment(s)
+        s.mark("ended")
+        s.robot.end_state_stream()
+        yield 0.9
+        s.mark("missing")
+        yield 0.5
+        s.mark("back")
+        s.set(**NO_GRIPS)
+        yield 0.1
+        if moment is in_idle:
+            yield from s.start()
+        s.mark("squeeze")
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert [t - s.marks["ended"] for t in s.robot.events("state.again")] == [pytest.approx(1.0, abs=0.05)]
+    assert s.note_at("missing") == (body_control.NO_STATE if moment is in_idle else body_control.STATE_IS_OLD)
+    assert s.note_at("back") == (body_control.STRETCH_ARMS if moment is in_idle else body_control.SQUEEZE_AGAIN)
+    assert not s.followed("missing", "squeeze") and s.followed("squeeze") == ALL
+
+
+def test_right_a_moves_nothing_while_the_robot_does_not_tell_its_state(run):
+    """Nobody could tell where it is, or whether it has arrived."""
+    def script(s):
+        yield 0.5
+        s.robot.publishes = False
+        yield 0.3
+        yield from s.start()
+        s.mark("refused")
+        yield 2.0
+        s.robot.publishes = True
+        yield 0.3
+        s.mark("back")
+        yield from s.start()
+
+    s = run(script)
+    assert s.note_at("refused") == body_control.NO_STATE and s.note_at("back") == body_control.STRETCH_ARMS
+    assert len(s.robot.events("state.again")) == pytest.approx(3, abs=1), "once per second"
+    assert min(s.robot.events("ready.start")) > s.marks["back"] and s.sent
+
+
+@pytest.mark.parametrize("moment", [while_the_arms_are_measured, in_the_ready_pose])
+def test_a_start_without_the_state_of_the_robot_says_so(run, moment):
+    """And not that an arm stays away from the ready pose."""
+    def script(s):
+        yield from moment(s)
+        s.robot.publishes = False
+        yield 3.0
+        s.robot.publishes = True
+        yield 0.2
+        s.mark("end")
+
+    s = run(script)
+    assert s.note_at("end") == body_control.NO_STATE and not s.sent
+    assert ready_motions(s) == (moment is in_the_ready_pose)
+
+
 # What the robot says about its arms ------------------------------------------------------------
 
 

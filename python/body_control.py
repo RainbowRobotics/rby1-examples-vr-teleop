@@ -62,7 +62,8 @@ ARMS_NOT_READY = ("An arm stays away from the ready pose. Look at the robot. To 
                   "stretch both arms straight forward and press A again")
 SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
-STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again"
+STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again. If this stays, start the program again"
+NO_STATE = "No new data from the robot. Wait a moment, then press A. If this stays, start the program again"
 TURN_LEFT = "Turn left until you face the way the robot's chest does, then squeeze again"
 TURN_RIGHT = "Turn right until you face the way the robot's chest does, then squeeze again"
 ARM_IS_CLOSE = "An arm is close to the robot's body and comes no closer"
@@ -110,6 +111,10 @@ def core_settings(args: argparse.Namespace, wear: str = "head") -> XrTeleopSetti
         resync_position_threshold_m=math.inf, resync_rotation_threshold_deg=math.inf,
         base_max_linear=speed, base_max_angular=speed * BASE_TURN_PER_SPEED,
         body_drive_max_linear=speed, body_drive_max_angular=speed * BASE_TURN_PER_SPEED)
+
+
+def is_old(state: RobotState) -> bool:
+    return time.monotonic() - state.received_at > MAX_STATE_AGE_S
 
 
 def can_drive_with_body(args: argparse.Namespace) -> bool:
@@ -303,13 +308,16 @@ class BodyControl(ControlMode):
     # Start and stop ---------------------------------------------------------------
 
     def idle(self, operator: OperatorInput, state: RobotState) -> None:
-        self.note = self._recovery.reason or STRETCH_ARMS
+        self.note = NO_STATE if is_old(state) else self._recovery.reason or STRETCH_ARMS
 
     def start(self, operator, read_state, next_operator, move_to_ready_pose) -> bool:
         """The core starts twice: where the operator's arms can be measured, and again from the ready pose.
 
         A single start would let the first squeeze pull the arms back to where they were before the motion.
         """
+        if is_old(read_state()):
+            self.note = NO_STATE
+            return False
         self._recovery.begin()
         self.trunk = self.trunks[operator.wear]
         self.trunk.forget()
@@ -355,6 +363,8 @@ class BodyControl(ControlMode):
         """
         told, self._told_arms_not_ready = self._told_arms_not_ready, False
         for _ in range(READY_ATTEMPTS):
+            if is_old(read_state()):
+                return NO_STATE
             if not move_to_ready_pose():
                 self.core.reset(self._measured(read_state()))
                 raise StartCancelled
@@ -363,6 +373,8 @@ class BodyControl(ControlMode):
             moved_at = time.monotonic()
             while read_state().received_at <= moved_at and time.monotonic() < moved_at + MAX_STATE_AGE_S:
                 next_operator()  # a state from the motion says nothing about its end
+            if read_state().received_at <= moved_at:
+                return NO_STATE
             before, until = self._measured(read_state()), time.monotonic() + ARRIVAL_CHECK_S
             while time.monotonic() < until:
                 next_operator()
@@ -392,7 +404,7 @@ class BodyControl(ControlMode):
         self.trunk.robot_has_moved()
         while self.trunk.not_ready() or read_state().received_at <= moved_at:
             if time.monotonic() > moved_at + TAKE_OVER_TIMEOUT_S:
-                return self.trunk.not_ready() or NO_START
+                return self.trunk.not_ready() or NO_STATE
             next_operator()
         self.core.reset(self._measured(read_state()))
         self._step_core(self._frame(next_operator()), read_state())  # the core only sees A after a tick without it
@@ -464,7 +476,7 @@ class BodyControl(ControlMode):
         if self._new_stream or not self._sent:
             self._new_stream = False
             self._begin_stream()
-        self._state_is_old = now - state.received_at > MAX_STATE_AGE_S
+        self._state_is_old = is_old(state)
         if self._state_is_old:
             self._state_lost()
         self._recovery.wear_changed |= operator.wear != self.trunk.wear
