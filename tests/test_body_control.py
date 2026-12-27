@@ -387,8 +387,7 @@ def test_after_a_loss_nothing_moves_without_a_new_squeeze(run, fault):
         assert s.moved(part, "fault", "over")[0] < 0.07  # an arm may go on for a second with the last shoulder
     held_head = tuple(s.between("over")[0].targets.head)
     assert {tuple(sent.targets.head) for sent in s.between("over", "open")} == {held_head}
-    # After a lost link vr_input.py reports held grips as open.
-    assert s.note_at("open") in (BodyTrunk.lost, body_control.SQUEEZE_AGAIN) or fault is cut_link
+    assert s.note_at("open") in (BodyTrunk.lost, body_control.SQUEEZE_AGAIN)
     assert s.followed("open") == ALL and s.moved("right", "open")[0] > 0.05
 
 
@@ -545,6 +544,25 @@ def test_the_way_to_turn_is_seen_from_the_operator(run):
         s.mark("end")
 
     assert run(script).note_at("end") == body_control.TURN_LEFT
+
+
+def test_the_note_about_the_way_to_turn_does_not_flicker(run):
+    def script(s):
+        yield from s.start()
+        yield from s.move(1.0, body_deg=33.0)
+        yield from s.hold(0.3, right_squeeze=1.0)
+        s.mark("turned")
+        for _ in range(4):
+            yield from s.move(0.3, body_deg=28.0)
+            yield from s.move(0.3, body_deg=33.0)
+        s.mark("still")
+        yield from s.move(0.5, body_deg=20.0)
+        yield 0.2
+        s.mark("end")
+
+    s = run(script)
+    assert s.note_at("turned") == body_control.TURN_RIGHT and s.note_at("end") == body_control.SQUEEZE_AGAIN
+    assert not [status for t, status in s.statuses if s.marks["turned"] < t <= s.marks["still"]]
 
 
 @pytest.mark.parametrize("stopped_in, press_after_s", [

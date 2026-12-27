@@ -195,7 +195,7 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 | "VR was started again or its view was reset" | hang the headset around your neck, stretch both arms forward, press right A |
 | "The way to wear the headset has changed" | stretch both arms forward, press right A |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
-| "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
+| "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again. It comes when the robot's torso was left turned: face forward again before you open the grips |
 | "No new data from the robot" | the program asks for the data again every second. Check the network to the robot. When the message is gone, squeeze again, or press right A if nothing had started. If it stays, start the program again |
 | "An arm is close to the robot's body and can touch it" | move that hand away from your chest or hip, or turn back. The program can hold the arm there for up to a second |
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |

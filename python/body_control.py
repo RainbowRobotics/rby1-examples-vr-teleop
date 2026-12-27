@@ -49,6 +49,7 @@ MAX_COMMAND_STEP_S = 0.1  # a late command must not make up for the time it miss
 # The core turns the operator's motion the way it was at right A. From a body that has turned since, a bow would tilt
 # the robot sideways and a hand in front would go to its side. Reaching out with one arm turns the shoulders too.
 MAX_HEADING_AT_SQUEEZE = math.radians(30)
+HEADING_NOTE_STAYS = math.radians(5)  # below that, or an operator at the limit could not read the note
 MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
 WARNING_PERIOD_S = 1.0
@@ -624,15 +625,17 @@ class BodyControl(ControlMode):
             return STATE_IS_OLD
         if self._recovery.wear_changed:
             return WEAR_CHANGED
-        held = {side for side in self.arms if self._button(operator, side, "grip") > GRIP_PRESSED}
+        waiting = operator.waiting_grips & set(self.arms)
+        held = waiting | {side for side in self.arms if self._button(operator, side, "grip") > GRIP_PRESSED}
         y_pressed = self._y_pressed(operator)
-        locked = held & self._locked or "torso" in self._locked and y_pressed
+        locked = waiting or held & self._locked or "torso" in self._locked and y_pressed
         if (self._arm_deadline or locked) and self.trunk.misplaced():
             return self.trunk.misplaced()
         if self._arm_deadline or not self.guard.usable and (held or y_pressed):
             return self.trunk.lost
         if locked:
-            if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE:
+            told_to_turn = self.note in (TURN_LEFT, TURN_RIGHT)
+            if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE - told_to_turn * HEADING_NOTE_STAYS:
                 return TURN_RIGHT if self._heading() > 0 else TURN_LEFT
             return SQUEEZE_AGAIN
         now = time.monotonic()

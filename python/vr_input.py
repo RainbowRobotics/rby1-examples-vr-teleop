@@ -63,6 +63,8 @@ class OperatorInput:
     # {joint: {"position", "rotation"}} in the axes of `state`, not filtered; None without a complete
     # body. Not a part of `state`, which main.py publishes.
     body: Optional[dict] = None
+    # Hands whose grip is held but does not count before it has been open.
+    waiting_grips: frozenset = frozenset()
     # Hands whose pose in `state` is measured. The others keep their last known pose there.
     tracked: frozenset = frozenset()
     # The headset's time of the newest packet in seconds: only differences mean something.
@@ -121,6 +123,7 @@ class VRInput:
         self._state = {"hands": {}}
         self._body = None
         self._tracked = frozenset()
+        self._waiting_grips = frozenset()
         self._measured_at = None
         self._wear = "head"
         self._wear_changed = False
@@ -166,6 +169,7 @@ class VRInput:
                 and now - self._start_pressed_at <= BUTTON_EXPIRES_AFTER_S,
                 stop_pressed=self._unread_stops > 0,
                 body=self._body,
+                waiting_grips=self._waiting_grips,
                 tracked=self._tracked,
                 measured_at=self._measured_at,
                 wear=self._wear,
@@ -384,7 +388,7 @@ class VRInput:
     def _interrupt(self):
         self._state = {"hands": {}}
         self._body = None
-        self._tracked = frozenset()
+        self._tracked = self._waiting_grips = frozenset()
         self._arm_release_gate()
         self._start_pressed_at = None
         self._release("right", "left", "head")
@@ -429,7 +433,7 @@ class VRInput:
         return power_off
 
     def _update_state(self, hands, head, timestamp):
-        state = {"hands": {}}
+        state, waiting_grips = {"hands": {}}, set()
         torso_button = "left" in hands and hands["left"][1]["secondaryButton"]
         torso_button = not self._is_blocked("left", "secondary", torso_button) and torso_button
         if not torso_button:
@@ -447,6 +451,8 @@ class VRInput:
                 continue
             grip, stick = buttons["grip"], buttons["thumbstickAxis"]
             if self._is_blocked(side, "grip", grip > GRIP_PRESSED) or not tracked:
+                if grip > GRIP_PRESSED:
+                    waiting_grips.add(side)
                 grip = 0.0
             if self._is_blocked(side, "stick", max(map(abs, stick)) > STICK_RELEASED):
                 stick = [0.0, 0.0]
@@ -475,7 +481,7 @@ class VRInput:
             self._release("head")
         else:
             state["head"] = self._filters["head"].update(*head)
-        self._state = state
+        self._state, self._waiting_grips = state, frozenset(waiting_grips)
         self._tracked = frozenset(side for side, (_, _, tracked) in hands.items() if tracked)
 
 

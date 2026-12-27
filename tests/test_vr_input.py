@@ -119,6 +119,19 @@ def test_a_press_that_arrives_with_its_number_counts_once(headset, button, side,
     assert not happened(s, s.send(**{side: {button: True}, name: 1})) and not happened(s, s.send(**{name: 1}))
 
 
+def test_a_grip_that_waits_for_its_release_is_named(headset):
+    s, held = headset(), {"right": {"grip": 1.0}}
+    s.send()
+    assert not s.send(**held).waiting_grips
+    s.now += STALE_AFTER_S + 0.1  # the link was lost
+    assert not s.vr.read().waiting_grips
+    s.send(**held)
+    operator = s.send(**held)
+    assert operator.waiting_grips == {"right"} and not operator.state["hands"]["right"]["buttons"]["grip"]
+    s.send()
+    assert not s.send(**held).waiting_grips
+
+
 def test_without_body_tracking_the_rest_of_the_packet_is_lost(headset, monkeypatch):
     """The same packets, once with the malformed ones and once without them, look the same to the control loop."""
     rng = random.Random(1)
