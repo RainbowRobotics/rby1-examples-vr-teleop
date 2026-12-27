@@ -174,12 +174,35 @@ def test_a_right_b_in_a_frame_that_cannot_be_read_counts_with_body_tracking(brid
         await page.connect()
         robot.announce(state="teleoperation")
         await stream(page, {"right": hand()})
+        received = asyncio.create_task(asyncio.to_thread(robot.packets, 1.5))
+        await asyncio.sleep(0.2)
         await page.frame({"right": {**hand(pressed=(SECONDARY,)), "axes": []}})
-        return await asyncio.to_thread(robot.packets, 0.1)
+        return await received
 
     stops = [packet for packet in with_http(scenario)
              if packet["hands"].get("right", {}).get("buttons", {}).get("secondaryButton")]
     assert [packet["paused"] for packet in stops] == [True] * bool(options), "the grip mode gets what it always got"
+
+
+def test_the_bridge_tells_of_a_stop_until_the_program_hears_it_also_after_the_page_has_gone(bridge):
+    server = bridge("--no_pin")
+    robot = RobotSide(server.handshake_port)
+
+    async def scenario(http):
+        page = ScriptedPage(http, server.url)
+        await page.connect()
+        robot.announce(state="teleoperation")
+        await stream(page, {"right": hand()})
+        before = await asyncio.to_thread(robot.packets, 0.3)
+        await stream(page, {"right": hand(pressed=(SECONDARY,))})
+        await page.socket.close()
+        await page.connect()
+        await stream(page, {"right": hand()})
+        return before, await asyncio.to_thread(robot.packets, 0.3)
+
+    before, after = with_http(scenario)
+    assert before and not any("stops" in packet for packet in before)
+    assert after and all(packet["stops"] == 1 for packet in after)
 
 
 def test_the_check_of_the_headset_survives_a_malformed_pose(bridge):

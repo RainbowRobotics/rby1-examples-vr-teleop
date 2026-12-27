@@ -9,6 +9,7 @@ robot, and "tracked": false on a hand whose pose is only the last known one. Wit
 tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS,
 and "wear": "neck" while the headset hangs around the neck instead of sitting on the face, then with "origin", a
 number that changes with the origin of the poses.
+"stops" and "power_offs" say how often right B was pressed and left X was held so far, once that has happened.
 
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
@@ -16,7 +17,7 @@ Safety rules, in one place:
   * after an interruption a control counts only once it has been seen released;
     for a grip and a click of the stick, a controller that was not tracked is an interruption too;
   * the stop button (right B) always counts, and so does left X, which cuts the motor power: also in a packet that is
-    malformed otherwise;
+    malformed otherwise, and with the bridge also when the packets with the press were lost;
   * a packet with a malformed pose is lost as a whole apart from those two; with body tracking it costs only the
     device with that pose, which counts as not tracked, and every button counts;
   * a release between two reads is remembered, so an arm restarts from where it is.
@@ -135,6 +136,7 @@ class VRInput:
         self._unread_stops = 0  # presses of right B
         self._read_at = None
         self._x_open_at = -math.inf  # in a packet that was malformed otherwise
+        self._counted = {}  # "stops" and "power_offs" in the last packet
         self._released = set()
         self._filters = {name: PoseFilter() for name in ("right", "left", "head")}
         self._jumps = {side: JumpDetector() for side in ("right", "left")}
@@ -255,6 +257,7 @@ class VRInput:
                     self._warn("sender", f"Ignoring a second input source at {sender}; {self._sender} is active.")
                     return False
                 self._sender = sender
+                self._counted.clear()
         return True
 
     def _announce_loop(self, headset, local_ip, local_port):
@@ -296,7 +299,8 @@ class VRInput:
                 self._interrupt()
             self._last_packet = now
             self._paused = paused
-            power_off = self._update_buttons(hands, paused, now)
+            power_off = self._update_buttons(hands, paused, now, self._newly_counted(packet, "stops"))
+            power_off |= self._newly_counted(packet, "power_offs") > 0
             if not paused:
                 self._update_state(hands, head, timestamp)
                 self._body = body
@@ -310,9 +314,9 @@ class VRInput:
         now, power_off = time.monotonic(), False
         stop, x = _is_pressed(packet, "right", "secondaryButton"), _is_pressed(packet, "left", "primaryButton")
         with self._lock:
-            if stop and not self._pressed.get("stop"):
-                self._unread_stops += 1
-                self._pressed["stop"] = True
+            self._unread_stops += max(bool(stop and not self._pressed.get("stop")), self._newly_counted(packet, "stops"))
+            self._pressed["stop"] = stop or self._pressed.get("stop")
+            power_off = self._newly_counted(packet, "power_offs") > 0
             if x is False:
                 self._x_open_at, self._pressed["left"] = now, False
                 self._held_since_interruption.discard(("left", "primary"))
@@ -321,6 +325,14 @@ class VRInput:
                 power_off = self._pressed["left"] = True
         if power_off:
             self._request_power_off()
+
+    def _newly_counted(self, packet, name):
+        """Presses since the last packet that has arrived. What the first one brings is from before this program."""
+        count = packet.get(name, 0) if isinstance(packet, dict) else None
+        if type(count) is not int:
+            return 0
+        before, self._counted[name] = self._counted.get(name, count), count
+        return max(0, count - before)  # a bridge that was started again begins at 0
 
     def _read_hand(self, data):
         """(pose or None, buttons, tracked)"""
@@ -396,12 +408,11 @@ class VRInput:
             self._held_since_interruption.discard((side, control))
         return (side, control) in self._held_since_interruption
 
-    def _update_buttons(self, hands, paused, now):
+    def _update_buttons(self, hands, paused, now, counted_stops):
         """Rising edges only: a held button is one press. Returns True for a new power-off press."""
         # A right hand that comes back with B down stops again: a press may have been missed.
         stop = "right" in hands and hands["right"][1]["secondaryButton"]
-        if stop and not self._pressed.get("stop"):
-            self._unread_stops += 1
+        self._unread_stops += max(bool(stop and not self._pressed.get("stop")), counted_stops)
         self._pressed["stop"] = stop
         if paused:
             return False

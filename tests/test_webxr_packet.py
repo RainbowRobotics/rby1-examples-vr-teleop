@@ -66,6 +66,25 @@ def test_level_controller_moves_the_arm_the_same_way(webxr, robot):
                                robot, atol=1e-9)
 
 
+def test_every_packet_says_how_often_the_robot_was_stopped_so_far():
+    converter, now = PacketConverter(), 0.0
+
+    def counts(right=(), left=(), send=converter.convert):
+        nonlocal now
+        now += 0.5
+        packet = send(frame(now, right=hand(pressed=right), left=hand(pressed=left)), *([now] * (send == converter.convert)))
+        return packet.get("stops"), packet.get("power_offs")
+
+    assert counts() == (None, None), "a packet without a press stays as it always was"
+    assert [counts(right) for right in ((SECONDARY,), (SECONDARY,), (), (SECONDARY,), ())] == [
+        (count, None) for count in (1, 1, 1, 2, 2)]
+    assert [counts(left=left) for left in ((PRIMARY,), (PRIMARY,), (PRIMARY,), (PRIMARY,), ())] == [
+        (2, None), (2, None), (2, 1), (2, 1), (2, 1)]
+    assert counts(send=converter.pause) == (2, 1) and converter.pause()["stops"] == 2
+    assert counts((SECONDARY,), send=converter.pause) == (3, 1), "a press in an outdated frame"
+    assert counts((SECONDARY,)) == (3, 1)
+
+
 def test_buttons_and_stick():
     right = hand(pressed=(PRIMARY,), values={TRIGGER: 0.6}, stick=(0.55, -1.0))
     buttons = PacketConverter().convert(frame(right=right), 0.0)["hands"]["right"]["buttons"]
@@ -133,7 +152,7 @@ def test_a_frame_that_cannot_be_read_is_a_lost_link_that_keeps_the_stop_press(ch
     operator = vr.read()
     assert operator.interrupted and operator.stop_pressed
     for nothing in ({"hands": []}, {"hands": None}, {}, {"hands": {"right": None}}, {"hands": {"right": {"buttons": 5}}}):
-        assert converter.pause_for_unreadable(nothing) == {"hands": {}, "paused": True}
+        assert converter.pause_for_unreadable(nothing) == {"hands": {}, "paused": True, "stops": 1}
 
 
 MALFORMED_POSES = [[0.0, 1.0], [math.nan] * 7, [None] * 7, [0] * 7, ["x"] * 7, [10**400] * 7, {}, "pose", 1]

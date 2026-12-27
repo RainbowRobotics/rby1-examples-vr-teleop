@@ -174,6 +174,8 @@ class PacketConverter:
         self._last_pose = {}
         self._tracked_since = {}
         self._malformed_since = {}  # device -> when
+        self._presses = {"stops": 0, "power_offs": 0}  # so far, sent with every packet from the first one on
+        self._pressed = dict.fromkeys(self._presses, False)
 
     @property
     def power_off_progress(self):
@@ -198,7 +200,7 @@ class PacketConverter:
                 packet["origin"] = parse_origin(frame)
         if "left" not in packet["hands"]:
             self._power_off.interrupt()
-        return packet
+        return self._count_presses(packet)
 
     def pause(self, frame=None):
         """The packet for "do not move". A stop press in an outdated frame still counts."""
@@ -207,6 +209,16 @@ class PacketConverter:
         packet = {"hands": {}, "paused": True}
         if frame is not None and self._stop_pressed(frame):
             packet["hands"]["right"] = {**NEUTRAL_POSE, "buttons": {**RELEASED_BUTTONS, "secondaryButton": True}}
+        return self._count_presses(packet)
+
+    def _count_presses(self, packet):
+        """A program that stands still loses packets. The numbers still tell it of a stop when it goes on."""
+        for name, side, button in (("stops", "right", "secondaryButton"), ("power_offs", "left", "primaryButton")):
+            pressed = side in packet["hands"] and packet["hands"][side]["buttons"][button]
+            self._presses[name] += pressed and not self._pressed[name]
+            self._pressed[name] = pressed
+            if self._presses[name]:
+                packet[name] = self._presses[name]
         return packet
 
     def pause_for_unreadable(self, frame):
