@@ -436,7 +436,7 @@ def test_start_vr_and_what_must_be_known_before_it_fit_into_a_small_window(body_
     warning, start = page.locator("#neck-warning").bounding_box(), page.locator("#start").bounding_box()
     assert page.evaluate("scrollY") == 0 and start["y"] + start["height"] <= height
     text = page.inner_text("#neck-warning")
-    assert "tape" in text and "Press right B before" in text and "First read the steps below" in text
+    assert "tape" in text and "press right B before you touch it" in text and "First read the steps below" in text
     assert "no robot" not in text
     assert warning["y"] + warning["height"] <= start["y"] < page.locator("#neck-notes").bounding_box()["y"]
 
