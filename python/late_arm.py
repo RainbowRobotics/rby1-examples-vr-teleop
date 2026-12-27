@@ -17,7 +17,7 @@ ARRIVED_S, ARRIVED_M, ARRIVED_TURN = 0.3, 0.015, np.deg2rad(3)
 # the time given here, so a fast one is stopped earlier.
 BRAKES_WITHIN_M, BRAKING_S, CLOSING_SPEED = 0.03, 0.1, 0.03  # m, s, m/s
 # Each stop starts the arm anew from where it is, so an arm that only trembles must not cause one after the other.
-CLOSER_THAN_LAST_M, FREE_AGAIN_M, PAUSE_S = 0.007, 0.015, 0.1
+CLOSES_AGAIN_M, FREE_AGAIN_M, PAUSE_S = 0.007, 0.015, 0.1
 LED_AWAY_M = 0.01  # more than a hand that is held still trembles
 # Where the elbow is at the torso, hardly any motion of the hand leads away from there, so a stop does not last longer.
 HOLDS_S = 1.0
@@ -63,13 +63,14 @@ class TorsoBarrier:
     def forget(self) -> None:
         self.holds = False
         self._last: Optional[tuple] = None  # (time, distance)
-        self._stopped_at, self._stopped_with = -math.inf, math.inf
+        self._stopped_at, self._farthest_since = -math.inf, math.inf
 
     def stops(self, distance: float, now: float) -> bool:
         """Call in every period with the measured distance between the arm and the torso. True: stop it where it is."""
         last, self._last = self._last, (now, distance)
+        self._farthest_since = max(self._farthest_since, distance)
         if distance > BRAKES_WITHIN_M + FREE_AGAIN_M:
-            self.holds, self._stopped_with = False, math.inf
+            self.holds, self._farthest_since = False, math.inf
         if now - self._stopped_at > HOLDS_S:
             self.holds = False
         if last is None:
@@ -77,9 +78,9 @@ class TorsoBarrier:
         closing = (last[1] - distance) / max(now - last[0], 1e-3)
         if closing <= CLOSING_SPEED or distance - closing * BRAKING_S >= BRAKES_WITHIN_M:
             return False
-        if distance >= self._stopped_with - CLOSER_THAN_LAST_M or now - self._stopped_at <= PAUSE_S:
+        if distance >= self._farthest_since - CLOSES_AGAIN_M or now - self._stopped_at <= PAUSE_S:
             return False
-        self.holds, self._stopped_at, self._stopped_with = True, now, distance
+        self.holds, self._stopped_at, self._farthest_since = True, now, distance
         return True
 
     def target(self, wanted: np.ndarray, held: np.ndarray, away: np.ndarray) -> np.ndarray:

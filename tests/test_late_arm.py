@@ -86,6 +86,14 @@ def test_an_arm_is_stopped_again_only_when_it_comes_closer_or_was_away():
     assert stops_of(barrier, there_and_back, start=4.0) == [0.028]
 
 
+def test_an_arm_that_has_got_away_a_little_is_not_let_closer_than_before():
+    """A slow arm needs seconds to get out of the reach of the barrier, and can turn back to the torso on the way."""
+    barrier = TorsoBarrier()
+    assert stops_of(barrier, np.arange(0.020, 0.010, -0.002))
+    away_and_back = [*np.arange(0.010, 0.028, 0.001), *np.arange(0.028, 0.0, -0.003)]
+    assert stops_of(barrier, away_and_back, start=1.0)[0] > 0.015
+
+
 def test_a_fast_arm_is_stopped_earlier():
     slow, fast = (stops_of(TorsoBarrier(), np.arange(0.12, 0.0, -speed * PERIOD_S))[0] for speed in (0.05, 0.5))
     assert slow < BRAKES_WITHIN_M + 0.05 * BRAKING_S and 0.05 < fast < BRAKES_WITHIN_M + 0.5 * BRAKING_S
