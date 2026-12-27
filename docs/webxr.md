@@ -151,9 +151,9 @@ Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 Before the first squeeze you should know:
 
 - **When you squeeze again, the arm moves to your hand by itself, even if your hand is still**, within about 2 seconds. Before you squeeze, bring your hand to where the robot's hand is.
-- **The program does not keep the arms out of the torso.** It only holds them back near it, which is not enough. In the simulator an arm went into the torso, by up to 6.0 cm (Model M) and 4.2 cm (Model A) in the collision model, mostly with a hand at the hip or with crossed arms. **Keep your hands away from your chest and your hip, and do not lean or turn over them.** The program knows neither the grippers nor what they hold.
+- **An arm can touch the torso.** The program holds the arms back near it and stops an arm that is about to touch it. That is no guarantee, because the way that the robot chooses to your hand can lead through the torso. In the simulator, with the hands close to the body, an arm still went into it for about a second in 2 of 11 runs of 3 to 5 minutes, by up to 2.6 cm (Model M) and 0.2 cm (Model A) in the collision model. With robot software 0.10.6 it was up to 3.7 cm, for five seconds (Model A). **Keep your hands away from your chest and your hip, and do not lean or turn over them.** The program knows neither the grippers nor what they hold.
 - **The two arms can hit each other. Nothing keeps them apart**, because two hands have to be able to work on one thing. With Model M they can touch when its hands are less than about 0.25 m apart, with `--disable elbow` already at 0.4 m. Do not cross your arms.
-- **To stop, press right B. It stops sooner than letting go.** An arm is behind its target and still goes there after you have opened the grip ([how far](#how-far-the-robot-still-moves)). After right B, a fault or the end of the program the robot holds its arms stiffly: **a person or an object at the arm can then not push it away.** Keep everybody out of the reach of the arms.
+- **To stop, press right B. It stops sooner than letting go.** After you have opened the grip an arm still goes on for some centimetres ([how far](#how-far-the-robot-still-moves)). After right B, a fault or the end of the program the robot holds its arms stiffly: **a person or an object at the arm can then not push it away.** Keep everybody out of the reach of the arms.
 - **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
 
 ### Controls
@@ -190,17 +190,19 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 | "Your hands are too high, or the headset is too low" | hang the headset around your neck, hold both arms straight ahead at the height of your shoulders, then press right A |
 | "Stand upright" | you were bent after the ready pose, or the headset has slipped. Stand upright, stretch both arms forward, press right A |
 | "The headset is too low" | it lies somewhere, or you are bent too far. Hang it up, stand upright, squeeze again. If it came after right A, press right A again |
+| "The headset has moved away from your hands" | hang it around your neck, stretch both arms forward, press right A. It also comes when you make a step of more than about 20 cm and keep your hands where they were |
 | "The headset was lifted" | hang it up, stretch both arms forward, press right A. It also comes after standing up from a chair and after climbing a step |
 | "VR was started again or its view was reset" | hang the headset around your neck, stretch both arms forward, press right A |
 | "The way to wear the headset has changed" | stretch both arms forward, press right A |
 | "Squeeze the grip of each arm once before Y" | do so; Y works afterwards |
 | "Turn left ...", "Turn right ..." | do so, release the grips, then squeeze again |
 | "No new data from the robot" | the program asks for the data again every second. Check the network to the robot. When the message is gone, squeeze again, or press right A if nothing had started. If it stays, start the program again |
-| "An arm is close to the robot's body and can touch it" | move that hand away from your chest or hip, or turn back |
+| "An arm is close to the robot's body and can touch it" | move that hand away from your chest or hip, or turn back. The program can hold the arm there for up to a second |
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
 | "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
 | "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest |
+| "An arm has turned over" | its elbow is on the wrong side and does not come back by itself. Press right B, stretch both arms forward, press right A: the arm goes to the ready pose. Look for its way first. It can happen after your hand was behind, above or beside your shoulder |
 | "An arm is close to a posture in which the robot stops itself" | move that hand back the way it came. It can also appear for a raised, nearly straight arm that is not in danger |
 | "The robot stopped following: ..." | the robot itself ended the command of the named part, for the fourth time within a minute. Stretch both arms forward and press right A to start again from the ready pose |
 | "The robot does not listen to this program any more" | another program or person may have taken the robot over, or the connection to it was interrupted. Agree with them, then stretch both arms forward and press right A |
@@ -211,6 +213,7 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 
 - **The arm is measured from the shoulders.** When the torso has reached the end of its range and you lean on or turn on, the robot's hands come closer to its chest.
 - **The robot's hand cannot come as close to the shoulder as yours.** It stops where the robot's elbow is bent as far as it goes.
+- **Do not move a hand behind your shoulder or behind your back.** The robot's upper arm can then turn over, by half a turn, and stay so when your hand is in front again ("An arm has turned over").
 - **A hand above the shoulder can stay behind yours**, and so can a hand beside the head or behind the body. The panel then says "A hand stays behind". Sideways, the robot's upper arm does not go above the shoulder: farther up, the robot can come to a posture that it does not allow, and stops itself. **With your hands raised in front of you the robot's elbows can still be higher than its shoulders**, by up to 28 cm (computed). With versions 1.0 to 1.2 the arms also stay a little more bent than with 1.3 and the hands turn less far, for the same reason.
 - **The robot's hand turns less far than yours**, with version 1.3 much less. At the end of its wrist it keeps its place and stops turning. With your elbow or hand at another place it can turn farther.
 - **When the two arms come close to each other, the elbows stop following yours** and take the robot's own posture, so that they do not push the arms together. The hands go on, but with version 1.3 they can then be up to 3 cm off. At a hand distance of about 0.4 m (version 1.3) or 0.3 m (versions 1.0 to 1.2) about half of your elbow motion is left.
@@ -222,15 +225,16 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 
 #### How far the robot still moves
 
-After a grip was opened or your body was lost, the program gives an arm no new targets, but the arm still goes to its last one. Measured in the simulator at the end of fast hand motions:
+After a grip was opened or your body was lost, an arm that is still on its way goes on for a little and stops there. An arm that has arrived stays where it is. Measured in the simulator at the end of fast hand motions, both models:
 
 | | Hands move on | Until rest |
 | --- | --- | --- |
-| Grips opened, 0.12.0 (Model M) | 9 to 19 cm | 0.8 to 1.7 s |
-| Grips opened, 0.10.6 (Model A, Model M) | 15 to 31 cm | 2.1 to 3.2 s |
-| Body or headset lost, 0.12.0 (Model M) | 10 to 23 cm | 1.4 to 3.4 s after the loss: an arm goes on for a second without your body |
-| Body or headset lost, 0.10.6 (Model A, Model M) | 20 to 37 cm | not measured separately |
-| Hand far behind yours when the grip is opened, 0.10.6 | up to about 45 cm | 3 to 4.8 s |
+| Grips opened, robot software 0.12.0 | 7 to 11 cm | 0.1 to 0.6 s |
+| Grips opened, 0.10.6 | 8 to 9 cm | 0.9 to 1.7 s |
+| Body or headset lost, 0.12.0 | 10 to 24 cm: an arm goes on for up to a second without your body | 0.2 to 1.5 s. The torso of a Model A can sink for some seconds more |
+| Body or headset lost, 0.10.6 | 17 to 36 cm | 1.8 to 4.5 s |
+| Headset [around the neck](#headset-around-the-neck) lost, 0.12.0 | 9 to 22 cm | 0.2 to 0.5 s |
+| Headset around the neck lost, 0.10.6 | 11 to 14 cm | 1.0 to 1.9 s |
 | **Right B** | **2 to 12 cm** | the robot holds where it is |
 
 #### Robot software 0.10.6
@@ -312,12 +316,14 @@ As in [Body tracking](#body-tracking), with a second person at the robot and the
 
 What to know:
 
-- **Do not rely on the program to notice that you have taken the headset off.** It stops the robot when the headset gets 15 cm higher or 50 cm lower than at right A, jumps, or falls faster than 1.5 m/s, and it lets nothing start while the headset is more than 35 cm lower. A headset that you slip off sideways and put down at about the same height is not noticed: with open grips nothing moves, but the next squeeze moves the robot's hand, mostly by 7 to 25 cm, at most by 69 cm (Model M) and 58 cm (Model A) in the simulator.
+- **Do not rely on the program to notice that you have taken the headset off.** It stops the robot when the headset gets 15 cm higher or 50 cm lower than at right A, jumps, falls faster than 1.5 m/s, or moves more than 20 cm to any side within 1.5 seconds while the hands with a squeezed grip stay. It lets nothing start while the headset is more than 35 cm lower. In the simulator 22 of 24 removals at the same height, in 0.8 to 1.4 seconds and with squeezed grips, were noticed, after about 0.7 seconds. In the other two the operator bowed and turned at the same time, so that the hands went along. **A headset that you take off slowly, in 3 seconds or more, or with open grips, can go unnoticed too**: with open grips nothing moves, but the next squeeze moves the robot's hand, mostly by 7 to 25 cm, at most by 69 cm (Model M) and 58 cm (Model A) in the simulator.
+- **Take your hands along when you step aside.** A step of more than about 20 cm with hands that stay in the room looks like a headset that is taken off, and stops the robot.
+- **Keep your hands in front of your body.** In this mode the robot chooses its elbows itself, and its upper arms do not turn all the way, so that they do not turn over. A hand far behind the shoulder can therefore stay behind yours.
 - **Right A does not notice every wrong place.** A headset on a table, on a chair or beside you was refused. On a shelf in front of you or behind you, 1.05 or 1.8 m high, it was accepted. Your steps then move the robot's torso: 17 cm (Model M) and 2 cm (Model A) for a walk of 50 cm.
 - **It does not notice either when the headset is on your face.** Every look around would then move the torso. The panel in the headset says "Headset around the neck".
 - If you sit at right A and stand up, press right A again. The same goes for a step or a platform, after leaving VR, and after resetting the view.
 - A deep crouch or bow, 50 cm lower than at right A, stops the robot too. Stand up, open both grips, squeeze again.
-- For exact work turn and bow first, then squeeze. While you turn or bow, the hands of the robot drift, by about 11 cm at a turn of 30°, because your shoulders are only estimated.
+- For exact work bow first, then squeeze. While you bow, the hands of the robot drift, by about 6 cm at 30° (computed), because your shoulders are only estimated. When you turn they stay.
 - With robot software 0.10.6 the robot's hands are 0.6 to 0.8 s behind yours. Move slowly.
 - The lower the headset hangs, the earlier the robot's arms are at the end of their reach when you raise your hands above the shoulders.
 - Open one grip before you walk, or the torso goes with you to the end of its range.
@@ -342,8 +348,8 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | Headset off (not while its sensor is covered, see [around the neck](#headset-around-the-neck)) or menu open, page closed, no data for 0.2 s | hold their pose | slows to a stop |
 | Controller not tracked | that arm and the torso hold their pose and follow again only after a new squeeze | stick still works. With `--body_tracking` the stick of that controller stops too, and counts again once you have let go of it or squeezed that grip again |
 | With `--body_tracking`: body not tracked for 0.2 s, or it jumps | the torso gets no new targets, the arms none after 1 s, and the robot comes to rest behind them ([how far](#how-far-the-robot-still-moves)); both follow again only after a new squeeze | steps stop moving it at once, the stick when the arms get no new targets |
-| Headset [around the neck](#headset-around-the-neck): not tracked for 0.2 s, jumps, falls faster than 1.5 m/s, or gets 50 cm lower than at right A | torso stops, arms stop within 1 s; both follow again only after **both** grips were opened | stops when the arms stop |
-| Headset around the neck gets 15 cm higher than at right A | the same, but both follow again only after right A | stops when the arms stop |
+| Headset [around the neck](#headset-around-the-neck): not tracked for 0.2 s, jumps, falls faster than 1.5 m/s, or gets 50 cm lower than at right A | torso and arms stop at once; both follow again only after **both** grips were opened | stops |
+| Headset around the neck gets 15 cm higher than at right A, or moves more than 20 cm away from hands that hold a grip and stay | the same, but both follow again only after right A | stops |
 | Headset around the neck: VR was started again, or its view was reset | hold their pose and follow again only after right A | stops |
 | Another choice of how to wear the headset | hold their pose, and teleoperation ends. Right A starts it again | stops |
 | With `--body_tracking`: no new data from the robot for 0.2 s | hold their pose and follow again only after a new squeeze | stops; the sticks count again once they have been released |
