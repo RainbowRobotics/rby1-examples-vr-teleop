@@ -24,7 +24,9 @@ class LoopWatch:
 
     def __init__(self, vr_input: VRInput, cancel_control: Callable[[], bool]):
         self._vr_input, self._cancel_control = vr_input, cancel_control
-        self._stands_still = self._ended = False
+        self._stands_still = False
+        self._number = 0  # of this standstill
+        self._ended_in = 0  # the number of the last one whose right B has ended the control: an answer may come late
         self._stops = 0  # presses of right B that were passed on to the robot since the loop stands still
 
     def start(self) -> None:
@@ -40,22 +42,24 @@ class LoopWatch:
             if self._stands_still:
                 logging.warning("The control loop goes on.")
                 self._vr_input.set_alarm(None)
-                self._stands_still = self._ended = False
+                self._stands_still = False
                 self._stops = 0
             return
         if not self._stands_still:
             logging.error("The control loop stands still.")
             self._stands_still = True
+            self._number += 1
         stops = self._vr_input.unread_stops
         if stops > self._stops:
             self._stops = stops
             # In a thread, because this call has no deadline either.
-            threading.Thread(target=self._end_control, name="end_control", daemon=True).start()
-        self._vr_input.set_alarm(ENDED if self._ended else ENDING if self._stops else NO_ANSWER)
+            threading.Thread(target=self._end_control, args=(self._number,), name="end_control", daemon=True).start()
+        self._vr_input.set_alarm(ENDED if self._ended_in == self._number else ENDING if self._stops else NO_ANSWER)
 
-    def _end_control(self) -> None:
+    def _end_control(self, number: int) -> None:
         logging.warning("Right B button pressed. Ending the control of the robot.")
         try:
-            self._ended = bool(self._cancel_control())
+            if self._cancel_control():
+                self._ended_in = max(self._ended_in, number)
         except Exception as error:  # noqa: BLE001 - whatever the SDK raises, the next press must work again
             logging.error(f"The robot has not ended the control: {error}")

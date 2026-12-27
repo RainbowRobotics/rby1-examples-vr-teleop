@@ -1,12 +1,14 @@
 """A control loop that stands still: the operator is told from outside, and right B works all the same."""
 import json
 import socket
+import types
 
 import pytest
 
 from body_session import GRIPS, NO_GRIPS, BodySession, body_control
 from fake_robot import hand
-from loop_watch import ENDED, ENDING, NO_ANSWER, SILENT_S
+import loop_watch
+from loop_watch import ENDED, ENDING, NO_ANSWER, SILENT_S, LoopWatch
 from test_body_control import ALL
 
 
@@ -92,6 +94,33 @@ def test_a_robot_that_does_not_answer_to_right_b_either_is_told(run):
 
     s = run(script)
     assert s.note_at("told") == ENDING and len(s.robot.events("cancel_control")) == 2, "every press tries again"
+
+
+@pytest.mark.parametrize("answers", ["during the next one", "in between"])
+def test_an_answer_to_the_b_of_an_earlier_standstill_says_nothing_about_this_one(monkeypatch, answers):
+    monkeypatch.setattr(loop_watch, "threading", types.SimpleNamespace(
+        Thread=lambda target, args, **_: types.SimpleNamespace(start=lambda: late.append(lambda: target(*args)))))
+    late, notes = [], []
+    vr = types.SimpleNamespace(silent=True, unread_stops=0, set_alarm=notes.append)
+    vr.is_unread_for = lambda _: vr.silent
+    watch = LoopWatch(vr, lambda: True)
+
+    def check(silent, stops):
+        vr.silent, vr.unread_stops = silent, stops
+        watch.check()
+        return notes[-1]
+
+    assert [check(True, 0), check(True, 1)] == [NO_ANSWER, ENDING]
+    assert check(False, 0) is None
+    if answers == "in between":
+        late.pop()()
+    assert check(True, 0) == NO_ANSWER
+    if answers == "during the next one":
+        late.pop()()
+    assert check(True, 0) == NO_ANSWER, "B has not been pressed since"
+    assert check(True, 1) == ENDING
+    late.pop()()
+    assert check(True, 1) == ENDED
 
 
 def test_the_page_hears_of_a_grip_control_that_hangs_and_right_b_still_works(session):
