@@ -24,7 +24,7 @@ from command_feedback import arm_report, finished_parts
 from control_mode import ControlLoss, ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
 from grip_control import T_conv, heading, pose_to_se3
-from late_arm import HandStop
+from late_arm import HandStop, TorsoBarrier
 from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
@@ -205,6 +205,7 @@ class BodyControl(ControlMode):
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
         self._held = {}  # "right"/"left" -> (reference, pose) of a hand that does not follow, before the reach limit
         self._stops = {side: HandStop() for side in SIDES}
+        self._barriers = {side: TorsoBarrier() for side in SIDES}
         self._commanded_at = None
         self._out_of_reach: Optional[str] = None
         self._reach_checked_at = -math.inf
@@ -474,8 +475,8 @@ class BodyControl(ControlMode):
         self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._held = {side: self._sent[side] for side in SIDES}
-        for stop in self._stops.values():
-            stop.forget()
+        for late_arm in (*self._stops.values(), *self._barriers.values()):
+            late_arm.forget()
         self.vr_state.base_start_pose = self._sent["torso"]
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
@@ -626,7 +627,8 @@ class BodyControl(ControlMode):
             return NEAR_SINGULAR
         if y_pressed and not self._gripped_since_start.issuperset(self.arms):
             return GRIPS_BEFORE_Y
-        if self.limiter.torso_stopped and "torso" in self._following or self.limiter.stopped_hands & self._following:
+        stopped = self.limiter.stopped_hands | {side for side, barrier in self._barriers.items() if barrier.holds}
+        if self.limiter.torso_stopped and "torso" in self._following or stopped & self._following:
             return ARM_IS_CLOSE
         if self._out_of_reach:
             return TORSO_OUT_OF_REACH
@@ -650,6 +652,7 @@ class BodyControl(ControlMode):
             self.robot.joint_positions, self.robot.pose(TORSO), self._sent["torso"],
             {side: self._sent[side] for side in SIDES},
             {side: elbow.expected_angle(self.robot.joint_positions) for side, elbow in self.elbows.items()}))
+        self._stop_arms_at_torso(now)
         for side in SIDES:
             self._sent[side] = self._hand_to_send(side, dt)
         self._sent["torso"] = self._torso_to_send(now, dt)
@@ -667,6 +670,18 @@ class BodyControl(ControlMode):
         self._resets.clear()
         self._publish_targets()
         return self.builder.build(targets, no_head=self.args.no_head)
+
+    def _stop_arms_at_torso(self, now: float) -> None:
+        """The last barrier. The target of the hand keeps away from the torso, but the soft arm is late, and also the
+        way on which the robot moves it there can lead through the torso. An arm that is about to touch it begins anew
+        from where it is, as after a squeeze.
+        """
+        for side, barrier in self._barriers.items():
+            if side not in self._following or side in self._resets:
+                barrier.forget()
+            elif barrier.stops(self.limiter.nearest_to_torso(side)[0], now):
+                self._resets.add(side)
+                self.watches[side].before_command(self.robot.arm(side), True, now)
 
     def _torso_to_send(self, now: float, dt: float) -> np.ndarray:
         """Also asks for a torso that holds: it has to brake, and to draw back when the base moves."""
@@ -693,6 +708,9 @@ class BodyControl(ControlMode):
                 stop.forget()
                 self.limiter.start_hand(side, measured, self._sent["torso"])
             target = self._target.right_ee if side == "right" else self._target.left_ee
+            if self._barriers[side].holds:
+                target = self._barriers[side].target(target, self.limiter.carried_hand(side, self._sent["torso"]),
+                                                     self.limiter.nearest_to_torso(side)[1])
             self._held[side] = "base", self.limiter.follow_hand(
                 side, target, self._sent["torso"], shoulder, self.arm_limits[side].stretched_reach, dt,
                 lambda hand: self.target_posture.turned_back(side, hand, self.robot.joint_positions, torso))

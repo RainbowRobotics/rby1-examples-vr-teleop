@@ -1,6 +1,6 @@
 """The last step of body teleoperation: keeps the targets safe and turns them into a robot command."""
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 import numpy as np
 from scipy.spatial.transform import Rotation as R
@@ -176,6 +176,22 @@ def arm_side(link: str) -> Optional[str]:
     return next((side for side in ("right", "left") if link.startswith(f"link_{side}_arm")), None)
 
 
+def at_torso(side: str, pairs: list) -> Iterator[tuple]:
+    """The pairs of this arm with the torso, each with the number of the arm's link, its point there and the direction
+    that leads it away. The points keep their sides when the bodies overlap, so it leads out of the torso then too.
+
+    An upper arm stays with its shoulder, whatever the hand does, so arm_0 to arm_2 are left out.
+    """
+    for pair in pairs:
+        if {arm_side(link) for link in pair.links} != {side, None}:
+            continue
+        arm_first = arm_side(pair.links[0]) is not None
+        link = int(pair.links[0 if arm_first else 1][-1])
+        if link >= 3:
+            point, torso_point = pair.points if arm_first else pair.points[::-1]
+            yield pair, link, point, (point - torso_point) / max(np.linalg.norm(point - torso_point), 1e-9)
+
+
 class SelfDistance:
     """The distances between the parts of the robot that may touch: arms and torso, and one arm and the other.
 
@@ -319,6 +335,10 @@ class TargetLimiter:
         """A measured hand begins to follow, seen from the torso target that was sent last. Both in the base frame."""
         self.hands[side] = hand, np.linalg.inv(torso_pose) @ hand
 
+    def carried_hand(self, side: str, torso_pose: np.ndarray) -> np.ndarray:
+        """The last target of the hand, moved along with the chest."""
+        return torso_pose @ self.hands[side][1]
+
     def follow_hand(self, side: str, target: np.ndarray, torso_pose: np.ndarray, shoulder: np.ndarray, reach: float,
                     dt: float, turned_back: Callable[[np.ndarray], np.ndarray] = lambda hand: hand) -> np.ndarray:
         """The next hand target on the way to `target`: within the speed limits, the reach and away from the torso and
@@ -331,10 +351,10 @@ class TargetLimiter:
         `turned_back` gives a hand pose the rotation that the arm can make in this place.
         """
         dt = min(dt, SmoothFollower.LONGEST_STEP_S)
-        last, on_chest = self.hands[side]
+        last = self.hands[side][0]
         moved = step_towards(last, self.limit_hand(target, shoulder, reach), dt)
         moved = step_towards(last, turned_back(moved), dt)
-        hand = self._kept_away(side, last, torso_pose @ on_chest, moved, shoulder, dt)
+        hand = self._kept_away(side, last, self.carried_hand(side, torso_pose), moved, shoulder, dt)
         hand = self.limit_hand(hand, shoulder, reach)
         self.hands[side] = hand, np.linalg.inv(torso_pose) @ hand
         return hand
@@ -376,15 +396,9 @@ class TargetLimiter:
         # A target that is too close already, because the shoulder has moved, goes back at the speed of a hand.
         contacts = [Contact(from_shoulder / distance, np.zeros(3), max(distance - self.folded_reach, -HAND_SPEED * dt))]
         for pairs in (self.nearest, self.nearest_at_targets, self.nearest_to_late_torso):
-            for pair in pairs:
-                if pair.distance >= BRAKING_CHECK_M or {arm_side(link) for link in pair.links} != {side, None}:
+            for pair, link, point, away in at_torso(side, pairs):
+                if pair.distance >= BRAKING_CHECK_M:
                     continue
-                arm_first = arm_side(pair.links[0]) is not None
-                link = int(pair.links[0 if arm_first else 1][-1])
-                if link < 3:  # an upper arm stays with its shoulder
-                    continue
-                point, torso_point = pair.points if arm_first else pair.points[::-1]
-                away = (point - torso_point) / max(np.linalg.norm(point - torso_point), 1e-9)
                 # Links 5 and 6 turn with the hand. The forearm is taken to move like the hand, the careful choice.
                 turning = cross(point - carried[:3, 3], away) if link >= 5 else np.zeros(3)
                 speed = closing_speed_allowed(pair.distance)
@@ -418,6 +432,11 @@ class TargetLimiter:
     def near_links(self) -> list:
         """The pairs of links that the last near_collision() found close to each other."""
         return [pair.links for pair in self.nearest if pair.distance < NEAR_COLLISION_M]
+
+    def nearest_to_torso(self, side: str) -> tuple:
+        """(distance, direction away from it) of the measured arm. Infinitely far if it is not among the nearest pairs."""
+        return min(((pair.distance, away) for pair, _, _, away in at_torso(side, self.nearest)),
+                   key=lambda place: place[0], default=(np.inf, np.zeros(3)))
 
     def near_arms(self) -> set:
         """The arms ("right", "left") that are close to anything, or on their way to the torso."""

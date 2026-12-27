@@ -11,7 +11,7 @@ from scipy.spatial.transform import Rotation
 from arm_watch import WARNING_S
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
-from late_arm import STOP_AHEAD_M
+from late_arm import BRAKES_WITHIN_M, HOLDS_S, STOP_AHEAD_M
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 from recovery import (CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAULT, START_INTERRUPTED,
                       WEAR_CHANGED)
@@ -1500,6 +1500,51 @@ def test_a_hand_that_its_arm_cannot_follow_is_explained(run, monkeypatch):
     s = run(script)
     assert s.note_at("something in the way") is None and s.note_at("a moment") is None
     assert s.note_at("behind") == body_control.HAND_STAYS_BEHIND and s.note_at("back") is None
+
+
+def test_an_arm_that_is_about_to_touch_the_torso_starts_anew_from_where_it_is(run):
+    """The robot would else go on to the target that it has planned, through the torso."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, right_squeeze=1.0)
+        s.mark("near")
+        for distance in np.arange(BRAKES_WITHIN_M + 0.02, 0.0, -0.005):
+            s.mode.limiter.to_torso = {"right": distance, "left": distance}
+            yield 1 / 30
+        yield 0.1
+        s.mark("there")
+        yield 0.5
+
+    s = run(script)
+    during = s.between("near", "there")
+    assert not any("left" in sent.targets.reset_reference for sent in during), "it does not follow"
+    resets = [sent for sent in during if "right" in sent.targets.reset_reference]
+    assert resets and not any(sent.targets.reset_reference for sent in s.between("there"))
+    assert s.mode.limiter.calls.count(("start", "right")) == 1 + len(resets)
+    assert s.mode.arm_limits["right"].calls.count("start") == 2 + len(resets), "the limits open again too"
+
+
+@pytest.mark.parametrize("way", [-0.1, 0.1])
+def test_a_hand_that_was_stopped_at_the_torso_waits_unless_the_operator_moves_away(run, way):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        for distance in (0.05, 0.04, 0.03, 0.025):
+            s.mode.limiter.to_torso = {"right": distance}
+            yield 1 / 30
+        s.mark("stopped")
+        hand = np.add(HAND_REST, (way, 0.0, 0.0))
+        yield from s.move(HOLDS_S - 0.15, right_hand=hand, left_hand=hand)
+        s.mark("moved")
+        yield 1.0
+        s.mark("a moment later")
+        yield 0.1
+
+    s = run(script)
+    right, left = (s.moved(side, "stopped", "moved")[0] for side in ("right", "left"))
+    assert left > 0.05 and (right > 0.05 if way > 0 else right < 1e-6)
+    assert s.note_at("moved") == (None if way > 0 else body_control.ARM_IS_CLOSE) and s.note_at("a moment later") is None
+    assert s.moved("right", "stopped", "a moment later")[0] > 0.08, "no hand gets stuck"
 
 
 def test_the_limits_of_the_arms_start_at_every_reset_and_then_close(run):

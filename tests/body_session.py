@@ -47,10 +47,12 @@ class RecordingLimiter:
     near, out_of_reach = frozenset(), None  # near: the arms that are close to something
     torso_stopped, stopped_hands, torso_goal = False, frozenset(), np.eye(4)
     nearest = ()
+    to_torso = {}  # side -> m, of the measured arm
     reach = None  # only TargetPosture uses it
 
     def __init__(self, dyn_robot, joint_names, model, torso_max_pitch, folded_reach):
         self.model, self.torso_max_pitch, self.calls = model, torso_max_pitch, []
+        self.hands = {}  # side -> last target
 
     def reset(self, torso_pose, head):
         self.calls.append(("reset", np.array(torso_pose), np.array(head)))
@@ -67,9 +69,14 @@ class RecordingLimiter:
 
     def start_hand(self, side, hand, torso_pose):
         self.calls.append(("start", side))
+        self.hands[side] = np.array(hand)
+
+    def carried_hand(self, side, torso_pose):  # by a torso that rests
+        return self.hands[side]
 
     def follow_hand(self, side, target, torso_pose, shoulder, reach, dt, turned_back):
-        return turned_back(self.limit_hand(target, shoulder, reach))
+        self.hands[side] = turned_back(self.limit_hand(target, shoulder, reach))
+        return self.hands[side]
 
     def limit_head(self, target, dt):
         self.head = self.head if target is None else np.array(target)
@@ -77,6 +84,9 @@ class RecordingLimiter:
 
     def near_collision(self, joint_positions, at_targets, with_late_torso):
         return bool(self.near)
+
+    def nearest_to_torso(self, side):  # which is behind the hand
+        return self.to_torso.get(side, np.inf), np.array([1.0, 0.0, 0.0])
 
     def near_arms(self):
         return self.near
