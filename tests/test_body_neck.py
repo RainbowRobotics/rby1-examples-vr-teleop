@@ -13,7 +13,7 @@ from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.xr_frame import XRFrame
 from robot_models import RobotModel
 from test_body_teleoperation import VERSIONS, assert_safe, joint_motion
-from trunk import HANDS_ABOVE_HEADSET, LIFTED, NO_FRONT, OTHER_ORIGIN, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
+from trunk import CARRIED_AWAY, HANDS_ABOVE_HEADSET, LIFTED, NO_FRONT, OTHER_ORIGIN, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
 
 HANGING = (0.05, 0.0, -0.55)
 OUT = {"right_hand": HAND_OUT, "left_hand": HAND_OUT}
@@ -223,6 +223,108 @@ def test_a_headset_that_was_taken_off_needs_right_a_also_at_the_same_height(run)
     s = run(script)
     assert s.followed("squeeze", "a") == set() and s.note_at("told") == LIFTED
     assert s.followed("a") == {"right", "left", "torso"}
+
+
+def headset_beside(forward, left):
+    """Carried from the neck to a place at its own height, tilted a little on the way."""
+    return {"hang": (0.15 + forward, left, -0.10), "mount": (10.0, 60.0, 40.0)}
+
+
+@pytest.mark.parametrize("way", [(0.5, 0.0), (-0.4, 0.0), (0.0, 0.5), (0.0, -0.5), (0.4, 0.35)])
+@pytest.mark.parametrize("held", [GRIPS, {"right_squeeze": 1.0}, {"left_y": True}], ids=["both", "one", "Y"])
+def test_a_headset_that_is_carried_away_at_its_own_height_stops_the_robot(run, way, held):
+    def script(s):
+        yield from put_on(s)
+        yield from s.move(0.4, right_hand=(0.35, 0.0, -0.25), left_hand=(0.35, 0.0, -0.25))
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.hold(1.5, **held)
+        s.mark("away")
+        yield from s.move(1.2, **headset_beside(*way))
+        s.mark("stopped")
+        yield 1.0
+        yield from s.hold(0.2, left_y=False, **NO_GRIPS)
+        s.mark("squeeze")
+        yield from s.hold(1.0, **GRIPS)
+        s.mark("told")
+        yield from s.hold(0.1, **NO_GRIPS)
+        yield from s.move(0.5, hang=(0.15, 0.0, -0.1), mount=(10.0, 40.0, 8.0))
+        yield from put_on(s)
+        s.mark("a")
+        yield from s.hold(1.0, **GRIPS)
+
+    s = run(script)
+    assert s.followed("away", "stopped") and not s.followed("stopped", "a") and s.note_at("told") == CARRIED_AWAY
+    assert s.moved("right", "away", "a")[0] < 0.33  # the headset moves 0.4 to 0.53 m
+    assert s.followed("a") == {"right", "left", "torso"}
+
+
+@pytest.mark.parametrize("motion", [
+    {"xy": (0.0, 0.6)}, {"xy": (0.7, 0.0)}, {"xy": (-0.4, 0.4)},  # steps: the hands come along
+    {"bow_deg": 40.0}, {"body_deg": 40.0}, {"body_deg": -35.0, "bow_deg": 25.0},
+    {"right_hand": (0.1, -0.45, 0.0), "left_hand": (0.1, -0.35, 0.0)}, {"right_hand": (0.0, 0.1, -0.6)},
+    {"hang": (0.15, 0.08, -0.16), "mount": (25.0, 55.0, 0.0)}], ids=str)
+def test_no_work_looks_like_a_headset_that_is_carried_away(run, motion):
+    def script(s):
+        yield from put_on(s)
+        yield from s.move(0.4, right_hand=(0.35, 0.0, -0.25), left_hand=(0.35, 0.0, -0.25))
+        yield from s.hold(2.0, **GRIPS)
+        s.mark("work")
+        start = {name: getattr(s.op, name) for name in motion}
+        yield from s.move(0.8, **motion)
+        yield 0.5
+        yield from s.move(0.8, **start)
+        yield 0.5
+
+    s = run(script)
+    assert all(sent.following == {"right", "left", "torso"} for sent in s.between("work"))
+
+
+def test_a_bow_over_hands_that_stay_is_no_carried_headset():
+    """The hands rest on a table. Without the tilt the way of the headset would count."""
+    from body_input import CarriedAway
+    hands = {side: np.array([0.5, y, 0.9]) for side, y in (("right", -0.2), ("left", 0.2))}
+    for tilts in (True, False):
+        carried, noticed = CarriedAway(), []
+        for angle in np.deg2rad(np.linspace(0, 45, 72)):
+            spine = np.array([np.sin(angle), 0.0, np.cos(angle)])
+            headset = np.array([0.0, 0.0, 0.95]) + 0.5 * spine
+            noticed.append(carried.update(headset, spine if tilts else np.array([0.0, 0.0, 1.0]), hands,
+                                          {"right", "left"}, angle))
+        assert any(noticed) != tilts
+
+
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("turn", [25.0, -25.0])
+def test_the_guessed_shoulders_turn_with_the_chest(run, side, turn):
+    """The operator turns on the spot with the hand kept in front of the shoulder, and so does the robot's hand."""
+    def script(s):
+        yield from put_on(s, hang=(0.05, 0.0, -0.10))
+        yield from s.move(0.4, right_hand=(0.35, 0.0, -0.25), left_hand=(0.35, 0.0, -0.25))
+        yield from s.hold(2.5, **GRIPS)
+        s.mark("turn")
+        yield from s.move(1.0, body_deg=turn)
+        yield 1.5
+
+    s = run(script)
+    def on_chest(sent):
+        return (np.linalg.inv(sent.targets.torso) @ sent.pose(side))[:3, 3]
+    before = [sent for sent in s.sent if sent.time <= s.marks["turn"]][-1]
+    np.testing.assert_allclose(on_chest(s.sent[-1]), on_chest(before), atol=0.02)
+
+
+def test_the_robot_chooses_the_elbows_only_where_nobody_shows_them(run):
+    def script(s):
+        yield from put_on(s)
+        assert {limits.elbow_shown for limits in s.mode.arm_limits.values()} == {False}
+        yield from s.hold(0.2, right_b=True)
+        yield from s.hold(0.3, wear="head", body_tracked=True, right_b=False)
+        yield from s.start()
+
+    s = run(script)
+    assert {limits.elbow_shown for limits in s.mode.arm_limits.values()} == {True}
+    s = run(script, disable={"elbow"})
+    assert {limits.elbow_shown for limits in s.mode.arm_limits.values()} == {False}
 
 
 @pytest.mark.parametrize("held", [GRIPS, NO_GRIPS])

@@ -16,7 +16,7 @@ from recovery import (CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAU
                       WEAR_CHANGED)
 from trunk import BodyTrunk
 
-ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
+arm_version = body_control.arm_version
 
 STILL = 1e-3  # m: the tracking noise of the script
 HAND_FORWARD = (0.35, 0.0, -0.25)
@@ -401,7 +401,7 @@ def test_after_a_loss_the_torso_stops_at_once_and_the_arms_after_a_second(run):
     def last(part):
         return max(sent.time for sent in s.sent if part in sent.following) - s.marks["lost"]
 
-    assert last("torso") < 0.25 and last("right") == pytest.approx(ARM_GRACE_S, abs=0.06)
+    assert last("torso") < 0.25 and last("right") == pytest.approx(BodyTrunk.arm_grace_s, abs=0.06)
     assert all("hold" in elbow.calls for elbow in s.mode.elbows.values())
 
 

@@ -6,19 +6,19 @@ differs, so that no rule can be forgotten in one of the two ways to wear the hea
 import math
 from abc import ABC, abstractmethod
 from dataclasses import replace
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from body_input import (BodyGuard, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state, body_yaw,
-                        head_state)
+from body_input import (BodyGuard, CarriedAway, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state,
+                        body_yaw, controller_state, head_state)
 from grip_control import heading
 from rby1_xr_teleop.core import XrTeleopCore
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
-from rby1_xr_teleop.xr_frame import XRFrame
-from vr_input import OperatorInput
+from rby1_xr_teleop.xr_frame import HeadState, XRFrame
+from vr_input import GRIP_PRESSED, OperatorInput
 
 # Each hand has to be this far in front of the headset at right A. Hands that hang down are behind it, and the robot
 # would bow backwards. Arms of 0.52 m and more pass, also 12 deg off straight. A hand that hangs is at 0.12 m at most,
@@ -43,6 +43,7 @@ TOO_LOW = "The headset is too low. Hang it around your neck, stand upright and t
 HANDS_ABOVE_HEADSET = ("Your hands are too high, or the headset is too low. Hang it around your neck, and hold your hands "
                        "at the height of your shoulders. " + STRETCH_ARMS)
 LIFTED = "The headset was lifted. Hang it around your neck. " + STRETCH_ARMS
+CARRIED_AWAY = ("The headset has moved away from your hands. Hang it around your neck. " + STRETCH_ARMS)
 OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset around your neck. " + STRETCH_ARMS
 
 
@@ -54,6 +55,7 @@ class Trunk(ABC):
     not_seen: str
     lost: str
     warning: str
+    arm_grace_s: float  # how long an arm goes on without the shoulder it is measured from
 
     def __init__(self, core: XrTeleopCore, guard: TrackingGuard):
         self.core, self.guard = core, guard
@@ -112,6 +114,7 @@ class BodyTrunk(Trunk):
     not_seen = "The headset does not see your body. Face forward, then press A"
     lost = "Body lost. Release the grips, then squeeze again"
     warning = "The body was lost or jumped. Release the grips and squeeze again to continue."
+    arm_grace_s = 1.0
 
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
         super().__init__(XrTeleopCore(settings, robot), BodyGuard())
@@ -148,19 +151,39 @@ class HeadsetTrunk(Trunk):
     wear, sees_body = "neck", False
     not_seen = "The headset is not tracked. Hold still, then press A"
     lost = "Headset lost or moved too fast. Release the grips, then squeeze again"
-    warning = "The headset was lost, jumped or was lifted. Release the grips and squeeze again to continue."
+    warning = "The headset was lost, jumped or was taken off. Release the grips and squeeze again to continue."
+    arm_grace_s = 0.0  # it may be in a hand, or on its way there
 
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
-        super().__init__(HeldTorsoCore(settings, robot), HeadsetGuard())
+        super().__init__(HeldTorsoCore(settings, robot, self._turn_of), HeadsetGuard())
         # The headset at the first right A, seen from the operator's front. It may hang askew and look anywhere.
         self._at_a: Optional[Rotation] = None
         # Of the poses. Another one means that the headset has reset its view, or a new VR session, before which it was
         # in the operator's hand. What right A has measured does not hold any longer then.
         self._origin = self._origin_at_a = None
+        self._carried, self._carried_away = CarriedAway(), False  # since right A
 
     def observe(self, operator, now):
         self._origin = operator.origin
-        return self.guard.update(head_state(operator.state.get("head")), operator.measured_at, now)
+        lost = self.guard.update(head_state(operator.state.get("head")), operator.measured_at, now)
+        if self._at_a is None or not self.guard.usable:
+            self._carried.forget()
+        elif self._leaves_the_hands(operator, now):
+            self._carried_away = lost = True
+            self.guard.start_anew()
+        return lost
+
+    def _leaves_the_hands(self, operator: OperatorInput, now: float) -> bool:
+        hands, holding = {}, set()
+        for side in operator.tracked & operator.state["hands"].keys():
+            hand = operator.state["hands"][side]
+            controller = controller_state(hand, grip=False)
+            if controller is not None:
+                hands[side] = controller.position
+            if hand["buttons"]["grip"] > GRIP_PRESSED or side == "left" and hand["buttons"]["secondaryButton"]:
+                holding.add(side)
+        spine = self._change_since_a(self.guard.pose)[:, 2]
+        return self._carried.update(self.guard.pose.position, spine, hands, holding, now)
 
     def devices(self, operator, arms_in_grace):
         # The headset gives both shoulders, so an arm in its grace keeps it from the other one too. Without a headset
@@ -173,7 +196,10 @@ class HeadsetTrunk(Trunk):
 
     def turn(self):
         head = self.core.last_frame.head
-        return math.nan if head is None else float(heading(self._change_since_a(head)))
+        return math.nan if head is None else self._turn_of(head)
+
+    def _turn_of(self, head) -> float:
+        return 0.0 if self._at_a is None else float(heading(self._change_since_a(head)))
 
     def _change_since_a(self, head) -> np.ndarray:
         """How the trunk has turned. The way the headset hangs is in both poses and drops out."""
@@ -184,6 +210,8 @@ class HeadsetTrunk(Trunk):
             return OTHER_ORIGIN
         if self.guard.lifted:
             return LIFTED
+        if self._carried_away:
+            return CARRIED_AWAY
         return TOO_LOW if self.guard.is_too_low() else None
 
     def refuses_start(self, frame):
@@ -206,6 +234,7 @@ class HeadsetTrunk(Trunk):
     def first_right_a_done(self):
         self._at_a = Rotation.from_quat(self.core.last_frame.head.orientation)
         self._origin_at_a = self._origin
+        self._carried_away = False
         self.guard.remember_height()
 
     def robot_has_moved(self):
@@ -228,14 +257,31 @@ class HeadsetTrunk(Trunk):
         return replace(frame, body=body_facing(heading(self._change_since_a(frame.head))))
 
     def forget(self):
-        self._at_a = None
+        self._at_a, self._carried_away = None, False
         self.guard.forget_height()
 
 
 class HeldTorsoCore(XrTeleopCore):
-    """The core with a torso that only moves while BodyControl lets it: torso_source has no effect around the neck."""
+    """The core with a torso that only moves while BodyControl lets it: torso_source has no effect around the neck.
+
+    And with shoulders that turn with the chest: the core puts them beside the headset as if the operator always faced the
+    same way.
+    """
 
     torso_may_follow = False
+
+    def __init__(self, settings: XrTeleopSettings, robot: RobotInfo, turn_of: Callable[[HeadState], float]):
+        """`turn_of`: how far the operator has turned since right A (rad, to the left), from the headset."""
+        super().__init__(settings, robot)
+        self._turn_of = turn_of
+
+    def _update_arm_absolute(self, side, frame, *rest):
+        if frame.head is not None:  # which counts for nothing else here
+            forward, outward, up = self.settings.neck_shoulder_offset
+            offset = np.array([forward, outward if side == "left" else -outward, up])
+            turned = Rotation.from_euler("z", self._turn_of(frame.head)).apply(offset)
+            frame = replace(frame, head=replace(frame.head, position=frame.head.position + turned - offset))
+        super()._update_arm_absolute(side, frame, *rest)
 
     def _torso_engage_allowed(self) -> bool:
         if not self.torso_may_follow:

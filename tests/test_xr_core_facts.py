@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from fake_robot import translation
+from rby1_xr_teleop.core import XrTeleopCore
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
@@ -228,7 +229,7 @@ def test_torso_source_does_not_hold_the_torso_in_the_neck_mode():
 def test_the_torso_of_the_neck_mode_can_be_held_and_forgets_the_pause():
     from trunk import HeldTorsoCore
     s = CoreSession(**NECK)
-    s.core = HeldTorsoCore(XrTeleopSettings(**NECK), RobotInfo())
+    s.core = HeldTorsoCore(XrTeleopSettings(**NECK), RobotInfo(), turn_of=lambda head: 0.0)
     s.core.reset(s.robot.state)
     s.step = s.core.step
     s.start()
@@ -244,6 +245,27 @@ def test_the_torso_of_the_neck_mode_can_be_held_and_forgets_the_pause():
     s.move(0.5, xy=(1.0, 0.0))
     s.core.torso_may_follow = True
     np.testing.assert_allclose(position(s.hold(1.0).torso), held, atol=1e-9)
+
+
+def test_the_place_of_the_headset_only_gives_the_arms_their_shoulders():
+    # HeldTorsoCore moves it to turn the shoulders.
+    class MovedHeadset(XrTeleopCore):
+        def _update_arm_absolute(self, side, frame, *rest):
+            head = replace(frame.head, position=frame.head.position + [0.1, 0.0, 0.05])
+            super()._update_arm_absolute(side, replace(frame, head=head), *rest)
+
+    commands = []
+    for core, offset in ((MovedHeadset, [-0.05, 0.2, -0.15]), (XrTeleopCore, [0.05, 0.2, -0.10])):
+        s = CoreSession(**NECK, neck_shoulder_offset=offset)
+        s.core = core(XrTeleopSettings(**NECK, neck_shoulder_offset=offset), RobotInfo())
+        s.core.reset(s.robot.state)
+        s.step = s.core.step
+        s.start()
+        s.hold(0.5, **GRIPS)
+        s.move(0.5, lean=(0.2, 0.1), right_hand=(0.3, 0.1, -0.1))
+        commands.append(s.hold(2.0))
+    np.testing.assert_allclose(commands[0].right_ee, commands[1].right_ee, atol=1e-9)
+    np.testing.assert_allclose(commands[0].left_ee, commands[1].left_ee, atol=1e-9)
 
 
 def test_hanging_hands_turn_the_front_of_the_neck_mode_around_but_a_line_of_shoulders_goes_first():

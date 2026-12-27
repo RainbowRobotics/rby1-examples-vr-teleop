@@ -42,7 +42,6 @@ ARRIVAL_CHECK_S, READY_ATTEMPTS = 0.15, 3
 AT_REST_M, AT_REST_TURN = 0.01, math.radians(3)  # of a hand during the check
 READY_WITHIN_M = 0.05  # of a hand from its place in front of the chest
 TAKE_OVER_TIMEOUT_S = 2.0  # for a fresh state and a visible body after the ready pose
-ARM_GRACE_S = 1.0  # how long an arm goes on without the shoulder it is measured from
 MAX_STATE_AGE_S = 0.2
 MAX_COMMAND_STEP_S = 0.1  # a late command must not make up for the time it missed
 # The core turns the operator's motion the way it was at right A. From a body that has turned since, a bow would tilt
@@ -271,7 +270,7 @@ class BodyControl(ControlMode):
         if self._following or self._drives:
             self._warn("trunk", self.trunk.warning)
         for side in self._following & set(self.arms):
-            self._arm_deadline.setdefault(side, self.guard.last_good + ARM_GRACE_S)
+            self._arm_deadline.setdefault(side, self.guard.last_good + self.trunk.arm_grace_s)
         for elbow in self.elbows.values():
             elbow.hold()
         self._locked.add("torso")

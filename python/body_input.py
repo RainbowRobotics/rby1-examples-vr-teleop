@@ -48,6 +48,13 @@ MAX_HEADSET_DROP_M = 0.35
 # Below this nothing goes on either. The torso of the robot goes down by 0.34 m at most, so a deeper crouch would move
 # nothing.
 LOWEST_HEADSET_M = 0.50
+# A headset that is carried away at its own height, seen over the last moment. A chest that leans takes it along by the
+# tilt times its height above the hips, and a chest that walks takes the hands along too. In the scripted work around
+# the body nothing else moved it by more than 0.16 m while the hands stayed.
+CARRIED_WINDOW_S = 1.5
+HEADSET_ABOVE_HIPS_M = 0.45
+MAX_CARRIED_M = 0.20
+HAND_COMES_ALONG = 0.35  # a hand that moves this share of the way in the same direction
 # Less than what a headset at rest changes by. Behind the low-pass of vr_input.py a pose that is repeated only comes
 # closer and closer to the last one.
 SAME_POSE = 1e-6  # m, and for each number of a quaternion
@@ -274,6 +281,35 @@ class HeadsetGuard(TrackingGuard):
             return False
         self.lifted |= self._rise() > MAX_HEADSET_RISE_M
         return not -LOWEST_HEADSET_M <= self._rise() <= MAX_HEADSET_RISE_M
+
+
+class CarriedAway:
+    """Notices a headset that leaves the neck without getting higher, by the hands that hold the grips and stay."""
+
+    def __init__(self):
+        self._seen = deque()  # (time, headset, spine, hands), horizontal
+        self._holding = set()
+
+    def forget(self) -> None:
+        self._seen.clear()
+
+    def update(self, headset: np.ndarray, spine: np.ndarray, hands: dict, holding: set, now: float) -> bool:
+        """`headset` and `hands` (side -> place) are in the room, `spine` is the unit vector up along the trunk, as if
+        the headset still hung there. `holding` are the sides that have to stay for it.
+        """
+        if not holding <= self._holding:  # before this squeeze the headset may have been on its way to the neck
+            self._seen.clear()
+        self._holding = set(holding)
+        while self._seen and now - self._seen[0][0] > CARRIED_WINDOW_S:
+            self._seen.popleft()
+        self._seen.append((now, headset[:2], spine[:2], {side: hand[:2] for side, hand in hands.items()}))
+        _, headset_before, spine_before, hands_before = self._seen[0]
+        way, lean = headset[:2] - headset_before, HEADSET_ABOVE_HIPS_M * (spine[:2] - spine_before)
+        way = way - np.clip(way @ lean / max(lean @ lean, 1e-9), 0.0, 1.0) * lean
+        distance = np.linalg.norm(way)
+        if distance <= MAX_CARRIED_M or not holding or not holding <= hands.keys() & hands_before.keys():
+            return False
+        return all(abs((hands[side][:2] - hands_before[side]) @ way) < HAND_COMES_ALONG * distance**2 for side in holding)
 
 
 class BodyGuard(TrackingGuard):
