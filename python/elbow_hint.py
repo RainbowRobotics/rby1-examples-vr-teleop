@@ -234,7 +234,8 @@ class ArmGeometry:
         return max(0.0, beyond.max())
 
     def _swivels_at_limits(self, hand: np.ndarray) -> list:
-        """The elbow angles at which arm_1, arm_5 or arm_6 is at a limit. The others can turn half a turn both ways.
+        """The elbow angles at which a joint is at a limit. arm_4, and arm_0 and arm_2 with a hint for the elbow, can turn
+        half a turn both ways.
 
         Each limit is a certain angle between a direction that stays and one that turns with the elbow. Its cosine is
         a sine wave over the elbow angle.
@@ -249,6 +250,15 @@ class ArmGeometry:
         # The axis of arm_5 is square to that of arm_4. Seen from the hand it depends on arm_6 alone.
         directions += [(hand[:3, :3] @ self.axes[6].rotation(-limit) @ self.axes[5].direction, forearm_axis, 0.0)
                        for limit in (self.lower[6], self.upper[6])]
+        # The axis of arm_1 is square to those of arm_0 and arm_2, and each of these decides alone where it is: seen from
+        # the chest, and seen from the upper arm.
+        first, second, third = self.axes[:3]
+        if 0 in self.limits.joints:
+            directions += [(first.rotation(limit) @ second.direction, upper_arm_axis, 0.0)
+                           for limit in (self.lower[0], self.upper[0])]
+        if 2 in self.limits.joints:
+            directions += [(first.direction, third.rotation(-limit) @ second.direction, 0.0)
+                           for limit in (self.lower[2], self.upper[2])]
         angles = []
         for staying, turning, wanted in directions:
             along, to_elbow, across = turning @ at_rest

@@ -570,10 +570,13 @@ def test_a_wrist_does_not_wind_up(side):
 
 
 @every_arm
-def test_the_elbow_keeps_a_wanted_angle_only_within_the_limits_of_the_command(wrist, side):
+@pytest.mark.parametrize("shown", [True, False])
+def test_the_elbow_keeps_a_wanted_angle_only_within_the_limits_of_the_command(wrist, side, shown):
     """The robot turns the elbow for the hand, so the predicted posture has to do it as well."""
     rig, rng = Rig(wrist, side), np.random.default_rng(2)
-    lower, upper = np.maximum(rig.limits.lower, -1.6), np.minimum(rig.limits.upper, 1.6)
+    rig.limits.guide_elbow(shown)
+    farthest = 1.6 if shown else np.array([2.6, 1.6, 2.6, 1.6, 1.6, 1.6, 1.6])  # past the limits of arm_0 and arm_2
+    lower, upper = np.maximum(rig.limits.lower, -farthest), np.minimum(rig.limits.upper, farthest)
     lower[3] = rig.limits.lower[3]
     turned, chest = 0, np.linalg.inv(rig.torso)
     for _ in range(200):

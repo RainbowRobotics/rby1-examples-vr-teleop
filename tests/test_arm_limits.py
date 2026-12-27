@@ -128,10 +128,26 @@ def test_the_wrist_decides_and_not_the_letter_of_the_model():
         assert limits == expected, (name, version)
 
 
-@pytest.fixture(params=[(wrist, side) for wrist in ("1.2", "1.3") for side in ("right", "left")], ids="-".join)
+def test_an_upper_arm_whose_elbow_is_not_shown_cannot_turn_over():
+    for wrist in ("1.2", "1.3"):
+        for side in ("right", "left"):
+            limits = ArmLimits(*arm_model.load(wrist), side)
+            with_elbow = limits.for_command()
+            limits.guide_elbow(shown=False)
+            expected = {f"{side}_arm_0": (-120, 90), f"{side}_arm_2": (-90, 90)}  # backward is the same on both sides
+            assert {name: tuple(np.rad2deg([lower, upper]).round(3)) for name, lower, upper in limits.for_command()
+                    if name in expected} == expected
+            limits.guide_elbow(shown=True)
+            assert limits.for_command() == with_elbow and not expected.keys() & {name for name, _, _ in with_elbow}
+
+
+@pytest.fixture(params=[(wrist, side, shown) for wrist in ("1.2", "1.3") for side in ("right", "left")
+                        for shown in (True, False)], ids=lambda which: "-".join(map(str, which)))
 def limits(request):
-    wrist, side = request.param
-    return ArmLimits(*arm_model.load(wrist), side)
+    wrist, side, shown = request.param
+    limits = ArmLimits(*arm_model.load(wrist), side)
+    limits.guide_elbow(shown)
+    return limits
 
 
 def limits_now(limits):

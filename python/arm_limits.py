@@ -17,7 +17,12 @@ ARM_3_RANGE = (-2.6, -0.5)
 # alike. The wrist of version 1.3 has no such posture. So the wrist decides here, and not the letter of the model.
 ALIGNED_WRIST_ARM_3_RANGE = (-2.6, -np.deg2rad(45))
 ALIGNED_WRIST_ARM_5_RANGE = (np.deg2rad(15), np.deg2rad(110))
-MIRRORED_JOINTS = (0, 1, 2, 4, 6)  # the left arm turns the other way
+# Where nobody shows the robot an elbow, a hand close to the body can turn the upper arm over: arm_0 and arm_2 go half a
+# turn, the elbow stands above or behind the shoulder, and no motion of the hand brings it back. Within these limits it
+# comes back by itself. They are the best of nine that were compared with scripted operators, and the hands came as close
+# to their targets as without them.
+OWN_ELBOW_RANGES = {0: (-np.deg2rad(120), np.deg2rad(90)), 2: (-np.deg2rad(90), np.deg2rad(90))}
+MIRRORED_JOINTS = (1, 2, 4, 6)  # the left arm turns the other way; arm_0 swings both upper arms backward
 
 # Hand targets keep arm_3 this far from its limits (rad). A straighter arm would stand at the limit, and with an arm
 # that is folded farther the elbow wanders while the hand keeps its place.
@@ -36,6 +41,7 @@ class ArmLimits:
 
     def __init__(self, dyn_robot, joint_names: list, side: str):
         joint_names = list(joint_names)
+        self._side = side
         self.names = [f"{side}_arm_{i}" for i in range(7)]
         indices = [joint_names.index(name) for name in self.names]
         state = dyn_robot.make_state([f"link_{side}_arm_0", f"link_{side}_arm_6"], joint_names)
@@ -55,21 +61,26 @@ class ArmLimits:
 
         self._model_lower, self._model_upper, self.speed = (np.array(limit(state), dtype=float)[indices] for limit in (
             dyn_robot.get_limit_q_lower, dyn_robot.get_limit_q_upper, dyn_robot.get_limit_qdot_upper))
-        ranges = {1: (ARM_1_LOWEST, np.inf), 3: ARM_3_RANGE}
+        self._ranges = {1: (ARM_1_LOWEST, np.inf), 3: ARM_3_RANGE}
         if self.wrist_can_align:
-            ranges.update({3: ALIGNED_WRIST_ARM_3_RANGE, 5: ALIGNED_WRIST_ARM_5_RANGE})
-        self._joints = sorted(ranges)
+            self._ranges.update({3: ALIGNED_WRIST_ARM_3_RANGE, 5: ALIGNED_WRIST_ARM_5_RANGE})
+        self.guide_elbow(shown=True)
+        # The shortest and the longest distance between shoulder and wrist for a hand target (m).
+        self.folded_reach = at_arm_3(self._lowest[3] + FOLDED_MARGIN)
+        self.stretched_reach = at_arm_3(self._highest[3] - STRETCHED_MARGIN)
+
+    def guide_elbow(self, shown: bool) -> None:
+        """Call at right A. `shown`: the commands name an elbow. Otherwise the robot chooses it, within narrower limits."""
+        ranges = self._ranges if shown else {**self._ranges, **OWN_ELBOW_RANGES}
+        self.joints = sorted(ranges)  # those with a limit in the command
         # Where the arm may be for good, and what holds now.
         self._lowest, self._highest = self._model_lower.copy(), self._model_upper.copy()
         for joint, (lower, upper) in ranges.items():
-            if side == "left" and joint in MIRRORED_JOINTS:
+            if self._side == "left" and joint in MIRRORED_JOINTS:
                 lower, upper = -upper, -lower
             self._lowest[joint] = max(lower, self._lowest[joint])
             self._highest[joint] = min(upper, self._highest[joint])
         self.lower, self.upper = self._lowest.copy(), self._highest.copy()
-        # The shortest and the longest distance between shoulder and wrist for a hand target (m).
-        self.folded_reach = at_arm_3(self._lowest[3] + FOLDED_MARGIN)
-        self.stretched_reach = at_arm_3(self._highest[3] - STRETCHED_MARGIN)
 
     def start(self, joints: np.ndarray) -> None:
         """The robot begins again from these measured joints. One that is outside gets a limit just beyond it."""
@@ -88,7 +99,7 @@ class ArmLimits:
 
     def for_command(self) -> list:
         """(name, lower, upper) of each limited joint, for add_joint_limit()."""
-        return [(self.names[joint], float(self.lower[joint]), float(self.upper[joint])) for joint in self._joints]
+        return [(self.names[joint], float(self.lower[joint]), float(self.upper[joint])) for joint in self.joints]
 
     def is_straight(self, measured: np.ndarray) -> bool:
         """Straighter than for_command() lets the arm be for good. Such an arm is at a singular posture, or has to pass
@@ -99,4 +110,4 @@ class ArmLimits:
     def is_reached(self, planned: np.ndarray) -> bool:
         """Whether a limited joint stands at the end of its range."""
         beyond = np.maximum(self._lowest + AT_LIMIT - planned, planned - self._highest + AT_LIMIT)
-        return bool(beyond[self._joints].max() > 0)
+        return bool(beyond[self.joints].max() > 0)

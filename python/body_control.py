@@ -330,6 +330,8 @@ class BodyControl(ControlMode):
         self._stop_pressed = False
         self.trunk = self.trunks[operator.wear]
         self.trunk.forget()
+        for side, limits in self.arm_limits.items():
+            limits.guide_elbow(shown=side in self.elbows)
         self._stop_following()
         try:
             problem = self._measure_arms(read_state, next_operator)

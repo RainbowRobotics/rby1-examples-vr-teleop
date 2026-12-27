@@ -96,7 +96,10 @@ class RecordingArmLimits:
     straight = frozenset()
 
     def __init__(self, dyn_robot, joint_names, side):
-        self.side, self.calls = side, []
+        self.side, self.calls, self.elbow_shown = side, [], None
+
+    def guide_elbow(self, shown):
+        self.elbow_shown = shown
 
     def start(self, joints):
         self.calls.append("start")
