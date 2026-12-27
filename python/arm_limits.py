@@ -19,8 +19,9 @@ ALIGNED_WRIST_ARM_3_RANGE = (-2.6, -np.deg2rad(45))
 ALIGNED_WRIST_ARM_5_RANGE = (np.deg2rad(15), np.deg2rad(110))
 # Where nobody shows the robot an elbow, a hand close to the body can turn the upper arm over: arm_0 and arm_2 go half a
 # turn, the elbow stands above or behind the shoulder, and no motion of the hand brings it back. Within these limits it
-# comes back by itself. They are the best of nine that were compared with scripted operators, and the hands came as close
-# to their targets as without them.
+# mostly comes back by itself. After a fast motion over or behind the shoulder it can still stay away: see ArmWatch.stuck.
+# They are the best of nine that were compared with scripted operators, and the hands came as close to their targets as
+# without them.
 OWN_ELBOW_RANGES = {0: (-np.deg2rad(120), np.deg2rad(90)), 2: (-np.deg2rad(90), np.deg2rad(90))}
 MIRRORED_JOINTS = (1, 2, 4, 6)  # the left arm turns the other way; arm_0 swings both upper arms backward
 

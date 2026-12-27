@@ -74,6 +74,8 @@ BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you fre
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
 NEAR_SINGULAR = "An arm is close to a posture in which the robot stops itself. Move that hand back"
 ARM_TURNED_OVER = "An arm has turned over. Press right B, then stretch both arms straight forward and press A"
+ARM_IS_STUCK = ("An arm does not get to your hand. Press right B, look at the robot, then stretch both arms straight "
+                "forward and press A")
 HAND_STAYS_BEHIND = "A hand stays behind: its arm is at the end of its range. Bring your hand lower or closer"
 
 # Links of the dynamics state, by their index.
@@ -629,6 +631,8 @@ class BodyControl(ControlMode):
         watches = [self.watches[side] for side in self._following & set(SIDES)]
         if any(watch.turned_over(now) for watch in watches):
             return ARM_TURNED_OVER
+        if any(watch.stuck(now) for watch in watches):
+            return ARM_IS_STUCK
         if any(watch.left_behind(now) for watch in watches):  # first, because it says more about the same posture
             return HAND_STAYS_BEHIND
         if any(watch.near_singular(now) for watch in watches):
@@ -750,9 +754,12 @@ class BodyControl(ControlMode):
     def command_sent(self, feedback) -> bool:
         now = time.monotonic()
         for side, watch in self.watches.items():
-            off = self._hand_in_base(side)[:3, 3] - self.robot.pose(HAND[side])[:3, 3]
+            sent, hand = self._hand_in_base(side), self.robot.pose(HAND[side])[:3, 3]
             was_near_singular = watch.near_singular(now)
-            watch.answered(arm_report(feedback, side), float(np.linalg.norm(off)), now)
+            watch.answered(arm_report(feedback, side), float(np.linalg.norm(sent[:3, 3] - hand)), now)
+            if side in self._following:
+                watch.follows(hand, sent[:3, 3],
+                              lambda: self.target_posture.reaches(side, sent, self.robot.pose(TORSO)), now)
             if watch.near_singular(now) and not was_near_singular:
                 logging.warning(f"{side}_arm: {NEAR_SINGULAR}")
         follows = self._recovery.answered(finished_parts(feedback))

@@ -4,7 +4,8 @@ import pytest
 
 import arm_model
 from arm_limits import ArmLimits
-from arm_watch import LEFT_BEHIND_M, LEFT_BEHIND_S, TURNED_OVER_M, TURNED_OVER_S, WARNING_S, ArmWatch
+from arm_watch import (LEFT_BEHIND_M, LEFT_BEHIND_S, PATH_S, STUCK_M, STUCK_S, TURNED_OVER_M, TURNED_OVER_S, WARNING_S,
+                       ArmWatch)
 from command_feedback import ArmReport, arm_report
 from fake_robot import command_feedback
 
@@ -94,6 +95,28 @@ def test_an_arm_has_turned_over_when_it_stays_so_and_does_not_reach_its_target(w
         assert watch.turned_over(now) == (over and now > TURNED_OVER_S)
     watch.answered(ArmReport(READY, 100.0), off, now)
     assert not watch.turned_over(now)
+
+
+def stuck_at(watch, hand, target, in_reach=True):
+    """`hand` and `target`: time (s) -> x (m). Returns when the arm counted as stuck."""
+    for now in np.arange(0.0, STUCK_S + 2.0, PERIOD_S):
+        watch.follows(np.array([hand(now), 0.0, 0.0]), np.array([target(now), 0.0, 0.0]), lambda: in_reach, now)
+        if watch.stuck(now):
+            return now
+    return None
+
+
+@pytest.mark.parametrize("hand, target, in_reach, stuck", [
+    (lambda t: 0.0, lambda t: STUCK_M + 0.01, True, True),
+    (lambda t: 0.0, lambda t: STUCK_M - 0.01, True, False),
+    (lambda t: 0.0, lambda t: STUCK_M + 0.01, False, False),  # too high, or behind the back
+    (lambda t: 0.4 * (t - 0.8 * PATH_S), lambda t: 0.4 * t, True, False),  # late, on the way of its target
+    (lambda t: 0.4 * (t - PATH_S) - STUCK_M - 0.02, lambda t: 0.4 * t, True, True)])
+def test_an_arm_is_stuck_when_it_stays_away_from_where_it_could_be(watch, hand, target, in_reach, stuck):
+    at = stuck_at(watch, hand, target, in_reach)
+    assert (at is not None) == stuck and (at is None or STUCK_S < at < STUCK_S + 0.1)
+    watch.before_command(READY, starts=True, now=10.0)
+    assert not watch.stuck(10.0)
 
 
 def test_the_report_of_an_arm_is_read_from_the_feedback():

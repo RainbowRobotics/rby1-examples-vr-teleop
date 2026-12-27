@@ -129,6 +129,8 @@ class RecordingArmLimits:
 
 
 class MeasuredPosture:
+    out_of_reach = frozenset()  # sides
+
     def __init__(self, dyn_robot, joint_names, torso_reach, arm_limits):
         pass
 
@@ -137,6 +139,9 @@ class MeasuredPosture:
 
     def turned_back(self, side, hand, measured, torso_measured):
         return hand
+
+    def reaches(self, side, hand, torso_measured):
+        return side not in self.out_of_reach
 
 
 class RecordingElbow:

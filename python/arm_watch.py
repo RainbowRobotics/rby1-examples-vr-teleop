@@ -1,6 +1,7 @@
 """Listens to what the robot reports about an arm: closes its limits and notices what the operator has to know."""
 import math
-from typing import Optional
+from collections import deque
+from typing import Callable, Optional
 
 import numpy as np
 
@@ -16,6 +17,9 @@ LEFT_BEHIND_M, LEFT_BEHIND_S = 0.05, 0.5
 # robot does not find the way back while the hand goes on. A raised arm looks the same, but its hand is at its target.
 TURNED_OVER = {0: math.radians(150), 2: math.radians(130)}
 TURNED_OVER_M, TURNED_OVER_S = 0.10, 2.0
+# After a fast motion over or behind the shoulder an arm can also get stuck in other postures. An arm that is only slow
+# is close to where its target has just been, and arrives before that.
+STUCK_M, STUCK_S, PATH_S = 0.10, 3.0, 1.0
 
 
 class Lasting:
@@ -49,6 +53,8 @@ class ArmWatch:
         self._reported_at = -math.inf
         self.left_behind = Lasting(LEFT_BEHIND_S)  # at the end of its range, it cannot bring the hand to its target
         self.turned_over = Lasting(TURNED_OVER_S)
+        self.stuck = Lasting(STUCK_S)  # away from a place that it can reach
+        self._path = deque()  # (time, place) of the targets of the last moment
 
     def before_command(self, measured: np.ndarray, starts: bool, now: float) -> None:
         """Sets the limits of the next command. `starts`: the robot will plan from the measured joints again."""
@@ -73,6 +79,19 @@ class ArmWatch:
         self.left_behind.update(self.limits.is_reached(report.planned) and hand_off_m >= LEFT_BEHIND_M, now)
         half_a_turn = any(abs(report.planned[joint]) > angle for joint, angle in TURNED_OVER.items())
         self.turned_over.update(half_a_turn and hand_off_m >= TURNED_OVER_M, now)
+
+    def follows(self, hand: np.ndarray, target: np.ndarray, in_reach: Callable[[], bool], now: float) -> None:
+        """Call with every target of a hand that follows: where the measured hand is, and where it was sent."""
+        self._path.append((now, target))
+        while now - self._path[0][0] > PATH_S:
+            self._path.popleft()
+        off = min(np.linalg.norm(place - hand) for _, place in self._path)
+        self.stuck.update(off > STUCK_M and in_reach(), now)
+
+    @property
+    def planned(self) -> Optional[np.ndarray]:
+        """The joints that the robot plans with, or None before its first answer."""
+        return None if self._report is None else self._report.planned
 
     def near_singular(self, now: float) -> bool:
         return now - self._near_singular_at < WARNING_S

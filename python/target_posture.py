@@ -56,6 +56,10 @@ class TargetPosture:
         turned = arm.turned_back(on_chest, arm.swivel(now), now)
         return hand if turned is on_chest else torso_measured @ turned
 
+    def reaches(self, side: str, hand: np.ndarray, torso_measured: np.ndarray) -> bool:
+        """Whether the arm could bring its hand to this place. Both poses in the base frame."""
+        return self.arms[side].reaches(np.linalg.inv(torso_measured) @ hand)
+
     def _with_hands(self, joints: np.ndarray, chest: np.ndarray, hands: dict, elbow_angles: dict) -> np.ndarray:
         for side, (reference, hand) in hands.items():
             arm = self.arms[side]

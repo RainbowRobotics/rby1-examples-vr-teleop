@@ -8,8 +8,10 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from arm_watch import TURNED_OVER_S, WARNING_S
-from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
+from arm_watch import PATH_S, STUCK_S, TURNED_OVER_S, WARNING_S
+from body_command import NEAR_COLLISION_M
+from body_session import (GRIPS, NO_GRIPS, BodySession, MeasuredPosture, RecordingArmLimits, RecordingLimiter,
+                          body_control)
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from late_arm import BRAKES_WITHIN_M, HOLDS_S, STOP_AHEAD_M
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
@@ -1525,6 +1527,29 @@ def test_a_hand_that_its_arm_cannot_follow_is_explained(run, monkeypatch):
     s = run(script)
     assert s.note_at("something in the way") is None and s.note_at("a moment") is None
     assert s.note_at("behind") == body_control.HAND_STAYS_BEHIND and s.note_at("back") is None
+
+
+@pytest.mark.parametrize("out_of_reach", [set(), {"right"}])
+def test_the_operator_is_told_how_to_free_an_arm_that_is_stuck(run, monkeypatch, out_of_reach):
+    monkeypatch.setattr(MeasuredPosture, "out_of_reach", out_of_reach)
+    monkeypatch.setattr(RecordingArmLimits, "at_limit", {"right"})  # the other note says more only at first
+
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        hold_back(s, RIGHT_ARM)
+        yield from s.move(0.5, right_hand=np.add(HAND_REST, (0.2, 0.0, 0.0)))
+        yield 1.0
+        s.mark("a moment")
+        yield STUCK_S + PATH_S - 0.5
+        s.mark("stuck")
+        yield from s.hold(0.2, right_squeeze=0.0)
+        s.mark("let go")
+
+    s = run(script)
+    assert s.note_at("a moment") == body_control.HAND_STAYS_BEHIND
+    assert s.note_at("stuck") == (body_control.HAND_STAYS_BEHIND if out_of_reach else body_control.ARM_IS_STUCK)
+    assert s.note_at("let go") == body_control.ARM_WILL_MOVE
 
 
 @pytest.mark.parametrize("angle, in_the_way, told", [(150.0, True, True), (-150.0, True, True), (150.0, False, False),

@@ -201,7 +201,8 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
 | "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
-| "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest |
+| "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest. If the robot's hand still stays behind when yours is back in front, press right B, look at the robot, stretch both arms forward, press right A |
+| "An arm does not get to your hand" | your hand has been within its reach for some seconds, but the arm is held by one of its joints. Press right B, look at the way to the ready pose, stretch both arms forward, press right A |
 | "An arm has turned over" | its elbow is on the wrong side and does not come back by itself. Press right B, stretch both arms forward, press right A: the arm goes to the ready pose. Look for its way first. It can happen after your hand was behind, above or beside your shoulder |
 | "An arm is close to a posture in which the robot stops itself" | move that hand back the way it came. It can also appear for a raised, nearly straight arm that is not in danger |
 | "The robot stopped following: ..." | the robot itself ended the command of the named part, for the fourth time within a minute. Stretch both arms forward and press right A to start again from the ready pose |

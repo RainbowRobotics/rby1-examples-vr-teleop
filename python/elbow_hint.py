@@ -36,6 +36,7 @@ WOUND_FOLLOWED, WOUND_FADED = np.deg2rad(70), np.deg2rad(90)
 LOAD_MOVING, LOAD_FOLLOWED, LOAD_FADED = 0.1, 0.3, 0.6
 FADE_BACK_S = 0.5
 SHORT_GAP_S = 0.2
+REACHED_M = 0.02
 CLIP_HALVINGS = 5  # the angle stops within 1/32 of one step of the limit
 ROUNDING = 1e-6  # rad
 
@@ -226,6 +227,11 @@ class ArmGeometry:
                     if beyond <= ROUNDING:
                         break
         return np.minimum(np.maximum(joints, self.lower), self.upper)
+
+    def reaches(self, hand: np.ndarray) -> bool:
+        """Whether the arm could bring the hand to this place, whatever posture it has now."""
+        joints = self.joints_within_limits(hand, self.swivel(self.fixed_posture), self.fixed_posture)
+        return joints is not None and np.linalg.norm(self.elbow_and_wrist(joints)[1] - hand[:3, 3]) < REACHED_M
 
     def _beyond_limits(self, joints: np.ndarray) -> float:
         """The elbow angle does not change arm_3."""

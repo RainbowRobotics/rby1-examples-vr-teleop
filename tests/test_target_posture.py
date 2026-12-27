@@ -69,6 +69,19 @@ def test_a_torso_that_is_nearly_there_is_not_late(robot, posture, shift, turn_de
     assert posture.on_the_way(q, robot.pose(q), target, on_the_chest, {})[1] is None, "they come with the torso"
 
 
+@pytest.mark.parametrize("shown", [True, False])
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("place, reaches", [
+    ({}, True), ({"arm_1": 40, "arm_3": -60}, True), ({"arm_0": 60, "arm_3": -110}, True),
+    ({"arm_0": -40, "arm_3": -5}, False), ({"arm_3": -165}, False)])  # too far, too close
+def test_whether_an_arm_reaches_a_place_does_not_depend_on_where_it_is(robot, posture, side, shown, place, reaches):
+    outward = -1 if side == "right" else 1
+    degrees = {f"{side}_{joint}": angle * (outward if joint == "arm_1" else 1) for joint, angle in place.items()}
+    q = robot.ready(**degrees)
+    posture.arms[side].limits.guide_elbow(shown)
+    assert posture.reaches(side, robot.pose(q, f"link_{side}_arm_6"), robot.pose(q)) == reaches
+
+
 @pytest.mark.parametrize("side", ["right", "left"])
 def test_a_hand_that_turns_too_far_keeps_its_place(robot, posture, side):
     q, arm = robot.ready(), posture.arms[side]
