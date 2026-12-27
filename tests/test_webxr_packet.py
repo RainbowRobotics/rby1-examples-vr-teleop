@@ -1,15 +1,17 @@
 """The browser's axes, signs and timing against what vr_input.py and main.py expect."""
 import json
 import math
+import re
 import socket
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
 from fake_robot import teleop
-from vr_input import VRInput
+from vr_input import GRIP_PRESSED, VRInput
 from webxr_check import HeadsetCheck, arm_motion
 from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_X, STICK_Y, TRIGGER, FrameClock, PacketConverter,
                           controller_pose, parse_pose)
@@ -408,6 +410,12 @@ def test_check_mode_begins_again_after_the_headset_has_slept():
     check.add(frame(90.0), 90.0, 0.01)
     check.event("VR ended")
     assert lines[-1] == "input paused: VR ended", "on the face there is nothing to say about the neck"
+
+
+def test_the_page_takes_the_same_grip_for_pressed():
+    """It cannot import the number, and signals a refused squeeze where vr_input.py sees one."""
+    page = Path(teleop.__file__).with_name("webxr_page") / "index.html"
+    assert re.findall(r"GRIP_PRESSED = ([\d.]+)", page.read_text()) == [str(GRIP_PRESSED)]
 
 
 def test_check_mode_reports_the_slide_direction():

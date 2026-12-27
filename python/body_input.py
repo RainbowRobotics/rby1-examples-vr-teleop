@@ -14,10 +14,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from rby1_xr_teleop.xr_frame import NUM_BODY_JOINTS, BodyJointIndex, BodyState, ControllerState, HeadState
-from webxr_packet import BODY_JOINTS, UNITY_FROM_GRIP_POSITION, UNITY_FROM_GRIP_ROTATION, UNITY_FROM_WEBXR_POSE
+from vr_input import SHORTEST_FRAME_S
+from webxr_packet import (BODY_JOINTS, ROBOT_FROM_WEBXR, UNITY_FROM_GRIP_POSITION, UNITY_FROM_GRIP_ROTATION,
+                          UNITY_FROM_WEBXR_POSE)
 
 SIDES = ("right", "left")
-ROBOT_FROM_WEBXR = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 CORE_JOINTS = {
     "hips": BodyJointIndex.PELVIS, "spine-upper": BodyJointIndex.SPINE3, "neck": BodyJointIndex.NECK,
     "left-arm-upper": BodyJointIndex.LEFT_SHOULDER, "left-arm-lower": BodyJointIndex.LEFT_ELBOW,
@@ -39,7 +40,6 @@ MAX_BONE_CHANGE = 0.10
 BONE_WINDOW_S = 0.5
 MIN_BONE_SAMPLES = 5
 TRACKING_SETTLE_S = 0.25
-SHORTEST_FRAME_S = 1 / 90
 # A headset around the neck never gets this much higher than at right A, except in a hand that takes it off.
 MAX_HEADSET_RISE_M = 0.15
 # Something may only begin to follow above this. A bow of 45 deg, the most that --torso_max_pitch allows, lowers the

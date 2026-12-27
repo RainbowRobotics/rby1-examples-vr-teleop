@@ -36,6 +36,8 @@ UNITY_FROM_GRIP_POSITION = np.array([0.0, -0.01964, -0.04598])
 # joint is "left-arm-upper". By name, because the numbering has changed between browser versions.
 BODY_JOINTS = ("hips", "spine-upper", "neck", "left-arm-upper", "left-arm-lower", "left-hand-wrist",
                "right-arm-upper", "right-arm-lower", "right-hand-wrist")
+# Robot axes (x forward, y left, z up) from WebXR axes (x right, y up, z backward).
+ROBOT_FROM_WEBXR = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 # to_unity_axes() for [x, y, z, qx, qy, qz, qw].
 UNITY_FROM_WEBXR_POSE = np.array([1, 1, -1, -1, -1, 1, 1])
 

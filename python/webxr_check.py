@@ -14,17 +14,15 @@ from collections import deque
 
 import numpy as np
 
-from webxr_packet import GRIP, controller_pose, parse_pose, parse_wear
+from vr_input import GRIP_PRESSED
+from webxr_packet import GRIP, ROBOT_FROM_WEBXR, controller_pose, parse_pose, parse_wear
 
 REPORT_PERIOD_S = 5.0
 LONGEST_STALL_S = 2.0  # of the network; a headset that is silent for longer has gone to sleep or left VR
 SHORTEST_SLIDE_M = 0.10
-GRIP_HELD = 0.8
 # Pitch and outward yaw of the ray seen from the grip pose, as recorded in Meta's WebXR emulator.
 TOUCH_RAY_PITCH_DEG, TOUCH_RAY_YAW_DEG = -45.0, 7.0
 RAY_TOLERANCE_DEG = 5.0
-# Robot axes (x forward, y left, z up) from WebXR axes (x right, y up, z backward).
-ROBOT_FROM_WEBXR = np.array([[0.0, 0.0, -1.0], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 
 
 def arm_motion(start, end):
@@ -95,7 +93,7 @@ class NeckCheck:
     def _add_hand(self, side, share, frame, now):
         hand = frame["hands"].get(side)
         if hand is not None:  # a controller that has disappeared is still held
-            (self._held.add if hand["buttons"][GRIP][1] > GRIP_HELD else self._held.discard)(side)
+            (self._held.add if hand["buttons"][GRIP][1] > GRIP_PRESSED else self._held.discard)(side)
         if side not in self._held:
             share.skip()
             return
@@ -174,7 +172,7 @@ class HeadsetCheck:
         if hand.get("ray") is not None:
             self._angles[side].append(ray_angles(grip, parse_pose(hand["ray"])))
         pose = controller_pose(grip)
-        if hand["buttons"][GRIP][1] > GRIP_HELD:
+        if hand["buttons"][GRIP][1] > GRIP_PRESSED:
             start, _ = self._slides.setdefault(side, (pose, pose))
             self._slides[side] = start, pose
         elif side in self._slides:

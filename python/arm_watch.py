@@ -9,7 +9,7 @@ from command_feedback import ArmReport
 
 # The robot stops at 10000. In the simulator an arm on its way there passed 2000 only 0.13 to 0.23 s earlier, so this
 # explains a fault more often than it prevents one. It stays long enough to be read.
-NEAR_SINGULAR, WARNING_S = 2000.0, 2.0
+NEAR_SINGULAR_ABOVE, WARNING_S = 2000.0, 2.0
 # A soft arm is this far behind a hand that moves with 0.2 m/s, but not for this long after the hand has stopped.
 LEFT_BEHIND_M, LEFT_BEHIND_S = 0.05, 0.5
 
@@ -39,7 +39,7 @@ class ArmWatch:
         if report is None:
             return
         self._report, self._reported_at = report, now
-        if report.manipulability > NEAR_SINGULAR:
+        if report.manipulability > NEAR_SINGULAR_ABOVE:
             self._near_singular_at = now
         if not self.limits.is_reached(report.planned) or hand_off_m < LEFT_BEHIND_M:
             self._behind_since = None

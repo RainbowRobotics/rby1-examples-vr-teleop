@@ -9,7 +9,8 @@ so a limit gives way at a start and closes behind the joint.
 """
 import numpy as np
 
-# With the upper arm turned up farther, the shoulder loses a direction. Up to here the elbow stays below the shoulder.
+# With the upper arm turned up farther, the shoulder loses a direction. Up to here the elbow stays below the shoulder
+# sideways. In front right_arm_0 can still lift it above.
 ARM_1_LOWEST = -np.deg2rad(80)
 ARM_3_RANGE = (-2.6, -0.5)
 # Up to version 1.2 right_arm_4 and right_arm_6 turn about the same line at right_arm_5 = 0, on Model A and on Model M

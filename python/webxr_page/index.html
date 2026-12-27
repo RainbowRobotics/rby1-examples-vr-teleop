@@ -405,7 +405,8 @@ function createSignals() {
 
 // Decides what the operator has to be told, from the same data as the panel.
 function createWatch(signal) {
-  const GRIP_HELD = 0.8, TRACKING_SETTLES_MS = 200, SQUEEZE_ANSWER_MS = 300, NOTE_SETTLES_MS = 800, STOP_EXPLAINED_MS = 500;
+  const GRIP_PRESSED = 0.8;  // as in vr_input.py
+  const TRACKING_SETTLES_MS = 200, SQUEEZE_ANSWER_MS = 300, NOTE_SETTLES_MS = 800, STOP_EXPLAINED_MS = 500;
   let phase = null, stoppedAt = -Infinity, powerOff = null;
   let lost = false, tracked = true, trackingChangedAt = null;
   let note = null, noteSince = 0, noteTold = true;
@@ -422,7 +423,7 @@ function createWatch(signal) {
   function watchGrips(hands) {
     for (const side of ["right", "left"]) {
       if (!hands[side]) continue; // a controller that has disappeared is still held
-      if (hands[side].buttons[GRIP][1] <= GRIP_HELD) delete squeezes[side];
+      if (hands[side].buttons[GRIP][1] <= GRIP_PRESSED) delete squeezes[side];
       else squeezes[side] ??= { followedAt: performance.now(), followed: false, told: false };
     }
   }
