@@ -259,6 +259,20 @@ def test_a_headset_that_is_carried_away_at_its_own_height_stops_the_robot(run, w
     assert s.followed("a") == {"right", "left", "torso"}
 
 
+def test_hands_that_go_the_other_way_do_not_come_along_with_the_headset(run):
+    """The operator reaches forward while the headset is pulled off to the back."""
+    def script(s):
+        yield from put_on(s)
+        yield from s.move(0.4, right_hand=(0.35, 0.0, -0.25), left_hand=(0.35, 0.0, -0.25))
+        yield from s.hold(2.0, **GRIPS)
+        yield from s.move(1.2, **headset_beside(-0.4, 0.0), right_hand=(0.6, 0.0, -0.2), left_hand=(0.6, 0.0, -0.2))
+        s.mark("stopped")
+        yield 0.5
+
+    s = run(script)
+    assert not s.followed("stopped") and s.note_at("stopped") == CARRIED_AWAY
+
+
 @pytest.mark.parametrize("motion", [
     {"xy": (0.0, 0.6)}, {"xy": (0.7, 0.0)}, {"xy": (-0.4, 0.4)},  # steps: the hands come along
     {"bow_deg": 40.0}, {"body_deg": 40.0}, {"body_deg": -35.0, "bow_deg": 25.0},

@@ -309,7 +309,7 @@ class CarriedAway:
         distance = np.linalg.norm(way)
         if distance <= MAX_CARRIED_M or not holding or not holding <= hands.keys() & hands_before.keys():
             return False
-        return all(abs((hands[side][:2] - hands_before[side]) @ way) < HAND_COMES_ALONG * distance**2 for side in holding)
+        return all((hands[side][:2] - hands_before[side]) @ way < HAND_COMES_ALONG * distance**2 for side in holding)
 
 
 class BodyGuard(TrackingGuard):
