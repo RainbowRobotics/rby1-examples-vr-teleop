@@ -547,6 +547,39 @@ def test_the_way_to_turn_is_seen_from_the_operator(run):
     assert run(script).note_at("end") == body_control.TURN_LEFT
 
 
+@pytest.mark.parametrize("stopped_in, press_after_s", [
+    (lambda s: (s.robot, "get_control_manager_state"), 0.0), (lambda s: (s.vr_input, "read"), 0.3)],
+    ids=["after right A is read", "before"])
+def test_a_right_a_that_the_robot_answers_too_late_starts_nothing(run, stopped_in, press_after_s):
+    """The operator has given up by then. A call to a silent robot stops all threads, so the packets wait too."""
+    def script(s):
+        yield from s.move(0.4, right_hand=HAND_OUT, left_hand=HAND_OUT)
+        yield 0.6
+        (owner, name), packets, feed = stopped_in(s), [], s.vr_input.feed
+        original = getattr(owner, name)
+
+        def answer_late():
+            setattr(owner, name, original)
+            s.vr_input.feed = packets.append
+            s.clock.sleep(1.5)
+            s.vr_input.feed = feed
+            for packet in packets:
+                feed(packet)
+            return original()
+
+        setattr(owner, name, answer_late)
+        yield press_after_s
+        s.set(right_a=True)
+        yield from s.move(0.2, lean=(0.01, 0.0))
+        s.set(right_a=False)
+        yield from s.move(3.0, lean=(0.03, 0.0))
+        assert not s.robot.events("ready.start")
+        yield from s.press_a()
+        yield 1.0
+
+    assert run(script).robot.events("ready.start")
+
+
 def test_an_arm_that_is_released_at_rest_keeps_the_target_that_was_sent_last(run):
     def script(s):
         yield from s.start()

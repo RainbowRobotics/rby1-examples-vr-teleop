@@ -25,6 +25,7 @@ import pickle
 # A new command stream is there within 0.12 s of the end of the old one.
 STREAM_TIMEOUT_S = 2.0
 STATE_TIMEOUT_S = 1.0  # the state comes 100 times per second
+START_EXPIRES_AFTER_S = 0.5  # a robot that begins later than this after right A is a surprise
 # When the SDK (0.10.2) has waited this long for the answer to a command, it hangs for good. So this has to be longer
 # than any wait: the operating system gives up a dead connection after about 15 minutes, which ends the wait too.
 ANSWER_TIMEOUT_MS = 3_600_000
@@ -211,10 +212,16 @@ def has_fault_to_reset(robot) -> bool:
 
 
 def is_ready_to_move(robot: Union[rby.Robot_A, rby.Robot_M], mode: ControlMode, no_head: bool,
-                     standard_mode: bool) -> bool:
+                     standard_mode: bool, pressed_after: float) -> bool:
     """Resets a fault that the operator knows of. Ends the program when it cannot be reset."""
-    if isinstance(robot, DryRunRobot) or (
-            robot.get_control_manager_state().state == rby.ControlManagerState.State.Enabled):
+    if isinstance(robot, DryRunRobot):
+        return True
+    is_enabled = robot.get_control_manager_state().state == rby.ControlManagerState.State.Enabled
+    # A call to a robot that does not answer stops the whole program, also what receives right A.
+    if mode.recovers and time.monotonic() - pressed_after > START_EXPIRES_AFTER_S:
+        logging.warning("The robot has answered too late to right A. It has to be pressed again.")
+        return False
+    if is_enabled:
         return True
     if not (mode.recovers and has_fault_to_reset(robot)
             and robot.is_power_on(".*") and robot.is_servo_on(used_servos(no_head))):
@@ -233,14 +240,14 @@ def is_ready_to_move(robot: Union[rby.Robot_A, rby.Robot_M], mode: ControlMode, 
 
 def handle_vr_button_event(robot: Union[rby.Robot_A, rby.Robot_M], vr_input: VRInput, mode: ControlMode,
                            operator: OperatorInput, next_operator: Callable[[], OperatorInput], no_head: bool,
-                           cartesian_position: bool = False, standard_mode: bool = False):
+                           cartesian_position: bool, standard_mode: bool, pressed_after: float):
     if operator.stop_pressed:
         logging.info("Right B button pressed. Stopping.")
         SystemContext.vr_state.is_stopped = True
         return True
 
     if operator.start_pressed:
-        if not is_ready_to_move(robot, mode, no_head, standard_mode):
+        if not is_ready_to_move(robot, mode, no_head, standard_mode, pressed_after):
             SystemContext.vr_state.is_stopped = True
             return True
 
@@ -482,15 +489,17 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         return operator
 
     LoopWatch(vr_input, robot.cancel_control).start()
+    now = time.monotonic()
     while True:
-        now = wait_for_tick()
+        last_tick, now = now, wait_for_tick()
         operator = read_operator()
 
         if SystemContext.robot_state is None:
             continue
 
         if handle_vr_button_event(robot, vr_input, mode, operator, next_operator_during_start, args.no_head,
-                                  args.cartesian_position, args.standard_mode):
+                                  args.cartesian_position, args.standard_mode, last_tick):
+            now = time.monotonic()
             cancel_stream()
             if SystemContext.vr_state.is_stopped:
                 mode.stopped()
