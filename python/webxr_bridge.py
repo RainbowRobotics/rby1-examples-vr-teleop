@@ -25,7 +25,7 @@ from aiohttp import WSMsgType, web
 from body_check import BodyCheck
 from webxr_certificate import ensure_certificate, ensure_pin, new_pin
 from webxr_check import HeadsetCheck
-from webxr_packet import MAX_FRAME_AGE_S, FrameClock, PacketConverter, device_poses, parse_wear
+from webxr_packet import MALFORMED_FRAME, MAX_FRAME_AGE_S, FrameClock, PacketConverter, device_poses, parse_wear
 
 PAGE = Path(__file__).with_name("webxr_page") / "index.html"
 HANDSHAKE_PORT = 6000
@@ -39,8 +39,6 @@ ROBOT_STATES = {"starting": "robot is starting", "ready_pose": "moving to the re
 SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
            "powerOff": "the motor power is being cut",
            "powerOffIgnored": "the motor power is not cut. Release X, then hold it again"}
-MALFORMED_FRAME = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
-                   RecursionError)
 PAGE_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -210,7 +208,7 @@ class Bridge:
         return self.operator
 
     def _receive(self, operator, text):
-        now = time.monotonic()
+        now, message = time.monotonic(), None
         try:
             message = json.loads(text)
             if message["type"] == "paused":
@@ -225,6 +223,9 @@ class Bridge:
             packet = self.converter.convert(message, now) if fresh else self.converter.pause(message)
         except MALFORMED_FRAME as error:
             logging.debug(f"Ignoring a malformed frame: {error!r}")
+            # Without body tracking the packets stay as they were: the link is lost 0.2 s after the last good frame.
+            if self.page_options.get("body") and isinstance(message, dict) and message.get("type") == "frame":
+                self._pause("a frame cannot be read", self.converter.pause_for_unreadable(message))
             return
         if fresh:
             self._fresh_at = now
@@ -258,13 +259,13 @@ class Bridge:
         if self.frame_log and record:
             self.frame_log.write(json.dumps(record) + "\n")
 
-    def _pause(self, reason):
+    def _pause(self, reason, packet=None):
         if self._fresh_at is not None:
             self._fresh_at = None
             logging.info(f"Input paused: {reason}")
             if self.check:
                 self._log(self.check.event(reason))
-        self.robot.send(self.converter.pause())
+        self.robot.send(packet or self.converter.pause())
 
     async def run(self):
         """Tells the page the robot's state and the robot when the page has gone silent."""

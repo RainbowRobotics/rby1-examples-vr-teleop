@@ -41,6 +41,7 @@ UNITY_FROM_WEBXR_POSE = np.array([1, 1, -1, -1, -1, 1, 1])
 
 RELEASED_BUTTONS = {"primaryButton": False, "secondaryButton": False, "trigger": 0.0, "grip": 0.0,
                     "thumbstickButton": False, "thumbstickAxis": [0.0, 0.0]}
+MALFORMED_FRAME = (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError)
 NEUTRAL_POSE = {"position": [0.0, 0.0, 0.0], "rotation": [0.0, 0.0, 0.0, 1.0]}
 # Goes on to vr_input.py, which decides what a malformed pose costs. The buttons of the same frame must arrive there.
 MALFORMED_POSE = {"position": None, "rotation": None}
@@ -177,9 +178,7 @@ class PacketConverter:
         return self._power_off.progress
 
     def convert(self, frame, now):
-        """Raises ValueError, TypeError, KeyError, IndexError or AttributeError for a frame that is malformed in
-        anything but a pose.
-        """
+        """Raises one of MALFORMED_FRAME for a frame that is malformed in anything but a pose: see pause_for_unreadable()."""
         packet, poses = {"timestamp": frame["time"] / 1000, "hands": {}}, device_poses(frame)
         self._note_malformed({device for device, pose in poses.items() if pose is None}, now)
         if "head" in poses:
@@ -207,6 +206,13 @@ class PacketConverter:
         if frame is not None and self._stop_pressed(frame):
             packet["hands"]["right"] = {**NEUTRAL_POSE, "buttons": {**RELEASED_BUTTONS, "secondaryButton": True}}
         return packet
+
+    def pause_for_unreadable(self, frame):
+        """What the operator does now is not known, so this is a lost link. A stop press counts if it can be found."""
+        try:
+            return self.pause(frame)
+        except MALFORMED_FRAME:
+            return self.pause()
 
     @staticmethod
     def _stop_pressed(frame):

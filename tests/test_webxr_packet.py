@@ -116,6 +116,24 @@ def test_malformed_buttons_are_an_error(change):
         PacketConverter().convert(frame(right={**hand(), **change}), 0.0)
 
 
+@pytest.mark.parametrize("change", [
+    {"right": {"axes": []}}, {"right": {"grip": None, "axes": [None] * 4}}, {"left": {"buttons": []}},
+    {"left": {"axes": None}}], ids=repr)
+def test_a_frame_that_cannot_be_read_is_a_lost_link_that_keeps_the_stop_press(change):
+    vr, converter = VRInput(body_tracking=True), PacketConverter(body_tracking=True)
+    good = frame(right=hand(pressed=(SECONDARY,)), left=hand())
+    bad = {**good, "hands": {side: {**good["hands"][side], **change.get(side, {})} for side in ("right", "left")}}
+    vr.feed(json.dumps(converter.convert(frame(right=hand(), left=hand()), 0.0)))
+    assert not vr.read().interrupted
+    with pytest.raises((ValueError, TypeError, KeyError, IndexError)):
+        converter.convert(bad, 0.1)
+    vr.feed(json.dumps(converter.pause_for_unreadable(bad)))
+    operator = vr.read()
+    assert operator.interrupted and operator.stop_pressed
+    for nothing in ({"hands": []}, {"hands": None}, {}, {"hands": {"right": None}}, {"hands": {"right": {"buttons": 5}}}):
+        assert converter.pause_for_unreadable(nothing) == {"hands": {}, "paused": True}
+
+
 MALFORMED_POSES = [[0.0, 1.0], [math.nan] * 7, [None] * 7, [0] * 7, ["x"] * 7, [10**400] * 7, {}, "pose", 1]
 
 
