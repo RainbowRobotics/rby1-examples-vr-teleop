@@ -10,7 +10,7 @@ from typing import Callable
 
 from vr_input import VRInput
 
-# The arms stop following after 0.5 s of silence. A shorter time would also report a robot that only takes a moment.
+# The commands of the arms expire after this time too. A shorter one would also report a robot that takes a moment.
 SILENT_S = 1.0
 PERIOD_S = 0.05
 
