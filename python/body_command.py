@@ -198,15 +198,19 @@ class SelfDistance:
                    default=np.inf)
 
 
-def step_towards(pose: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
-    """The next hand pose on the way to `target` within the speed limits."""
-    shift = target[:3, 3] - pose[:3, 3]
-    turn = R.from_matrix(target[:3, :3] @ pose[:3, :3].T).as_rotvec()
+def pose_towards(pose: np.ndarray, target: np.ndarray, distance: float, angle: float) -> np.ndarray:
+    """The hand pose on the way to `target` that is at most this far away and turned by at most this angle."""
+    shift, turn = motion_between(pose, target)
     step = np.eye(4)
-    step[:3, 3] = pose[:3, 3] + shift * min(1.0, HAND_SPEED * dt / max(np.linalg.norm(shift), 1e-9))
-    turn *= min(1.0, HAND_TURN_SPEED * dt / max(np.linalg.norm(turn), 1e-9))
+    step[:3, 3] = pose[:3, 3] + shift * min(1.0, distance / max(np.linalg.norm(shift), 1e-9))
+    turn *= min(1.0, angle / max(np.linalg.norm(turn), 1e-9))
     step[:3, :3] = R.from_rotvec(turn).as_matrix() @ pose[:3, :3]
     return step
+
+
+def step_towards(pose: np.ndarray, target: np.ndarray, dt: float) -> np.ndarray:
+    """The next hand pose on the way to `target` within the speed limits."""
+    return pose_towards(pose, target, HAND_SPEED * dt, HAND_TURN_SPEED * dt)
 
 
 def closing_speed_allowed(distance: float) -> float:

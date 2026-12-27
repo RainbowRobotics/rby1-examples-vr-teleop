@@ -24,6 +24,7 @@ from command_feedback import arm_report, finished_parts
 from control_mode import ControlLoss, ControlMode, RobotState, StartCancelled
 from elbow_hint import ElbowHint
 from grip_control import T_conv, heading, pose_to_se3
+from late_arm import HandStop
 from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
@@ -203,6 +204,7 @@ class BodyControl(ControlMode):
         self._resets = set()  # collected until the next command, because the core runs faster than the commands
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
         self._held = {}  # "right"/"left" -> (reference, pose) of a hand that does not follow, before the reach limit
+        self._stops = {side: HandStop() for side in SIDES}
         self._commanded_at = None
         self._out_of_reach: Optional[str] = None
         self._reach_checked_at = -math.inf
@@ -472,6 +474,8 @@ class BodyControl(ControlMode):
         self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._held = {side: self._sent[side] for side in SIDES}
+        for stop in self._stops.values():
+            stop.forget()
         self.vr_state.base_start_pose = self._sent["torso"]
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
@@ -683,14 +687,20 @@ class BodyControl(ControlMode):
     def _hand_to_send(self, side: str, dt: float) -> tuple:
         """(reference, pose). A hand that does not follow travels with a torso that does."""
         torso, shoulder = self.robot.pose(TORSO), self.robot.pose(SHOULDER[side])[:3, 3]
+        measured, stop = self.robot.pose(HAND[side]), self._stops[side]
         if side in self._following:
             if side in self._resets:  # it has begun since the last command
-                self.limiter.start_hand(side, self.robot.pose(HAND[side]), self._sent["torso"])
+                stop.forget()
+                self.limiter.start_hand(side, measured, self._sent["torso"])
             target = self._target.right_ee if side == "right" else self._target.left_ee
             self._held[side] = "base", self.limiter.follow_hand(
                 side, target, self._sent["torso"], shoulder, self.arm_limits[side].stretched_reach, dt,
                 lambda hand: self.target_posture.turned_back(side, hand, self.robot.joint_positions, torso))
+            stop.follows(measured, self._held[side][1], self._commanded_at)
             return self._held[side]
+        stopped = stop.stop(measured)
+        if stopped is not None:
+            self._held[side] = self._sent[side] = "base", stopped
         reference, pose = self._held[side]
         if "torso" in self._following and reference == "base":
             # The robot resolves the link itself: a target in the base computed here would run ahead of the torso.

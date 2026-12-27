@@ -177,6 +177,7 @@ BODY = "component_based_command.body_command.body_component_based_command"
 class FollowingRobot(TracedRobot):
     """Goes to its last target with a lag while a stream is open, and integrates its base velocity."""
 
+    pace = 0.3  # the part of the way to its target that it goes in one period
     restart_s = 0.1  # from the end of a stream until the robot is ready for the next one, as in the simulator
     manipulability = 100.0
 
@@ -296,8 +297,9 @@ class FollowingRobot(TracedRobot):
             if PARTS[link] in self.ended:
                 continue
             moved = np.eye(4)
-            moved[:3, :3] = Slerp([0, 1], Rotation.from_matrix([poses[link][:3, :3], goal[:3, :3]]))(0.3).as_matrix()
-            moved[:3, 3] = 0.7 * poses[link][:3, 3] + 0.3 * goal[:3, 3]
+            moved_to = Slerp([0, 1], Rotation.from_matrix([poses[link][:3, :3], goal[:3, :3]]))(self.pace)
+            moved[:3, :3] = moved_to.as_matrix()
+            moved[:3, 3] = (1 - self.pace) * poses[link][:3, 3] + self.pace * goal[:3, 3]
             poses[link] = moved
         self.poses = poses
 

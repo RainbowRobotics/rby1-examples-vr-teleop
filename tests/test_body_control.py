@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 from arm_watch import WARNING_S
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
+from late_arm import STOP_AHEAD_M
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 from recovery import (CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAULT, START_INTERRUPTED,
                       WEAR_CHANGED)
@@ -544,17 +545,41 @@ def test_the_way_to_turn_is_seen_from_the_operator(run):
     assert run(script).note_at("end") == body_control.TURN_LEFT
 
 
-def test_a_released_arm_keeps_the_target_that_was_sent_last(run):
+def test_an_arm_that_is_released_at_rest_keeps_the_target_that_was_sent_last(run):
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, **GRIPS)
         yield from s.move(0.4, right_hand=HAND_FORWARD)
+        yield 0.6
         yield from s.hold(1.0, right_squeeze=0.0)
 
     s = run(script)
     last = [i for i, sent in enumerate(s.sent) if "right" in sent.following][-1]
     for sent in s.sent[last:]:
         np.testing.assert_array_equal(sent.pose("right"), s.sent[last].pose("right"))
+
+
+@pytest.mark.parametrize("fault", [{"right_squeeze": 0.0}, {"malformed": frozenset({"right"})}],
+                         ids=["released", "lost"])
+def test_an_arm_that_stops_following_during_a_motion_stops_near_the_place_where_it_is(run, fault):
+    """A soft arm is late, so its last target can be far ahead. It must not jump back either."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.robot.pace = 0.04
+        yield from s.move(0.4, right_hand=np.add(HAND_REST, (0.2, 0.1, 0.2)))
+        yield from s.hold(1.5, **fault)
+
+    s = run(script)
+    last = [i for i, sent in enumerate(s.sent) if "right" in sent.following][-1]
+    target, held = s.sent[last].pose("right"), s.sent[last + 1:]
+    measured = held[0].measured[RIGHT_ARM]
+    assert np.linalg.norm((target - measured)[:3, 3]) > STOP_AHEAD_M + 0.04, "the last target is far ahead"
+    ahead = (held[0].pose("right") - measured)[:3, 3]
+    assert np.linalg.norm(ahead) <= STOP_AHEAD_M + 1e-9 and ahead @ (target - measured)[:3, 3] > 0
+    for sent in held:
+        np.testing.assert_array_equal(sent.pose("right"), held[0].pose("right"))
+    assert not any("right" in sent.targets.reset_reference for sent in held), "the robot goes on from what it planned"
 
 
 # Parts ---------------------------------------------------------------------------------
