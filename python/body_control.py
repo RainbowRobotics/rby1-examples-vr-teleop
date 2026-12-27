@@ -476,8 +476,11 @@ class BodyControl(ControlMode):
         self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
                       **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._held = {side: self._sent[side] for side in SIDES}
-        for late_arm in (*self._stops.values(), *self._barriers.values()):
-            late_arm.forget()
+        for side in SIDES:
+            self._stops[side].forget()
+            self.watches[side].forget()
+            if side not in going_on:  # an arm that was stopped at the torso stays stopped
+                self._barriers[side].forget()
         self.vr_state.base_start_pose = self._sent["torso"]
         self._resets = {"torso", "right", "left"}
         self._commanded_at = None
@@ -584,6 +587,8 @@ class BodyControl(ControlMode):
         following = {part for part in (*self.arms, "torso") if self.core.arm_engaged(part)}
         started = following - self._following
         self._resets |= started
+        for side in started & set(SIDES):
+            self._barriers[side].forget()
         # The core takes its arms up again by itself when tracking returns.
         self._locked |= (grips & set(self.arms)) - following
         self._gripped_since_start |= following & set(self.arms)
@@ -680,9 +685,9 @@ class BodyControl(ControlMode):
         from where it is, as after a squeeze.
         """
         for side, barrier in self._barriers.items():
-            if side not in self._following or side in self._resets:
+            if side not in self._following:
                 barrier.forget()
-            elif barrier.stops(self.limiter.nearest_to_torso(side)[0], now):
+            elif side not in self._resets and barrier.stops(self.limiter.nearest_to_torso(side)[0], now):
                 self._resets.add(side)
                 self.watches[side].before_command(self.robot.arm(side), True, now)
 
@@ -750,7 +755,13 @@ class BodyControl(ControlMode):
             watch.answered(arm_report(feedback, side), float(np.linalg.norm(off)), now)
             if watch.near_singular(now) and not was_near_singular:
                 logging.warning(f"{side}_arm: {NEAR_SINGULAR}")
-        return self._recovery.answered(finished_parts(feedback))
+        follows = self._recovery.answered(finished_parts(feedback))
+        held_back = [f"{side}_arm" for side, watch in self.watches.items() if watch.keeps_brake]
+        self.wants_new_stream = follows and bool(held_back)
+        if self.wants_new_stream:
+            logging.info(f"Opening a new command stream, because the robot would hold back {' and '.join(held_back)}.")
+            self._recovery.renew()
+        return follows
 
     def control_lost(self, why: ControlLoss) -> bool:
         now = time.monotonic()

@@ -58,6 +58,8 @@ class ControlMode(ABC):
     explains_stop: bool = False
     # Whether the operator knows of the minor fault that holds the robot now. Right A does not reset it before that.
     fault_told: bool = False
+    # Read after command_sent(): the mode asks for a new command stream although the robot follows this one.
+    wants_new_stream: bool = False
 
     @classmethod
     def check_robot(cls, robot) -> None:
@@ -89,7 +91,8 @@ class ControlMode(ABC):
         return move_to_ready_pose()
 
     def stream_started(self) -> None:
-        """The robot listens to a new command stream: after a start, a late control loop or control_lost().
+        """The robot listens to a new command stream: after a start, a late control loop, control_lost() or
+        `wants_new_stream`.
 
         The next step() begins from the measured pose; targets of an earlier stream no longer hold.
         """

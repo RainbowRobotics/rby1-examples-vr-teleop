@@ -43,7 +43,8 @@ class Recovery:
         self.fault_told = False
         self.wear_changed = False  # nothing goes on after that
         self._ended_parts = frozenset()
-        self._goes_on = False  # the next stream replaces one that the robot has ended
+        self._goes_on = False  # the next stream replaces one that the robot has ended, or this program itself
+        self._all_go_on = False  # this program: nothing has kept a part from its target
         self._restarted_at.clear()
 
     def refuse(self, reason: Optional[str]) -> None:
@@ -78,6 +79,10 @@ class Recovery:
         self._goes_on = True
         return True
 
+    def renew(self) -> None:
+        """This program replaces a stream that the robot still follows. That does not count as one of the restarts."""
+        self._goes_on = self._all_go_on = True
+
     def _stop(self, reason: str) -> bool:
         self.reason, self.stopped_itself = reason, True
         return False
@@ -88,10 +93,11 @@ class Recovery:
         `off_target` is how far each part that still follows is from its target (m, rad), and `silent_s` the time since
         the last command: after a frozen program the operator's hands may be anywhere.
         """
-        goes_on, self._goes_on = self._goes_on, False
+        goes_on, all_go_on = self._goes_on, self._all_go_on
+        self._goes_on = self._all_go_on = False
         if not goes_on or silent_s > Settings.mobile_control_hold_time:
             return set()
         parts = {part for part, (distance, turn) in off_target.items()
-                 if distance < GOES_ON_WITHIN_M and turn < GOES_ON_WITHIN_TURN}
+                 if all_go_on or distance < GOES_ON_WITHIN_M and turn < GOES_ON_WITHIN_TURN}
         logging.warning(f"A new command stream is open. Still following: {', '.join(sorted(parts)) or 'nothing'}")
         return parts

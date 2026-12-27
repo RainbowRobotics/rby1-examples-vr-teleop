@@ -38,12 +38,14 @@ class Lasting:
 class ArmWatch:
     def __init__(self, limits: ArmLimits):
         self.limits = limits
+        self.keeps_brake = False  # a joint is held back until the next command stream, see ArmLimits.keeps_brake()
         self._near_singular_at = -math.inf
         self.forget()
 
     def forget(self) -> None:
-        """A new stream: nothing is planned yet."""
+        """A new stream, or a new beginning in it: nothing is planned yet."""
         self._report: Optional[ArmReport] = None
+        self._planned_change = np.zeros(7)  # since the report before
         self._reported_at = -math.inf
         self.left_behind = Lasting(LEFT_BEHIND_S)  # at the end of its range, it cannot bring the hand to its target
         self.turned_over = Lasting(TURNED_OVER_S)
@@ -51,6 +53,9 @@ class ArmWatch:
     def before_command(self, measured: np.ndarray, starts: bool, now: float) -> None:
         """Sets the limits of the next command. `starts`: the robot will plan from the measured joints again."""
         if starts:
+            self.keeps_brake = self._report is not None and any(
+                self.limits.keeps_brake(planned, measured)
+                for planned in (self._report.planned, self._report.planned + self._planned_change))
             self.limits.start(measured)
             self.forget()
         elif self._report is not None:
@@ -60,6 +65,8 @@ class ArmWatch:
         """`hand_off_m`: how far the measured hand is from the target that was sent."""
         if report is None:
             return
+        if self._report is not None:
+            self._planned_change = report.planned - self._report.planned
         self._report, self._reported_at = report, now
         if report.manipulability > NEAR_SINGULAR_ABOVE:
             self._near_singular_at = now

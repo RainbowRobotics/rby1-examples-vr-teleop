@@ -62,6 +62,26 @@ def test_a_hand_stays_behind_when_its_arm_stands_at_a_limit(watch, posture, off,
     assert not watch.left_behind(30 * PERIOD_S)
 
 
+def test_a_new_beginning_away_from_a_limit_that_the_plan_was_close_to_keeps_its_brake(watch):
+    watch.before_command(READY, starts=True, now=0.0)
+    assert not watch.keeps_brake, "a new stream knows of no plan"
+    watch.answered(ArmReport(AT_LIMIT, 100.0), 0.0, now=0.0)
+    watch.before_command(READY, starts=False, now=PERIOD_S)
+    assert not watch.keeps_brake, "the plan leaves the limit by itself"
+    watch.before_command(READY, starts=True, now=PERIOD_S)
+    assert watch.keeps_brake
+    watch.forget()
+    watch.before_command(READY, starts=True, now=2 * PERIOD_S)
+    assert not watch.keeps_brake, "a new stream has taken it away"
+
+
+def test_a_plan_that_runs_into_a_limit_is_there_before_the_answer_says_it(watch):
+    for angle in (-66.0, -72.0):
+        watch.answered(ArmReport(np.where(np.arange(7) == 1, np.deg2rad(angle), READY), 100.0), 0.0, now=0.0)
+    watch.before_command(READY, starts=True, now=PERIOD_S)
+    assert watch.keeps_brake
+
+
 @pytest.mark.parametrize("joint, angle, off, over", [
     (2, 140.0, TURNED_OVER_M, True), (2, -175.0, TURNED_OVER_M, True), (0, -175.0, TURNED_OVER_M, True),
     (0, 160.0, TURNED_OVER_M, True), (0, -175.0, TURNED_OVER_M - 0.01, False), (2, 120.0, 0.3, False),

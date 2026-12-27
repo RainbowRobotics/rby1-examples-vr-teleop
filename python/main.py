@@ -549,6 +549,8 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             exit(1)
         if not may_continue:
             end_teleoperation()
+        elif mode.wants_new_stream:
+            cancel_stream()
 
 
 BODY_TRACKING_PARTS = {"head", "body_drive", "elbow"}

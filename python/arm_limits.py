@@ -30,6 +30,10 @@ STRETCHED_MARGIN, FOLDED_MARGIN = 0.1, np.deg2rad(5)
 START_MARGIN = 0.05  # rad, for the motion since the joints were measured
 ON_THE_WAY_S = 0.01  # for the robot's last answer and the next command
 AT_LIMIT = np.deg2rad(1)
+# The robot holds a joint back that it plans with this close to a limit. When its plan leaves this margin in one step,
+# as at a new beginning, it goes on holding it back until the next command stream: the joint hardly turns one way.
+BRAKING_MARGIN = np.deg2rad(5)
+BRAKING_TOLERANCE = np.deg2rad(1)  # for the motion since the joints were measured
 
 
 class ArmLimits:
@@ -96,6 +100,14 @@ class ArmLimits:
         room = self.speed * (age_s + ON_THE_WAY_S)
         self.lower = np.maximum(self.lower, np.minimum(self._lowest, planned - room))
         self.upper = np.minimum(self.upper, np.maximum(self._highest, planned + room))
+
+    def keeps_brake(self, planned: np.ndarray, measured: np.ndarray) -> bool:
+        """Whether a new beginning from `measured` would leave a joint held back by the limit that `planned` is close to."""
+        def nearest(joints: np.ndarray) -> np.ndarray:
+            return np.array([joints - self.lower, self.upper - joints])
+
+        return bool(np.any((nearest(planned) < BRAKING_MARGIN)
+                           & (nearest(measured) > BRAKING_MARGIN - BRAKING_TOLERANCE)))
 
     def for_command(self) -> list:
         """(name, lower, upper) of each limited joint, for add_joint_limit()."""

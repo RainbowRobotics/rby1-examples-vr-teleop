@@ -104,6 +104,7 @@ class RecordingArmLimits:
     folded_reach, stretched_reach = 0.2, 0.55
     at_limit = frozenset()  # sides
     straight = frozenset()
+    keep_brake = frozenset()
 
     def __init__(self, dyn_robot, joint_names, side):
         self.side, self.calls, self.elbow_shown = side, [], None
@@ -119,6 +120,9 @@ class RecordingArmLimits:
 
     def is_reached(self, planned):
         return self.side in self.at_limit
+
+    def keeps_brake(self, planned, measured):
+        return self.side in self.keep_brake
 
     def is_straight(self, measured):
         return self.side in self.straight
@@ -709,7 +713,7 @@ class BodySession:
         monkeypatch.setattr(loop_watch.LoopWatch, "start",
                             lambda watch: clock.every(loop_watch.PERIOD_S, 0.001, lambda _: watch.check()))
         monkeypatch.setattr(loop_watch, "threading", types.SimpleNamespace(
-            Thread=lambda target, **_: types.SimpleNamespace(start=target)))
+            Thread=lambda target, args=(), **_: types.SimpleNamespace(start=lambda: target(*args))))
         if self.model is None:
             monkeypatch.setattr(body_control, "ArmLimits", RecordingArmLimits)
             monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)

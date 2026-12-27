@@ -84,6 +84,20 @@ def test_a_refused_start_is_not_a_stop():
     assert (recovery.reason, recovery.stopped_itself) == ("The arm length is not known", False)
 
 
+def test_a_stream_that_the_program_replaces_keeps_everything_and_is_no_restart():
+    recovery = Recovery()
+    end_part_often(recovery)
+    recovery.renew()
+    far = {"right": (2.0, 3.0), "torso": (0.0, 0.0)}
+    assert recovery.parts_that_go_on(far, 0.1) == {"right", "torso"}
+    assert recovery.parts_that_go_on(far, 0.1) == set(), "the stream after that has another reason"
+    recovery.answered(TORSO)
+    assert recovery.control_lost(PART, False, 60.0), "only the restarts count"
+    assert recovery.parts_that_go_on(far, 0.1) == {"torso"}
+    recovery.renew()
+    assert recovery.parts_that_go_on(far, Settings.mobile_control_hold_time + 0.01) == set()
+
+
 @pytest.mark.parametrize("ended_by_robot, silent_s, off_target, goes_on", [
     (True, 0.1, {"right": (0.0, 0.0), "torso": (0.09, 0.0)}, {"right", "torso"}),
     (True, 0.1, {"right": (GOES_ON_WITHIN_M, 0.0), "left": (0.0, 0.0)}, {"left"}),

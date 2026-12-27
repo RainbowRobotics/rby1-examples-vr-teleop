@@ -199,6 +199,22 @@ def test_a_limit_closes_behind_the_joint_and_never_opens_again(limits):
     np.testing.assert_array_equal(last, normal)
 
 
+@pytest.mark.parametrize("planned_deg, measured_deg, keeps", [
+    (2.0, 30.0, True), (4.9, 6.0, True), (-1.0, 5.0, True),  # in one step out of the margin
+    (5.1, 30.0, False),  # not held back before
+    (2.0, 1.0, False), (4.0, 3.0, False)])  # held back by this limit now, and no longer than there
+def test_a_limit_goes_on_holding_a_joint_back_that_leaves_it_in_one_step(limits, planned_deg, measured_deg, keeps):
+    ready = READY * np.where(np.arange(7) == 1, np.sign(outside(limits)[1]), 1)
+    assert not limits.keeps_brake(ready, ready)
+    lower, upper = limits_now(limits)
+    for joint in range(7):
+        for limit, inwards in ((lower, 1), (upper, -1)):
+            planned, measured = ready.copy(), ready.copy()
+            planned[joint] = limit[joint] + inwards * np.deg2rad(planned_deg)
+            measured[joint] = limit[joint] + inwards * np.deg2rad(measured_deg)
+            assert limits.keeps_brake(planned, measured) == keeps, joint
+
+
 def test_an_arm_reaches_the_end_of_its_range_only_at_a_limit_of_the_command(limits):
     ready = READY * np.where(np.arange(7) == 1, np.sign(outside(limits)[1]), 1)
     assert not limits.is_reached(ready)

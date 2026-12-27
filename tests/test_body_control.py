@@ -1011,6 +1011,31 @@ def test_only_a_part_that_is_close_to_its_target_goes_on(run, motion, goes_on):
     assert s.note_at("squeeze") == body_control.SQUEEZE_AGAIN and "right" in s.followed("squeeze")
 
 
+def test_an_arm_that_the_robot_would_hold_back_gets_a_new_stream_and_everything_goes_on(run, monkeypatch, caplog):
+    """See ArmLimits.keeps_brake()."""
+    def script(s):
+        yield from s.start()
+        for side in ("right", "left") * RESTARTS_PER_MINUTE:
+            yield from s.hold(0.8, right_stick=(0.0, 1.0), **GRIPS)
+            monkeypatch.setattr(RecordingArmLimits, "keep_brake", {side})
+            yield from s.hold(0.1, **{f"{side}_squeeze": 0.0})
+            s.mark("squeeze")
+            yield from s.hold(0.05, **{f"{side}_squeeze": 1.0})
+            monkeypatch.setattr(RecordingArmLimits, "keep_brake", set())
+            yield 0.4
+            s.mark("back")
+            yield 0.2
+
+    s = run(script)
+    cancels, creates = s.robot.events("stream.cancel"), s.robot.events("stream.create")
+    assert len(cancels) == 2 * RESTARTS_PER_MINUTE and len(creates) == 1 + len(cancels)
+    first = s.between("squeeze")[0]
+    assert first.targets.reset_reference >= {"left"} and first.time <= cancels[-1], "the arm stops at once"
+    assert creates[-1] - cancels[-1] < s.robot.restart_s + 0.03
+    assert s.followed("back") == ALL and s.sent[-1].targets.base_velocity[0] > 0.1
+    assert states_after(s, "squeeze") <= {"teleoperation"} and not any("by itself" in r.message for r in caplog.records)
+
+
 def release_right(s):
     yield from s.hold(0.1, right_squeeze=0.0)
     yield from s.hold(0.1, right_squeeze=0.0)
@@ -1544,11 +1569,15 @@ def test_an_arm_that_is_about_to_touch_the_torso_starts_anew_from_where_it_is(ru
     assert s.mode.arm_limits["right"].calls.count("start") == 2 + len(resets), "the limits open again too"
 
 
+@pytest.mark.parametrize("new_stream", [False, True])
 @pytest.mark.parametrize("way", [-0.1, 0.1])
-def test_a_hand_that_was_stopped_at_the_torso_waits_unless_the_operator_moves_away(run, way):
+def test_a_hand_that_was_stopped_at_the_torso_waits_unless_the_operator_moves_away(run, monkeypatch, way, new_stream):
+    monkeypatch.setattr(RecordingArmLimits, "keep_brake", {"right"} if new_stream else set())
+
     def script(s):
         yield from s.start()
         yield from s.hold(1.0, **GRIPS)
+        streams = len(s.robot.events("stream.create"))
         for distance in (0.05, 0.04, 0.03, 0.025):
             s.mode.limiter.to_torso = {"right": distance}
             yield 1 / 30
@@ -1559,6 +1588,7 @@ def test_a_hand_that_was_stopped_at_the_torso_waits_unless_the_operator_moves_aw
         yield 1.0
         s.mark("a moment later")
         yield 0.1
+        assert (len(s.robot.events("stream.create")) > streams) == new_stream
 
     s = run(script)
     right, left = (s.moved(side, "stopped", "moved")[0] for side in ("right", "left"))
