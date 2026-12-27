@@ -190,6 +190,7 @@ class FollowingRobot(TracedRobot):
     pace = 0.3  # the part of the way to its target that it goes in one period
     restart_s = 0.1  # from the end of a stream until the robot is ready for the next one, as in the simulator
     manipulability = 100.0
+    planned = np.full(7, 0.5)  # the joints of both arms in its report
 
     def __init__(self, clock, version="1.3"):
         super().__init__(clock)
@@ -293,7 +294,7 @@ class FollowingRobot(TracedRobot):
         """What it says about its arms: path in the feedback -> value."""
         arms = [f"{BODY}.{side}_arm_command.cartesian_impedance_control_command" for side in SIDES]
         return {f"{arm}.{name}": value for arm in arms
-                for name, value in (("set_position", np.full(7, 0.5)), ("manipulability", self.manipulability))}
+                for name, value in (("set_position", self.planned), ("manipulability", self.manipulability))}
 
     def cancel(self):
         self.note("stream.cancel")

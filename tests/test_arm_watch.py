@@ -4,7 +4,7 @@ import pytest
 
 import arm_model
 from arm_limits import ArmLimits
-from arm_watch import LEFT_BEHIND_M, LEFT_BEHIND_S, WARNING_S, ArmWatch
+from arm_watch import LEFT_BEHIND_M, LEFT_BEHIND_S, TURNED_OVER_M, TURNED_OVER_S, WARNING_S, ArmWatch
 from command_feedback import ArmReport, arm_report
 from fake_robot import command_feedback
 
@@ -60,6 +60,20 @@ def test_a_hand_stays_behind_when_its_arm_stands_at_a_limit(watch, posture, off,
     assert watch.left_behind(29 * PERIOD_S) == behind
     watch.answered(ArmReport(posture, 100.0), 0.0, now=30 * PERIOD_S)
     assert not watch.left_behind(30 * PERIOD_S)
+
+
+@pytest.mark.parametrize("joint, angle, off, over", [
+    (2, 140.0, TURNED_OVER_M, True), (2, -175.0, TURNED_OVER_M, True), (0, -175.0, TURNED_OVER_M, True),
+    (0, 160.0, TURNED_OVER_M, True), (0, -175.0, TURNED_OVER_M - 0.01, False), (2, 120.0, 0.3, False),
+    (0, -140.0, 0.3, False)])
+def test_an_arm_has_turned_over_when_it_stays_so_and_does_not_reach_its_target(watch, joint, angle, off, over):
+    posture = READY.copy()
+    posture[joint] = np.deg2rad(angle)
+    for now in np.arange(0.0, TURNED_OVER_S + 0.2, PERIOD_S):
+        watch.answered(ArmReport(posture, 100.0), off, now)
+        assert watch.turned_over(now) == (over and now > TURNED_OVER_S)
+    watch.answered(ArmReport(READY, 100.0), off, now)
+    assert not watch.turned_over(now)
 
 
 def test_the_report_of_an_arm_is_read_from_the_feedback():

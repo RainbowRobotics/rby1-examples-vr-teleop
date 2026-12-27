@@ -73,6 +73,7 @@ TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
 NEAR_SINGULAR = "An arm is close to a posture in which the robot stops itself. Move that hand back"
+ARM_TURNED_OVER = "An arm has turned over. Press right B, then stretch both arms straight forward and press A"
 HAND_STAYS_BEHIND = "A hand stays behind: its arm is at the end of its range. Bring your hand lower or closer"
 
 # Links of the dynamics state, by their index.
@@ -621,6 +622,8 @@ class BodyControl(ControlMode):
             return SQUEEZE_AGAIN
         now = time.monotonic()
         watches = [self.watches[side] for side in self._following & set(SIDES)]
+        if any(watch.turned_over(now) for watch in watches):
+            return ARM_TURNED_OVER
         if any(watch.left_behind(now) for watch in watches):  # first, because it says more about the same posture
             return HAND_STAYS_BEHIND
         if any(watch.near_singular(now) for watch in watches):

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
-from arm_watch import WARNING_S
+from arm_watch import TURNED_OVER_S, WARNING_S
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from late_arm import BRAKES_WITHIN_M, HOLDS_S, STOP_AHEAD_M
@@ -1500,6 +1500,26 @@ def test_a_hand_that_its_arm_cannot_follow_is_explained(run, monkeypatch):
     s = run(script)
     assert s.note_at("something in the way") is None and s.note_at("a moment") is None
     assert s.note_at("behind") == body_control.HAND_STAYS_BEHIND and s.note_at("back") is None
+
+
+@pytest.mark.parametrize("angle, in_the_way, told", [(150.0, True, True), (-150.0, True, True), (150.0, False, False),
+                                                     (90.0, True, False)])
+def test_the_operator_is_told_how_to_free_an_arm_that_has_turned_over(run, angle, in_the_way, told):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        s.robot.planned = np.deg2rad([0.0, -20.0, angle, -90.0, 0.0, 40.0, 0.0])
+        if in_the_way:
+            hold_back(s, RIGHT_ARM)
+        yield from s.move(0.5, right_hand=np.add(HAND_REST, (0.2, 0.0, 0.0)))
+        yield 1.0
+        s.mark("a moment")
+        yield TURNED_OVER_S
+        s.mark("over")
+
+    s = run(script)
+    assert s.note_at("a moment") is None
+    assert s.note_at("over") == (body_control.ARM_TURNED_OVER if told else None)
 
 
 def test_an_arm_that_is_about_to_touch_the_torso_starts_anew_from_where_it_is(run):

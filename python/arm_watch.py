@@ -12,6 +12,27 @@ from command_feedback import ArmReport
 NEAR_SINGULAR_ABOVE, WARNING_S = 2000.0, 2.0
 # A soft arm is this far behind a hand that moves with 0.2 m/s, but not for this long after the hand has stopped.
 LEFT_BEHIND_M, LEFT_BEHIND_S = 0.05, 0.5
+# A hand behind or above the shoulder can turn the whole upper arm over: arm_0 or arm_2 is then near half a turn, and the
+# robot does not find the way back while the hand goes on. A raised arm looks the same, but its hand is at its target.
+TURNED_OVER = {0: math.radians(150), 2: math.radians(130)}
+TURNED_OVER_M, TURNED_OVER_S = 0.10, 2.0
+
+
+class Lasting:
+    """Something that only counts when it has gone on for a while."""
+
+    def __init__(self, longer_than_s: float):
+        self._longer_than_s = longer_than_s
+        self._since: Optional[float] = None
+
+    def update(self, holds: bool, now: float) -> None:
+        if not holds:
+            self._since = None
+        elif self._since is None:
+            self._since = now
+
+    def __call__(self, now: float) -> bool:
+        return self._since is not None and now - self._since > self._longer_than_s
 
 
 class ArmWatch:
@@ -24,7 +45,8 @@ class ArmWatch:
         """A new stream: nothing is planned yet."""
         self._report: Optional[ArmReport] = None
         self._reported_at = -math.inf
-        self._behind_since: Optional[float] = None
+        self.left_behind = Lasting(LEFT_BEHIND_S)  # at the end of its range, it cannot bring the hand to its target
+        self.turned_over = Lasting(TURNED_OVER_S)
 
     def before_command(self, measured: np.ndarray, starts: bool, now: float) -> None:
         """Sets the limits of the next command. `starts`: the robot will plan from the measured joints again."""
@@ -41,14 +63,9 @@ class ArmWatch:
         self._report, self._reported_at = report, now
         if report.manipulability > NEAR_SINGULAR_ABOVE:
             self._near_singular_at = now
-        if not self.limits.is_reached(report.planned) or hand_off_m < LEFT_BEHIND_M:
-            self._behind_since = None
-        elif self._behind_since is None:
-            self._behind_since = now
+        self.left_behind.update(self.limits.is_reached(report.planned) and hand_off_m >= LEFT_BEHIND_M, now)
+        half_a_turn = any(abs(report.planned[joint]) > angle for joint, angle in TURNED_OVER.items())
+        self.turned_over.update(half_a_turn and hand_off_m >= TURNED_OVER_M, now)
 
     def near_singular(self, now: float) -> bool:
         return now - self._near_singular_at < WARNING_S
-
-    def left_behind(self, now: float) -> bool:
-        """The arm is at the end of its range and cannot bring the hand to its target."""
-        return self._behind_since is not None and now - self._behind_since > LEFT_BEHIND_S
