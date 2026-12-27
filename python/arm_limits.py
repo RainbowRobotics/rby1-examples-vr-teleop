@@ -110,6 +110,9 @@ class ArmLimits:
         return bool(np.any((nearest(planned) < BRAKING_MARGIN)
                            & (nearest(measured) > BRAKING_MARGIN - BRAKING_TOLERANCE)))
 
+    def within(self, joints: np.ndarray) -> np.ndarray:
+        return np.clip(joints, self.lower, self.upper)
+
     def for_command(self) -> list:
         """(name, lower, upper) of each limited joint, for add_joint_limit()."""
         return [(self.names[joint], float(self.lower[joint]), float(self.upper[joint])) for joint in self.joints]

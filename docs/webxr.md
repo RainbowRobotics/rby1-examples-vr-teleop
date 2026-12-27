@@ -260,7 +260,7 @@ until you leave VR, and is then "On the face" again.
 | Your shoulders are | measured by body tracking | estimated from the headset |
 | Elbows, and the base following your steps | yes | no. The robot chooses its elbows. The sticks move the base while a grip is held |
 | Messages | panel in the headset | sound, vibration and the PC's terminal |
-| **Taking the headset off** | **stops the robot** | **Press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
+| **Taking the headset off** | **stops the robot** | **Open both grips and press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
 
 ### Prepare the headset
 

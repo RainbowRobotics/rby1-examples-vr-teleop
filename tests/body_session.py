@@ -88,6 +88,9 @@ class RecordingLimiter:
     def nearest_to_torso(self, side):  # which is behind the hand
         return self.to_torso.get(side, np.inf), np.array([1.0, 0.0, 0.0])
 
+    def to_torso_at(self, side, joint_positions):
+        return self.to_torso.get(side, np.inf)
+
     def near_arms(self):
         return self.near
 
@@ -127,6 +130,9 @@ class RecordingArmLimits:
     def is_straight(self, measured):
         return self.side in self.straight
 
+    def within(self, joints):
+        return joints
+
 
 class MeasuredPosture:
     out_of_reach = frozenset()  # sides
@@ -136,6 +142,9 @@ class MeasuredPosture:
 
     def on_the_way(self, measured, torso_measured, torso_target, hands, elbow_angles):
         return measured, None
+
+    def joint_positions(self, measured, torso_measured, torso_target, hands, elbow_angles):
+        return measured
 
     def turned_back(self, side, hand, measured, torso_measured):
         return hand
@@ -200,6 +209,7 @@ class FollowingRobot(TracedRobot):
     restart_s = 0.1  # from the end of a stream until the robot is ready for the next one, as in the simulator
     manipulability = 100.0
     planned = np.full(7, 0.5)  # the joints of both arms in its report
+    hangs_m = 0.0  # how far a load pulls the torso and the hands below their targets
 
     def __init__(self, clock, version="1.3"):
         super().__init__(clock)
@@ -274,7 +284,8 @@ class FollowingRobot(TracedRobot):
         return True
 
     def _measure(self):
-        self.history.append(dict(self.poses))
+        self.history.append({link: translation(0.0, 0.0, -self.hangs_m if link in PARTS else 0.0) @ pose
+                             for link, pose in self.poses.items()})
         q = np.zeros(len(self.model().robot_joint_names))
         q[0] = len(self.history) - 1  # how TracedDynamics finds the poses
         return q

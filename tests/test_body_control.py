@@ -584,6 +584,35 @@ def test_an_arm_that_stops_following_during_a_motion_stops_near_the_place_where_
     assert not any("right" in sent.targets.reset_reference for sent in held), "the robot goes on from what it planned"
 
 
+@pytest.mark.parametrize("now, free_m", [(0.2, 0.045), (0.2, 0.0), (0.03, 0.045)], ids=["near", "at once", "is close"])
+def test_an_arm_that_stops_following_does_not_stop_in_the_torso(run, monkeypatch, now, free_m):
+    """`now`: its distance from the torso. It gets too small when the hand goes on for more than `free_m`."""
+    sessions = []
+
+    def to_torso_at(limiter, side, hand):
+        ahead = np.linalg.norm((hand - sessions[0].robot.poses[RIGHT_ARM])[:3, 3])
+        return now if ahead <= free_m else min(now, NEAR_COLLISION_M) - 0.001
+
+    monkeypatch.setattr(RecordingLimiter, "to_torso", {"right": now})
+    monkeypatch.setattr(RecordingLimiter, "to_torso_at", to_torso_at)
+    monkeypatch.setattr(MeasuredPosture, "joint_positions", lambda *arguments: arguments[4]["right"][1])
+
+    def script(s):
+        sessions.append(s)
+        yield from s.start()
+        yield from s.hold(2.5, **GRIPS)
+        s.robot.pace = 0.04
+        yield from s.move(0.4, right_hand=np.add(HAND_REST, (0.2, 0.1, 0.2)))
+        yield from s.hold(1.0, right_squeeze=0.0)
+
+    s = run(script)
+    held = s.sent[[i for i, sent in enumerate(s.sent) if "right" in sent.following][-1] + 1:]
+    ahead = np.linalg.norm((held[0].pose("right") - held[0].measured[RIGHT_ARM])[:3, 3])
+    assert ahead == pytest.approx(STOP_AHEAD_M / 2 if free_m else 0.0, abs=1e-6)
+    for sent in held:
+        np.testing.assert_array_equal(sent.pose("right"), held[0].pose("right"))
+
+
 # Parts ---------------------------------------------------------------------------------
 
 
@@ -1036,6 +1065,68 @@ def test_an_arm_that_the_robot_would_hold_back_gets_a_new_stream_and_everything_
     assert creates[-1] - cancels[-1] < s.robot.restart_s + 0.03
     assert s.followed("back") == ALL and s.sent[-1].targets.base_velocity[0] > 0.1
     assert states_after(s, "squeeze") <= {"teleoperation"} and not any("by itself" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("held", [NO_GRIPS, {"left_squeeze": 0.0}, {"right_squeeze": 0.0, "left_y": True}],
+                         ids=["all", "one", "on the chest"])
+def test_what_rests_does_not_sink_when_the_robot_ends_a_command(run, held):
+    def script(s):
+        s.robot.hangs_m = 0.03
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(1.0, **held)
+        s.mark("rest")
+        for part in ("left_arm", "torso", "right_arm"):
+            end_part(s, part)
+            yield 0.5
+
+    s = run(script)
+    assert len(s.robot.events("stream.create")) == 4
+    resting = ALL - s.between("rest")[-1].following
+    assert resting == {"all": ALL, "one": {"left", "torso"}, "on the chest": {"right"}}[
+        "all" if held is NO_GRIPS else "on the chest" if "left_y" in held else "one"]
+    for part in resting - ({"right"} if "left_y" in held else set()):
+        assert s.moved(part, "rest")[0] < 1e-6, part
+    if "left_y" in held:
+        assert {sent.targets.right_reference for sent in s.between("rest")} == {TORSO}
+        np.testing.assert_allclose(s.sent[-1].targets.right_hand, s.between("rest")[0].targets.right_hand, atol=1e-9)
+
+
+def test_what_rests_far_from_its_target_stays_where_it_is(run):
+    """Somebody has pushed the arm away."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.hold(0.5, **NO_GRIPS)
+        s.robot.poses = {**s.robot.poses, RIGHT_ARM: translation(0.0, 0.0, 0.15) @ s.robot.poses[RIGHT_ARM]}
+        hold_back(s, RIGHT_ARM)
+        yield 0.1
+        end_part(s, "left_arm")
+        yield 0.1
+        s.mark("back")
+        yield 0.5
+
+    s = run(script)
+    np.testing.assert_allclose(s.between("back")[0].pose("right"), s.robot.poses[RIGHT_ARM], atol=STILL)
+
+
+def test_a_hand_that_is_let_go_during_the_change_of_the_stream_stops_near_where_it_is(run):
+    def script(s):
+        s.robot.restart_s = 0.3
+        s.robot.pace = 0.05
+        yield from s.start()
+        yield from s.hold(1.0, **GRIPS)
+        yield from s.move(0.3, right_hand=np.add(HAND_REST, (0.09, 0.0, 0.0)))
+        end_part(s, "torso")
+        yield 0.05
+        s.set(right_squeeze=0.0)
+        yield 0.6
+        s.mark("back")
+
+    s = run(script)
+    first = next(sent for sent in s.between("ended") if sent.targets.reset_reference)
+    ahead = np.linalg.norm(first.pose("right")[:3, 3] - first.measured[RIGHT_ARM][:3, 3])
+    assert "right" not in first.following and 0.0 < ahead <= STOP_AHEAD_M + 1e-6
 
 
 def release_right(s):

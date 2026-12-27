@@ -18,7 +18,8 @@ from scipy.spatial.transform import Rotation
 
 from arm_limits import ArmLimits
 from arm_watch import ArmWatch
-from body_command import BodyCommandBuilder, BodyTargets, TargetLimiter
+from body_command import (NEAR_COLLISION_M, BodyCommandBuilder, BodyTargets, TargetLimiter, motion_between,
+                          pose_towards)
 from body_input import SIDES, controller_state, head_state
 from command_feedback import arm_report, finished_parts
 from control_mode import ControlLoss, ControlMode, RobotState, StartCancelled
@@ -207,6 +208,7 @@ class BodyControl(ControlMode):
         self._resets = set()  # collected until the next command, because the core runs faster than the commands
         self._sent = {}  # last targets: "torso" -> pose, "right"/"left" -> (reference, pose), "head" -> joints
         self._held = {}  # "right"/"left" -> (reference, pose) of a hand that does not follow, before the reach limit
+        self._postures = {}  # "right"/"left" -> the joints of an arm that does not follow
         self._stops = {side: HandStop() for side in SIDES}
         self._barriers = {side: TorsoBarrier() for side in SIDES}
         self._commanded_at = None
@@ -470,16 +472,22 @@ class BodyControl(ControlMode):
 
     def _begin_stream(self) -> None:
         silent_s = math.inf if self._commanded_at is None else time.monotonic() - self._commanded_at
+        off_target = {part: self._off_target(part) for part in ("torso", *SIDES) if part in self._sent}
+        as_before = self._recovery.parts_that_go_on(off_target, silent_s)
         # step() has gone on meanwhile, so what was lost or let go of in between no longer follows.
-        still_following = self._following - self._locked - self._arm_deadline.keys()
-        going_on = self._recovery.parts_that_go_on({part: self._off_target(part) for part in still_following}, silent_s)
+        going_on = as_before & self._following - self._locked - self._arm_deadline.keys()
+        resting = as_before - self._following
+        if as_before:
+            logging.warning(f"A new command stream is open. Still following: {', '.join(sorted(going_on)) or 'nothing'}")
         self._stop_following()
         self._following, self._locked = going_on, self._locked - going_on
-        self._sent = {"torso": self.robot.pose(TORSO), "head": self.robot.head,
-                      **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
-        self._held = {side: self._sent[side] for side in SIDES}
+        measured = {"torso": self.robot.pose(TORSO), **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
+        self._sent = {**{part: self._sent[part] if part in resting else pose for part, pose in measured.items()},
+                      "head": self.robot.head}
         for side in SIDES:
-            self._stops[side].forget()
+            if side not in resting:
+                self._held[side], self._postures[side] = measured[side], self.robot.arm(side)
+                self._stops[side].forget()
             self.watches[side].forget()
             if side not in going_on:  # an arm that was stopped at the torso stays stopped
                 self._barriers[side].forget()
@@ -674,6 +682,8 @@ class BodyControl(ControlMode):
                                      self.robot.joint_positions, side in self._following, side in near_arms,
                                      self.limiter.nearest, dt)
                   for side, elbow in self.elbows.items()}
+        for side in self._postures.keys() - self.elbows.keys():  # the robot would turn a resting arm to its own posture
+            elbows[side] = self.arm_limits[side].within(self._postures[side])
         targets = BodyTargets(
             torso=self._sent["torso"], head=None if self.args.no_head else self._sent["head"],
             right_hand=self._sent["right"][1], right_reference=self._sent["right"][0], right_elbow=elbows.get("right"),
@@ -716,6 +726,7 @@ class BodyControl(ControlMode):
         torso, shoulder = self.robot.pose(TORSO), self.robot.pose(SHOULDER[side])[:3, 3]
         measured, stop = self.robot.pose(HAND[side]), self._stops[side]
         if side in self._following:
+            self._postures.pop(side, None)
             if side in self._resets:  # it has begun since the last command
                 stop.forget()
                 self.limiter.start_hand(side, measured, self._sent["torso"])
@@ -730,7 +741,9 @@ class BodyControl(ControlMode):
             return self._held[side]
         stopped = stop.stop(measured)
         if stopped is not None:
-            self._held[side] = self._sent[side] = "base", stopped
+            self._held[side] = self._sent[side] = "base", self._off_the_torso(side, measured, stopped)
+            planned = self.watches[side].planned
+            self._postures[side] = self.robot.arm(side) if planned is None else planned
         reference, pose = self._held[side]
         if "torso" in self._following and reference == "base":
             # The robot resolves the link itself: a target in the base computed here would run ahead of the torso.
@@ -740,6 +753,19 @@ class BodyControl(ControlMode):
         # The torso draws back from a held hand when the base moves, which must not pull the arm straight.
         return reference, (pose if reference != "base" else
                            self.limiter.limit_hand(pose, shoulder, self.arm_limits[side].stretched_reach))
+
+    def _off_the_torso(self, side: str, measured: np.ndarray, stopped: np.ndarray) -> np.ndarray:
+        """The pose where a hand stops that no longer follows, nearer if its arm would come close to the torso there."""
+        q, torso, elbow = self.robot.joint_positions, self.robot.pose(TORSO), self.elbows.get(side)
+        elbow_angles = {side: elbow.expected_angle(q)} if elbow else {}
+        enough = min(NEAR_COLLISION_M, self.limiter.nearest_to_torso(side)[0])
+        shift, turn = motion_between(measured, stopped)
+        for share in (1.0, 0.75, 0.5, 0.25):
+            pose = pose_towards(measured, stopped, share * np.linalg.norm(shift), share * np.linalg.norm(turn))
+            joints = self.target_posture.joint_positions(q, torso, torso, {side: ("base", pose)}, elbow_angles)
+            if self.limiter.to_torso_at(side, joints) >= enough:
+                return pose
+        return measured
 
     def _hand_in_base(self, side: str) -> np.ndarray:
         reference, pose = self._sent[side]

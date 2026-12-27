@@ -438,6 +438,10 @@ class TargetLimiter:
         return min(((pair.distance, away) for pair, _, _, away in at_torso(side, self.nearest)),
                    key=lambda place: place[0], default=(np.inf, np.zeros(3)))
 
+    def to_torso_at(self, side: str, joint_positions: np.ndarray) -> float:
+        """How far the arm would be from the torso with these joints (m)."""
+        return min((pair.distance for pair, *_ in at_torso(side, self.distances.nearest(joint_positions))), default=np.inf)
+
     def near_arms(self) -> set:
         """The arms ("right", "left") that are close to anything, or on their way to the torso."""
         ahead = [pair.links for pair in self.nearest_at_targets if pair.distance < NEAR_COLLISION_M]

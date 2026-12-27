@@ -88,16 +88,15 @@ class Recovery:
         return False
 
     def parts_that_go_on(self, off_target: dict, silent_s: float) -> set:
-        """A new stream is there: what follows the operator without a new squeeze.
+        """A new stream is there: what goes on as before. What follows the operator needs no new squeeze then, and what
+        rests keeps the pose that it was told to hold. From the measured one it would sink a little every time.
 
-        `off_target` is how far each part that still follows is from its target (m, rad), and `silent_s` the time since
-        the last command: after a frozen program the operator's hands may be anywhere.
+        `off_target` is how far each part is from its target (m, rad), and `silent_s` the time since the last command:
+        after a frozen program the operator's hands may be anywhere.
         """
         goes_on, all_go_on = self._goes_on, self._all_go_on
         self._goes_on = self._all_go_on = False
         if not goes_on or silent_s > Settings.mobile_control_hold_time:
             return set()
-        parts = {part for part, (distance, turn) in off_target.items()
-                 if all_go_on or distance < GOES_ON_WITHIN_M and turn < GOES_ON_WITHIN_TURN}
-        logging.warning(f"A new command stream is open. Still following: {', '.join(sorted(parts)) or 'nothing'}")
-        return parts
+        return {part for part, (distance, turn) in off_target.items()
+                if all_go_on or distance < GOES_ON_WITHIN_M and turn < GOES_ON_WITHIN_TURN}

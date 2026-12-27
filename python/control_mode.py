@@ -94,7 +94,8 @@ class ControlMode(ABC):
         """The robot listens to a new command stream: after a start, a late control loop, control_lost() or
         `wants_new_stream`.
 
-        The next step() begins from the measured pose; targets of an earlier stream no longer hold.
+        The next step() begins from the measured pose; targets of an earlier stream no longer hold, except for a part
+        that rests.
         """
 
     @abstractmethod

@@ -667,6 +667,33 @@ def test_the_way_of_wearing_may_not_change_before_a_repeated_ready_pose(run, mon
     assert not s.sent and len(s.robot.events("ready.start")) == 2 and s.robot.events("ready.cancel")
 
 
+def test_an_arm_that_rests_keeps_its_posture(run):
+    """Nobody shows its elbow, and the robot would turn the arm to the fixed posture while the hand stays."""
+    joints = np.deg2rad([10.0, -20.0, 30.0, -90.0, 20.0, 40.0, 10.0])
+
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(1.0, **GRIPS)
+        s.robot.planned = joints
+        yield 0.2
+        s.mark("rest")
+        yield from s.hold(0.5, right_squeeze=0.0)
+        s.robot.planned = joints + 0.1  # it need not stay
+        yield 0.2
+        s.robot.end_part("left_arm")
+        yield 0.5
+        s.mark("squeeze")
+        yield from s.hold(0.5, right_squeeze=1.0)
+
+    s = run(script)
+    assert len(s.robot.events("stream.create")) == 2
+    resting = [sent for sent in s.between("rest", "squeeze") if "right" not in sent.following]
+    assert len(resting) > 20
+    for sent in resting:
+        np.testing.assert_array_equal(sent.targets.right_elbow, joints)
+    assert s.sent[-1].targets.right_elbow is None and "right" in s.sent[-1].following
+
+
 def test_no_elbow_no_steps_and_a_wrong_body_is_ignored(run):
     def script(s):
         yield from put_on(s)
@@ -677,7 +704,7 @@ def test_no_elbow_no_steps_and_a_wrong_body_is_ignored(run):
         yield 0.5
 
     s = run(script)
-    assert all(sent.targets.right_elbow is None and sent.targets.left_elbow is None for sent in s.sent)
+    assert all(getattr(sent.targets, f"{side}_elbow") is None for sent in s.sent for side in sent.following - {"torso"})
     assert not any(np.any(sent.targets.base_velocity) for sent in s.sent)
 
 
