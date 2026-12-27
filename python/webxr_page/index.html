@@ -198,6 +198,7 @@ const ROBOT_STATES = {
   press_a: ["Ready", "A: move to the ready pose and start"],
   stalled: ["NO ANSWER FROM THE ROBOT PROGRAM"],
 };
+const STOPPED = ["Stopped"];  // in place of "Ready": the note tells why, and how to go on
 const pcLost = () => !link.admitted || !link.tick || performance.now() - link.tick[1] > PC_LOST_AFTER_MS;
 const nobodyAnswers = () => pcLost() || link.robot?.state === "stalled";
 // The PC ignores a hold that was interrupted, or that began before the connection.
@@ -215,7 +216,7 @@ function panelText() {
     if (powerOffIgnored()) return ["MOTOR POWER IS NOT CUT", "Release X, then hold it again"];
     return ["KEEP HOLDING X TO CUT MOTOR POWER", "█".repeat(Math.round(link.powerOff * 20))];
   }
-  const lines = [...ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
+  const lines = [...robot.stopped ? STOPPED : ROBOT_STATES[robot.state] ?? ["TELEOPERATION",
     ["right", "left", "torso"].filter((part) => robot[part]).map((part) => part + (part === "torso" ? "" : " arm")).join(" + ") || "Hold a grip to move an arm",
     "B: stop"]];
   // For somebody who has chosen it by mistake: with the headset on the face, every look around would move the torso.

@@ -140,7 +140,7 @@ class RobotReport:
     def describe(status):
         if not isinstance(status, dict):
             return "its program is not running"
-        state = ROBOT_STATES.get(status.get("state"), "teleoperation")
+        state = "stopped" if status.get("stopped") else ROBOT_STATES.get(status.get("state"), "teleoperation")
         return f"{state}. {status['note']}" if status.get("note") else state
 
 

@@ -12,6 +12,7 @@ from arm_watch import WARNING_S
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
+from recovery import CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAULT
 from trunk import BodyTrunk
 
 ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
@@ -987,7 +988,7 @@ def test_right_b_during_the_change_of_the_stream_wins(run):
 
 
 def test_a_part_that_ends_again_and_again_stops_everything_and_is_named(run, caplog):
-    allowed = body_control.RESTARTS_PER_MINUTE
+    allowed = RESTARTS_PER_MINUTE
 
     def end_every(s, seconds, times):
         for _ in range(times):
@@ -1010,14 +1011,14 @@ def test_a_part_that_ends_again_and_again_stops_everything_and_is_named(run, cap
     s = run(script)
     assert s.followed("often", "last") == ALL
     assert len(s.robot.events("stream.create")) == 1 + 2 * allowed + 2 and len(s.between("last")) == 1
-    assert "torso" in s.note_at("end") and "Press A" in s.note_at("end") and states_after(s, "end") <= {"press_a"}
+    assert s.note_at("end").startswith("The robot stopped following: torso") and states_after(s, "end") <= {"press_a"}
     assert sum("Opening a new command stream" in record.message for record in caplog.records) == 2 * allowed + 2
 
 
 def test_a_new_start_may_replace_the_stream_again(run):
     def script(s):
         yield from s.start()
-        for _ in range(body_control.RESTARTS_PER_MINUTE + 1):
+        for _ in range(RESTARTS_PER_MINUTE + 1):
             s.robot.end_part("torso")
             yield 0.5
         s.mark("stopped")
@@ -1058,8 +1059,7 @@ def test_control_that_somebody_else_has_ended_is_not_taken_back(run, way):
 
     s = run(script)
     assert len(s.between("ended", "a")) <= 1 and len(s.robot.events("stream.create")) == 2
-    note = s.note_at("end")
-    assert note == body_control.CONTROL_TAKEN or way == "all parts" and note.startswith("The robot stopped following")
+    assert s.note_at("end") == CONTROL_TAKEN
     assert s.followed("a") == ALL
 
 
@@ -1116,7 +1116,7 @@ def test_a_minor_fault_ends_the_motion_but_not_the_program(run):
         yield from s.hold(0.5, **GRIPS)
 
     s = run(script)
-    assert s.note_at("a") == body_control.FAULT
+    assert s.note_at("a") == FAULT
     assert [event for t, event in s.robot.log if t > s.marks["fault"]] == [
         "stream.cancel", "reset_fault", "enable unlimited=True", "ready.start", "ready.done", "stream.create"]
     assert min(s.robot.events("reset_fault")) > s.marks["a"], "only right A resets it"
@@ -1133,7 +1133,7 @@ def test_the_operator_is_told_when_an_arm_was_close_to_a_singular_posture_before
         yield 0.5
         s.mark("end")
 
-    assert run(script).note_at("end") == body_control.SINGULARITY_FAULT
+    assert run(script).note_at("end") == SINGULARITY_FAULT
 
 
 def test_a_fault_that_stays_is_told_and_moves_nothing(run):
@@ -1148,7 +1148,7 @@ def test_a_fault_that_stays_is_told_and_moves_nothing(run):
         s.mark("end")
 
     s = run(script)
-    assert not s.between("fault") and ready_motions(s) == 1 and s.note_at("end") == body_control.FAULT
+    assert not s.between("fault") and ready_motions(s) == 1 and s.note_at("end") == FAULT
     assert s.robot.events("reset_fault") and s.statuses[-1][1]["state"] == "press_a"
 
 
@@ -1163,7 +1163,7 @@ def test_a_fault_during_the_ready_pose_ends_the_start(run):
         yield 0.5
 
     s = run(script)
-    assert s.note_at("a") == body_control.FAULT
+    assert s.note_at("a") == FAULT
     assert s.sent and min(sent.time for sent in s.sent) > s.marks["a"]
 
 
@@ -1179,6 +1179,149 @@ def test_the_program_ends_after_anything_worse_than_a_minor_fault(run, fault):
 
     with pytest.raises(SystemExit):
         run(script)
+
+
+# Every fault at every moment ------------------------------------------------------------------
+
+
+def while_the_arms_are_measured(s):
+    yield from s.move(0.4, right_hand=HAND_OUT, left_hand=HAND_OUT)
+    yield from s.press_a()
+    yield 0.1
+
+
+def in_the_ready_pose(s):
+    s.robot.ready_s = 1.5
+    yield from while_the_arms_are_measured(s)
+    yield 0.7
+
+
+def before_the_first_stream(s):
+    s.clock.every(0.005, 0.0, lambda _: setattr(s.robot, "busy_until", 1e9) if s.robot.events("ready.done") else None)
+    yield from s.start()
+
+
+def while_the_stream_is_replaced(s):
+    s.robot.restart_s = 1.0
+    yield from s.start()
+    yield from s.hold(1.0, **GRIPS)
+    end_part(s, "torso")
+    yield 0.1
+
+
+def in_teleoperation(s):
+    yield from s.start()
+    yield from s.hold(1.0, **GRIPS)
+
+
+MOMENTS = [while_the_arms_are_measured, in_the_ready_pose, before_the_first_stream, while_the_stream_is_replaced,
+           in_teleoperation]
+
+
+def fails(s, **state):
+    s.mark("fault")
+    for name, value in {**state, "stream_error": True}.items():
+        setattr(s.robot, name, value)
+
+
+@pytest.mark.parametrize("fault", [{"fault": "MajorFault"}, {"enabled": False, "powered": False, "servos_on": False},
+                                   {"enabled": False}], ids=["major", "power", "disabled"])
+@pytest.mark.parametrize("moment", MOMENTS)
+def test_the_program_ends_at_once_when_the_robot_is_off(monkeypatch, moment, fault):
+    """And not with the note that somebody else controls the robot."""
+    session = {}
+
+    def script(s):
+        session["s"] = s
+        yield from moment(s)
+        fails(s, **fault)
+        yield 6.0  # as long as the arms are measured and the robot is waited for before the ready pose
+        s.mark("too late")
+
+    with pytest.raises(SystemExit, match="powered off or stopped by a fault"):
+        BodySession(monkeypatch, script)
+    s = session["s"]
+    if moment in (before_the_first_stream, while_the_stream_is_replaced, in_teleoperation):
+        assert s.clock.now - s.marks["fault"] < 0.1
+
+
+@pytest.mark.parametrize("moment", MOMENTS)
+def test_a_minor_fault_is_told_soon_at_every_moment(run, moment):
+    def script(s):
+        yield from moment(s)
+        fails(s, fault="MinorFault")
+        s.robot.busy_until = 0.0
+        yield 0.1 if moment not in (while_the_arms_are_measured, in_the_ready_pose) else 5.0
+        s.mark("told")
+        yield 1.0
+
+    s = run(script)
+    assert s.note_at("told") == FAULT and s.statuses[-1][1].items() >= {
+        "state": "press_a", "stopped": True, "note": FAULT}.items()
+    assert not s.robot.events("reset_fault") and len(s.between("fault")) <= 1
+
+
+def in_idle(s):
+    yield 0.5
+
+
+def after_somebody_took_the_control(s):
+    yield from in_teleoperation(s)
+    s.robot.stream_error = True
+    yield 0.5
+    assert s.statuses[-1][1]["note"] == CONTROL_TAKEN
+    s.robot.stream_error = False
+
+
+def together_with_right_b(s):
+    yield from in_teleoperation(s)
+    s.robot.fault = "MinorFault"
+    yield from s.hold(0.1, right_b=True)
+    s.set(right_b=False)
+
+
+@pytest.mark.parametrize("moment", [in_idle, after_somebody_took_the_control, together_with_right_b])
+def test_right_a_only_tells_a_fault_that_the_operator_does_not_know(run, moment):
+    """It would move the torso and both arms, and nobody has looked at the robot yet."""
+    def script(s):
+        yield from moment(s)
+        s.set(**NO_GRIPS)
+        s.robot.fault = "MinorFault"
+        yield 0.5
+        s.mark("first")
+        yield from s.start()
+        s.mark("second")
+        yield from s.start()
+        s.mark("squeeze")
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert s.note_at("second") == FAULT and s.followed("squeeze") == ALL
+    assert not [t for t in s.robot.events("ready.start") + s.robot.events("reset_fault")
+                if s.marks["first"] < t < s.marks["second"]]
+
+
+@pytest.mark.parametrize("moment", [in_teleoperation, while_the_stream_is_replaced, before_the_first_stream])
+def test_a_fault_is_told_also_when_the_headset_is_put_around_the_neck(run, moment):
+    def script(s):
+        yield from moment(s)
+        s.set(wear="neck")
+        fails(s, fault="MinorFault")
+        yield 0.5
+        s.mark("told")
+
+    assert run(script).note_at("told") == FAULT
+
+
+def test_a_robot_that_does_not_become_ready_is_not_an_arm_in_the_way(run):
+    def script(s):
+        s.clock.every(0.005, 0.0, lambda _: setattr(s.robot, "busy_until", s.clock.now + 9.0))
+        yield from s.start()
+        yield 5.0
+        s.mark("end")
+
+    s = run(script)
+    assert s.note_at("end") == CONTROL_TAKEN and not s.robot.events("ready.start") and not s.sent
 
 
 # What the robot says about its arms ------------------------------------------------------------

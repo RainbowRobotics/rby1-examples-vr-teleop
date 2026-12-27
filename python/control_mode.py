@@ -22,7 +22,7 @@ class ControlLoss(Enum):
     """Why the robot no longer does what the stream asks for although nobody has pressed stop."""
 
     PART = "the robot has ended the command of one of its parts"
-    TAKEN = "somebody else has ended this program's control"
+    TAKEN = "the robot takes no commands from this program, for example because somebody else has ended its control"
     FAULT = "the robot has stopped itself with a minor fault"
 
 
@@ -53,6 +53,10 @@ class ControlMode(ABC):
 
     # Shown to the operator while it is set, for example why start() refused.
     note: Optional[str] = None
+    # Whether `note` says why teleoperation has ended although nobody here has asked for it.
+    explains_stop: bool = False
+    # Whether the operator knows of the minor fault that holds the robot now. Right A does not reset it before that.
+    fault_told: bool = False
 
     @classmethod
     def check_robot(cls, robot) -> None:
@@ -105,7 +109,7 @@ class ControlMode(ABC):
         return True
 
     def control_lost(self, why: ControlLoss) -> bool:
-        """The robot no longer follows. Only called with `recovers`; in start() and idle() only for a fault.
+        """The robot no longer follows. Only called with `recovers`, also in start() and, for a fault, after idle().
 
         Returning True asks for a new stream. step() goes on until stream_started() tells that it is there. Returning
         False stops teleoperation; `note` can say why.

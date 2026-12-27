@@ -659,6 +659,15 @@ def test_a_robot_program_that_stands_still_is_a_loss(around_the_neck):
     assert headset.signals == ["back"]
 
 
+def test_a_robot_that_has_stopped_is_not_called_ready(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.0)
+    assert headset.signals == ["started"]
+    robot(1.6, state="press_a", stopped=True, note="Look at the robot")
+    assert headset.panel.startswith("Stopped") and "Look at the robot" in headset.panel
+    assert "Ready" not in headset.panel and headset.signals == ["stopped"]
+
+
 def test_a_controller_that_is_not_used_may_lie_on_the_table(around_the_neck):
     _, headset, robot = around_the_neck()
     robot(1.0)
