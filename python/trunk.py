@@ -40,6 +40,8 @@ NO_FRONT = ("The robot cannot tell where you face. Stretch both arms straight ah
             "shoulders, then press A")
 STAND_UPRIGHT = "Stand upright. " + STRETCH_ARMS
 TOO_LOW = "The headset is too low. Hang it around your neck, stand upright and try again"
+HANDS_ABOVE_HEADSET = ("Your hands are too high, or the headset is too low. Hang it around your neck, and hold your hands "
+                       "at the height of your shoulders. " + STRETCH_ARMS)
 LIFTED = "The headset was lifted. Hang it around your neck. " + STRETCH_ARMS
 OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset around your neck. " + STRETCH_ARMS
 
@@ -193,7 +195,7 @@ class HeadsetTrunk(Trunk):
             return NO_FRONT
         hands = np.array([frame.right.position, frame.left.position]) - frame.head.position
         if hands.mean(axis=0)[2] > MAX_HANDS_ABOVE_HEADSET_M:
-            return TOO_LOW
+            return HANDS_ABOVE_HEADSET
         forward, right_to_left = hands.mean(axis=0)[:2], (hands[1] - hands[0])[:2]
         distance, apart = np.linalg.norm(forward), np.linalg.norm(right_to_left)
         if (hands[:, :2] @ forward).min() <= MIN_ARM_OUT_M * distance or apart < MIN_HANDS_APART_M:

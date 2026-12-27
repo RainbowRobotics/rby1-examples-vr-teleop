@@ -60,13 +60,15 @@ NO_START = "The robot did not start following. " + STRETCH_ARMS
 ARMS_STILL_MOVE = "The arms do not come to rest in the ready pose. Look at the robot. " + STRETCH_ARMS
 ARMS_NOT_READY = ("An arm stays away from the ready pose. Look at the robot. To start from where the arms are, "
                   "stretch both arms straight forward and press A again")
+ARM_IS_STRAIGHT = ("An arm is held almost straight. From there the robot would stop itself with a fault. Look for what "
+                   "holds the arm. " + STRETCH_ARMS)
 SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
 STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again. If this stays, start the program again"
 NO_STATE = "No new data from the robot. Wait a moment, then press A. If this stays, start the program again"
 TURN_LEFT = "Turn left until you face the way the robot's chest does, then squeeze again"
 TURN_RIGHT = "Turn right until you face the way the robot's chest does, then squeeze again"
-ARM_IS_CLOSE = "An arm is close to the robot's body and comes no closer"
+ARM_IS_CLOSE = "An arm is close to the robot's body and can touch it. Move that hand away"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
@@ -206,6 +208,9 @@ class BodyControl(ControlMode):
         self._out_of_reach: Optional[str] = None
         self._reach_checked_at = -math.inf
         self._told_arms_not_ready = False
+        self._start_broken_off = False
+        self._stop_pressed = False  # since right A
+        self._wear = "head"  # now; the trunk is that of the last right A
         self._warned_at = {}
 
     @classmethod
@@ -243,6 +248,8 @@ class BodyControl(ControlMode):
     # Input ------------------------------------------------------------------------
 
     def observe(self, operator: OperatorInput) -> None:
+        self._stop_pressed |= operator.stop_pressed
+        self._wear = operator.wear
         # All of them, so that right A finds the chosen one steady.
         lost = [trunk for trunk in self.trunks.values() if trunk.observe(operator, time.monotonic())]
         if self.trunk in lost:
@@ -261,7 +268,8 @@ class BodyControl(ControlMode):
         self._watch_lost_controllers(operator)
 
     def _trunk_lost(self) -> None:
-        self._warn("trunk", self.trunk.warning)
+        if self._following or self._drives:
+            self._warn("trunk", self.trunk.warning)
         for side in self._following & set(self.arms):
             self._arm_deadline.setdefault(side, self.guard.last_good + ARM_GRACE_S)
         for elbow in self.elbows.values():
@@ -319,6 +327,7 @@ class BodyControl(ControlMode):
             self.note = NO_STATE
             return False
         self._recovery.begin()
+        self._stop_pressed = False
         self.trunk = self.trunks[operator.wear]
         self.trunk.forget()
         self._stop_following()
@@ -329,7 +338,8 @@ class BodyControl(ControlMode):
                 problem = (self._reach_ready_pose(move_to_ready_pose, read_state, next_operator)
                            or self._take_over(read_state, next_operator))
         except StartCancelled:
-            self.note = self._recovery.reason  # a fault, or nothing after a stop
+            self.note = self._recovery.reason  # a fault, or None: stopped() knows the rest
+            self._start_broken_off = True
             raise
         self.note = problem
         self._recovery.refuse(problem)
@@ -359,7 +369,7 @@ class BodyControl(ControlMode):
         robot's, so the arms have to be there.
 
         Something in the way or in the hand can keep them off for good. Then the operator has to know it, and the next
-        right A starts from where they are.
+        right A starts from where they are, unless an arm would be in or near a singular posture.
         """
         told, self._told_arms_not_ready = self._told_arms_not_ready, False
         for _ in range(READY_ATTEMPTS):
@@ -387,6 +397,8 @@ class BodyControl(ControlMode):
                 return None
         if not at_rest:
             return ARMS_STILL_MOVE
+        if any(limits.is_straight(self.robot.arm(side)) for side, limits in self.arm_limits.items()):
+            return ARM_IS_STRAIGHT
         if not told:
             self._told_arms_not_ready = True
             return ARMS_NOT_READY
@@ -436,6 +448,9 @@ class BodyControl(ControlMode):
         self._publish_following()
 
     def stopped(self) -> None:
+        if self._start_broken_off:
+            self._start_broken_off = False
+            self._recovery.start_broken_off(by_operator=self._stop_pressed, wear_changed=self._wear != self.trunk.wear)
         self._stop_following()
         self.trunk.forget()
         if self._core_state is not None:

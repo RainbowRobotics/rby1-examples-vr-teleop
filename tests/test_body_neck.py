@@ -13,7 +13,7 @@ from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.xr_frame import XRFrame
 from robot_models import RobotModel
 from test_body_teleoperation import VERSIONS, assert_safe, joint_motion
-from trunk import LIFTED, NO_FRONT, OTHER_ORIGIN, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
+from trunk import HANDS_ABOVE_HEADSET, LIFTED, NO_FRONT, OTHER_ORIGIN, STAND_UPRIGHT, TOO_LOW, HeadsetTrunk
 
 HANGING = (0.05, 0.0, -0.55)
 OUT = {"right_hand": HAND_OUT, "left_hand": HAND_OUT}
@@ -310,7 +310,8 @@ def test_what_an_operator_does_between_two_squeezes_refuses_nothing(run, mount, 
     ({"right_hand": (0.6, 0.4, 0.0), "left_hand": (0.6, -0.4, 0.0)}, NO_FRONT),  # crossed
     ({"right_hand": (0.6, 0.15, 0.0), "left_hand": (0.6, -0.15, 0.0)}, NO_FRONT),  # hands together: no line
     ({**OUT, "hang": (0.2, -0.35, -0.10)}, NO_FRONT),  # beside the neck
-    ({**OUT, **TABLE}, TOO_LOW), ({**OUT, **CHAIR, "hang": (0.2, 0.0, -0.90)}, TOO_LOW)])
+    ({**OUT, **TABLE}, HANDS_ABOVE_HEADSET), ({**OUT, **CHAIR, "hang": (0.2, 0.0, -0.90)}, HANDS_ABOVE_HEADSET),
+    ({"right_hand": (0.3, 0.0, 0.52), "left_hand": (0.3, 0.0, 0.52)}, HANDS_ABOVE_HEADSET)])  # arms raised by 60 deg
 def test_right_a_needs_both_arms_out_and_the_headset_at_the_neck(run, operator, note):
     def script(s):
         yield from s.hold(0.8, wear="neck", body_tracked=False, **operator)

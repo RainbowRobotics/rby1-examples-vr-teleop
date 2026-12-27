@@ -12,7 +12,8 @@ from arm_watch import WARNING_S
 from body_session import GRIPS, NO_GRIPS, BodySession, RecordingArmLimits, RecordingLimiter, body_control
 from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, FakeRobot, teleop, translation
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
-from recovery import CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAULT
+from recovery import (CONTROL_TAKEN, FAULT, RESTARTS_PER_MINUTE, SINGULARITY_FAULT, START_INTERRUPTED,
+                      WEAR_CHANGED)
 from trunk import BodyTrunk
 
 ARM_GRACE_S, arm_version = body_control.ARM_GRACE_S, body_control.arm_version
@@ -224,6 +225,44 @@ def test_a_stop_before_the_ready_pose_prevents_it(run, cause):
 
     s = run(script)
     assert not ready_motions(s) and not s.sent
+
+
+@pytest.mark.parametrize("cause, note", [
+    ("right_b", body_control.STRETCH_ARMS), ("link", START_INTERRUPTED), ("wear", WEAR_CHANGED)])
+@pytest.mark.parametrize("ready_s", [0.0, 1.0], ids=["while the arms are measured", "in the ready pose"])
+def test_the_operator_is_told_why_a_start_was_broken_off(run, cause, note, ready_s):
+    """Until the next right A. Whoever has pressed right B knows it."""
+    def script(s):
+        s.robot.ready_s = 1.0
+        yield from s.move(0.4, right_hand=HAND_OUT, left_hand=HAND_OUT)
+        yield from s.press_a()
+        yield 0.1 + 0.6 * ready_s
+        if cause == "link":
+            s.link = False
+        s.set(right_b=cause == "right_b", wear="neck" if cause == "wear" else "head")
+        yield 0.4
+        s.link = True
+        s.set(right_b=False, wear="head")
+        yield 3.0
+        s.mark("end")
+        s.robot.ready_s = 0.4
+        yield from s.start()
+
+    s = run(script)
+    assert s.note_at("end") == note and s.statuses[-1][1].get("note") is None and s.sent
+    assert min(sent.time for sent in s.sent) > s.marks["end"]
+
+
+def test_a_body_that_is_lost_before_anything_follows_is_not_told_to_open_the_grips(run, caplog):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, body_tracked=False)
+        yield from s.hold(0.5, body_tracked=True)
+        s.mark("squeeze")
+        yield from s.hold(0.5, **GRIPS)
+
+    assert run(script).followed("squeeze") == ALL
+    assert not [record for record in caplog.records if BodyTrunk.warning in record.message]
 
 
 def test_a_body_that_is_lost_during_the_ready_pose_ends_the_start(run):

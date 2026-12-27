@@ -535,6 +535,27 @@ def test_an_arm_that_starts_outside_its_limits_is_not_given_up(run, model):
     assert s.robot.command_limits[0][model.joint_names.index("right_arm_1")] == pytest.approx(np.deg2rad(-80))
 
 
+@pytest.mark.parametrize("side", ["right", "left"])
+@pytest.mark.parametrize("angle", [-20.0, -5.0])
+def test_an_arm_that_is_held_straight_never_starts(run, model, side, angle):
+    """It gave a fault at once, and again after each right A."""
+    def script(s):
+        s.robot.stuck_deg = {f"{side}_arm_3": angle}
+        for attempt in ("first", "second"):
+            yield from s.start()
+            yield from s.hold(5.0, **GRIPS)
+            s.mark(attempt)
+            yield from s.hold(0.2, **NO_GRIPS)
+        s.robot.stuck_deg = {}
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(model, script)
+    assert s.note_at("first") == s.note_at("second") == body_control.ARM_IS_STRAIGHT
+    assert not s.robot.events("reset_fault") and not s.robot.fault
+    assert min(sent.time for sent in s.sent) > s.marks["second"] and s.followed("second") == ALL
+
+
 def test_a_wrist_that_starts_in_line_is_not_given_up_either(run):
     def script(s):
         s.robot.stuck_deg = {"right_arm_5": 3.0}

@@ -93,6 +93,7 @@ class RecordingArmLimits:
 
     folded_reach, stretched_reach = 0.2, 0.55
     at_limit = frozenset()  # sides
+    straight = frozenset()
 
     def __init__(self, dyn_robot, joint_names, side):
         self.side, self.calls = side, []
@@ -105,6 +106,9 @@ class RecordingArmLimits:
 
     def is_reached(self, planned):
         return self.side in self.at_limit
+
+    def is_straight(self, measured):
+        return self.side in self.straight
 
 
 class MeasuredPosture:

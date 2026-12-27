@@ -89,6 +89,12 @@ class ArmLimits:
         """(name, lower, upper) of each limited joint, for add_joint_limit()."""
         return [(self.names[joint], float(self.lower[joint]), float(self.upper[joint])) for joint in self._joints]
 
+    def is_straight(self, measured: np.ndarray) -> bool:
+        """Straighter than for_command() lets the arm be for good. Such an arm is at a singular posture, or has to pass
+        one on its way back: at 13 deg from straight, because its elbow is not on the line from shoulder to wrist.
+        """
+        return bool(measured[3] > self._highest[3])
+
     def is_reached(self, planned: np.ndarray) -> bool:
         """Whether a limited joint stands at the end of its range."""
         beyond = np.maximum(self._lowest + AT_LIMIT - planned, planned - self._highest + AT_LIMIT)

@@ -65,6 +65,17 @@ def robot(request):
     return RobotModel(*request.param)
 
 
+def test_a_straight_arm_is_one_that_can_stop_the_robot(robot):
+    for side in ("right", "left"):
+        limits, number = ArmLimits(robot.dynamics, robot.joint_names, side), ArmMap(robot, side)
+        for angle in range(-150, 2):
+            posture = robot.ready(**{f"{side}_arm_3": angle})[number.columns]
+            if limits.is_straight(posture):
+                assert angle > -46
+            else:
+                assert number(posture[None]).max() < 0.4 * ROBOT_STOPS_AT
+
+
 def test_no_posture_within_the_limits_stops_the_robot(robot):
     for side in ("right", "left"):
         limits = ArmLimits(robot.dynamics, robot.joint_names, side)

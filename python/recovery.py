@@ -21,6 +21,7 @@ OPERATORS_NAMES = {"mobility": "base"}  # of parts that the robot calls differen
 CONTROL_TAKEN = "The robot does not listen to this program any more. Somebody else may control it. " + STRETCH_ARMS
 FAULT = f"The robot has stopped itself with a fault. Look at the robot. {STRETCH_ARMS} to reset the fault and start again"
 SINGULARITY_FAULT = "An arm came to a posture that the robot does not allow. " + FAULT
+START_INTERRUPTED = "The start was broken off: the headset was paused or its connection was lost. " + STRETCH_ARMS
 WEAR_CHANGED = "The way to wear the headset has changed. " + STRETCH_ARMS
 
 
@@ -48,6 +49,11 @@ class Recovery:
     def refuse(self, reason: Optional[str]) -> None:
         """Right A could not start teleoperation. None: it did."""
         self.reason, self.stopped_itself = reason, False
+
+    def start_broken_off(self, by_operator: bool, wear_changed: bool) -> None:
+        """The motion to the ready pose has ended without a start. A fault has told its reason already."""
+        if self.reason is None and not by_operator:
+            self.refuse(WEAR_CHANGED if wear_changed else START_INTERRUPTED)
 
     def answered(self, ended_parts: frozenset) -> bool:
         """The robot's answer to a command. False when the stream cannot go on, and control_lost() has to decide."""
