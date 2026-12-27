@@ -132,7 +132,8 @@ class VRInput:
         self._pressed = {}
         self._gripping = set()
         self._start_pressed_at = None
-        self._stop_pressed = False
+        self._unread_stops = 0  # presses of right B
+        self._read_at = None
         self._x_open_at = -math.inf  # in a packet that was malformed otherwise
         self._released = set()
         self._filters = {name: PoseFilter() for name in ("right", "left", "head")}
@@ -140,6 +141,7 @@ class VRInput:
         self._socket = None
         self._sender = None
         self._status = {}
+        self._alarm = {}
         self._warned_at = {}
         self._closed = False
         self._announce_now = threading.Event()
@@ -150,6 +152,7 @@ class VRInput:
         """Returns the input for this tick and clears the events it reports."""
         now = time.monotonic()
         with self._lock:
+            self._read_at = now
             interrupted = self._is_interrupted(now) or self._wear_changed
             if interrupted:
                 self._interrupt()
@@ -159,7 +162,7 @@ class VRInput:
                 released=frozenset(self._released),
                 start_pressed=not interrupted and self._start_pressed_at is not None
                 and now - self._start_pressed_at <= BUTTON_EXPIRES_AFTER_S,
-                stop_pressed=self._stop_pressed,
+                stop_pressed=self._unread_stops > 0,
                 body=self._body,
                 tracked=self._tracked,
                 measured_at=self._measured_at,
@@ -168,13 +171,15 @@ class VRInput:
             self._wear_changed = False
             self._released.clear()
             self._start_pressed_at = None
-            self._stop_pressed = False
+            self._unread_stops = 0
             return result
 
     def must_stop(self):
         """True when a motion in progress has to end. Leaves the events for read()."""
+        now = time.monotonic()
         with self._lock:
-            return self._stop_pressed or self._wear_changed or self._is_interrupted(time.monotonic())
+            self._read_at = now
+            return self._unread_stops > 0 or self._wear_changed or self._is_interrupted(now)
 
     @property
     def status(self):
@@ -185,6 +190,29 @@ class VRInput:
         if status != self._status:
             self._status = status
             self._announce_now.set()
+
+    # Used by loop_watch.py ----------------------------------------------------
+
+    def is_unread_for(self, seconds):
+        """Whether the control loop has once asked for the input, but no longer does."""
+        with self._lock:
+            return self._read_at is not None and time.monotonic() - self._read_at > seconds
+
+    @property
+    def unread_stops(self):
+        """How often right B was pressed since the control loop has asked last."""
+        return self._unread_stops
+
+    def set_alarm(self, note):
+        """Shown to the operator in place of what the control loop has reported last. None takes it back."""
+        alarm = {"state": "stalled", "right": False, "left": False, "torso": False, "note": note} if note else {}
+        if alarm != self._alarm:
+            self._alarm = alarm
+            self._announce_now.set()
+
+    @property
+    def closed(self):
+        return self._closed
 
     # Network ------------------------------------------------------------------
 
@@ -233,7 +261,7 @@ class VRInput:
         """Repeated because either side may start late or restart."""
         while not self._closed:
             self._announce_now.clear()
-            message = {"ip": local_ip, "port": local_port, "status": self._status}
+            message = {"ip": local_ip, "port": local_port, "status": {**self._status, **self._alarm}}
             try:
                 self._socket.sendto(json.dumps(message).encode(), headset)
             except OSError as error:
@@ -283,7 +311,8 @@ class VRInput:
         stop, x = _is_pressed(packet, "right", "secondaryButton"), _is_pressed(packet, "left", "primaryButton")
         with self._lock:
             if stop and not self._pressed.get("stop"):
-                self._stop_pressed = self._pressed["stop"] = True
+                self._unread_stops += 1
+                self._pressed["stop"] = True
             if x is False:
                 self._x_open_at, self._pressed["left"] = now, False
                 self._held_since_interruption.discard(("left", "primary"))
@@ -372,7 +401,7 @@ class VRInput:
         # A right hand that comes back with B down stops again: a press may have been missed.
         stop = "right" in hands and hands["right"][1]["secondaryButton"]
         if stop and not self._pressed.get("stop"):
-            self._stop_pressed = True
+            self._unread_stops += 1
         self._pressed["stop"] = stop
         if paused:
             return False

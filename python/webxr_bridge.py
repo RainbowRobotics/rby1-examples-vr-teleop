@@ -34,7 +34,7 @@ ROBOT_LOST_AFTER_S = 1.5
 LOGIN_TIMEOUT_S = 10.0
 REPORT_PERIOD_S = 1.0
 ROBOT_STATES = {"starting": "robot is starting", "ready_pose": "moving to the ready pose",
-                "press_a": "ready, right A starts"}
+                "press_a": "ready, right A starts", "stalled": "no answer from its program"}
 # What the page signals and the robot's state does not say.
 SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
            "powerOff": "the motor power is being cut",

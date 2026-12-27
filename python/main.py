@@ -16,6 +16,7 @@ from grip_control import GripControl
 # The tests reach these through this module, so that they also run against older versions of it.
 from grip_control import T_conv, pose_to_se3, torso_target_in_all_directions  # noqa: F401
 from gripper import Gripper
+from loop_watch import LoopWatch
 from settings import Settings
 from vr_control_state import VRControlState
 from vr_input import OperatorInput, VRInput
@@ -23,6 +24,9 @@ import pickle
 
 # A new command stream is there within 0.12 s of the end of the old one.
 STREAM_TIMEOUT_S = 2.0
+# When the SDK (0.10.2) has waited this long for the answer to a command, it hangs for good. So this has to be longer
+# than any wait: the operating system gives up a dead connection after about 15 minutes, which ends the wait too.
+ANSWER_TIMEOUT_MS = 3_600_000
 
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)-8s - %(message)s"
@@ -366,7 +370,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
     def answer_to(command):
         """None when the robot has ended the whole stream, which the SDK tells with an exception."""
         try:
-            return stream.send_command(command)
+            return stream.send_command(command, ANSWER_TIMEOUT_MS) if mode.recovers else stream.send_command(command)
         except RuntimeError as error:
             enabled = rby.ControlManagerState.State.Enabled
             # Without power or servos and after a major fault the program ends. So it does without a connection.
@@ -379,7 +383,10 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         """Whether the mode goes on after the robot has stopped following, with a new stream."""
         if not mode.recovers:
             return False
-        wanted = mode.control_lost(ControlLoss.FAULT if has_minor_fault(robot) else why)
+        fault = has_minor_fault(robot)
+        if vr_input.unread_stops and not fault:
+            return False  # LoopWatch has passed right B on, and the next tick reads it
+        wanted = mode.control_lost(ControlLoss.FAULT if fault else why)
         if wanted:
             cancel_stream()  # the robot refuses a second stream next to it
         return wanted
@@ -429,6 +436,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
         vr_input.set_status(state="ready_pose" if moved else "press_a", dry_run=args.dry_run, **note_of(mode))
         return operator
 
+    LoopWatch(vr_input, robot.cancel_control).start()
     while True:
         now = wait_for_tick()
         operator = read_operator()

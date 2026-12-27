@@ -28,6 +28,7 @@ from rby1_xr_teleop.so3 import quat_from_matrix
 from test_command_trace import ScriptEnded, TracedRobot, VirtualTime, load_main
 from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_CLICK, STICK_X, STICK_Y, PacketConverter)
 import body_control
+import loop_watch
 import vr_input
 from body_command import ELBOW_GAINS, BodyTargets
 from body_input import CORE_JOINTS, ROBOT_FROM_WEBXR
@@ -181,6 +182,8 @@ class FollowingRobot(TracedRobot):
         self.on_command = lambda targets: None
         self.ended = set()  # parts ("torso", "right_arm", "left_arm") that ignore the rest of this stream
         self.busy_until = 0.0
+        self.cancelled = False  # the control, by cancel_control()
+        self.unreachable = False
 
     def end_part(self, *parts):
         """The robot gives them up by itself, as it does when it finds no joint motion in time."""
@@ -217,7 +220,15 @@ class FollowingRobot(TracedRobot):
         assert self.wait_for_control_ready(0), "the robot refuses a second stream"
         self.note("stream.create")
         self.ended.clear()
+        self.cancelled = False
         return self
+
+    def cancel_control(self):
+        self.note("cancel_control")
+        if self.unreachable:
+            raise RuntimeError("gRPC call failed")
+        self.following, self.cancelled = None, True
+        return True
 
     def _measure(self):
         self.history.append(dict(self.poses))
@@ -234,11 +245,14 @@ class FollowingRobot(TracedRobot):
         if targets is None:
             self.note("ready.start")
             return fake_robot.FakeReadyMotion(self)
-        if self.fault or self.stream_error:
+        if self.fault or self.stream_error or self.cancelled:
             raise RuntimeError("This command stream is expired")
         self.following = targets
         self.on_command(targets)
+        assert self.send_delay_s <= (timeout_ms or 1000) / 1000, "the SDK hangs for good after this time"
         self.clock.sleep(self.send_delay_s)
+        if self.cancelled:
+            raise RuntimeError("This command stream is expired")
         return fake_robot.command_feedback(*self.finished_parts, *(f"{BODY}.{part}_command" for part in self.ended),
                                            values=self._report())
 
@@ -640,6 +654,12 @@ class BodySession:
                     session.statuses.append((clock.now, status))
                 super().set_status(**status)
 
+            def set_alarm(self, note):
+                before = self._alarm
+                super().set_alarm(note)
+                if self._alarm != before:
+                    session.statuses.append((clock.now, {**self._status, **self._alarm}))
+
         sdk = types.SimpleNamespace(**{n: getattr(rby, n) for n in dir(rby) if not n.startswith("__")})
         for name in fake_robot.BUILDERS:
             setattr(sdk, name, lambda *a, _name=name: fake_robot.RecordingBuilder(_name, *a))
@@ -651,6 +671,10 @@ class BodySession:
         main.time = types.SimpleNamespace(monotonic=clock.monotonic, sleep=clock.sleep)
         for user in (fake_robot, vr_input, dry_run, body_control):
             monkeypatch.setattr(user, "time", main.time)
+        monkeypatch.setattr(loop_watch.LoopWatch, "start",
+                            lambda watch: clock.every(loop_watch.PERIOD_S, 0.001, lambda _: watch.check()))
+        monkeypatch.setattr(loop_watch, "threading", types.SimpleNamespace(
+            Thread=lambda target, **_: types.SimpleNamespace(start=target)))
         if self.model is None:
             monkeypatch.setattr(body_control, "ArmLimits", RecordingArmLimits)
             monkeypatch.setattr(body_control, "TargetLimiter", RecordingLimiter)

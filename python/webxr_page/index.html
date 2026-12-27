@@ -196,8 +196,10 @@ const ROBOT_STATES = {
   starting: ["Robot is starting…"],
   ready_pose: ["Moving to the ready pose", "B: stop"],
   press_a: ["Ready", "A: move to the ready pose and start"],
+  stalled: ["NO ANSWER FROM THE ROBOT PROGRAM"],
 };
 const pcLost = () => !link.admitted || !link.tick || performance.now() - link.tick[1] > PC_LOST_AFTER_MS;
+const nobodyAnswers = () => pcLost() || link.robot?.state === "stalled";
 // The PC ignores a hold that was interrupted, or that began before the connection.
 const powerOffIgnored = () => powerOffSince !== null && !powerOffRequested && !link.powerOff
   && performance.now() - powerOffSince > POWER_OFF_ANSWER_MS;
@@ -312,7 +314,7 @@ async function startVR() {
   // The origin moved under the hands: their poses before and after do not compare.
   space.addEventListener("reset", () => { origin = Date.now(); pause("view reset"); });
   const panel = createPanel(gl);
-  let wasLost = pcLost();
+  let wasLost = nobodyAnswers();
   showPage();
 
   session.requestAnimationFrame(function onFrame(_, frame) {
@@ -334,7 +336,7 @@ async function startVR() {
       watch?.update(data);
     }
     signals.update();
-    if (!watch && pcLost() !== wasLost) { wasLost = !wasLost; pulse(wasLost ? 1 : 0.4, wasLost ? 400 : 80); }
+    if (!watch && nobodyAnswers() !== wasLost) { wasLost = !wasLost; pulse(wasLost ? 1 : 0.4, wasLost ? 400 : 80); }
     panel.draw(frame, space, panelText());
   });
 }
@@ -466,7 +468,7 @@ function createWatch(signal) {
     if (answer !== powerOff && (powerOff = answer)) signal(answer === "powerOff" ? answer : "note", answer);
     watchGrips(data.hands);
     watchTracking(data);
-    if (pcLost() || !link.robot || !tracked) return lose();
+    if (nobodyAnswers() || !link.robot || !tracked) return lose();
     const message = news(link.robot) ?? (lost ? "back" : null);
     lost = false;
     if (message) signal(message);

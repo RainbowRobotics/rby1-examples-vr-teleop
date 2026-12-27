@@ -649,6 +649,16 @@ def test_a_loss_and_its_end_are_signalled_around_the_neck(around_the_neck, loss,
     assert headset.page.evaluate("tones") == [784] and not headset.errors
 
 
+def test_a_robot_program_that_stands_still_is_a_loss(around_the_neck):
+    _, headset, robot = around_the_neck()
+    robot(1.0)
+    assert headset.signals == ["started"]
+    robot(1.6, state="stalled", note="Press B to end the control")
+    assert headset.panel.startswith("NO ANSWER") and "Press B" in headset.panel and headset.signals == ["lost"]
+    robot(1.0)
+    assert headset.signals == ["back"]
+
+
 def test_a_controller_that_is_not_used_may_lie_on_the_table(around_the_neck):
     _, headset, robot = around_the_neck()
     robot(1.0)

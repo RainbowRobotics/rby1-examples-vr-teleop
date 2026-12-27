@@ -274,6 +274,8 @@ def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
         task = asyncio.create_task(stream(page, {"right": hand()}, 1.2, wear="neck"))
         received = await asyncio.to_thread(robot.packets, 0.3)
         await task
+        robot.announce(state="stalled", note="Press B")
+        await stream(page, {"right": hand()}, 1.2, wear="neck")
         assert received[-1]["wear"] == "neck"
         for event in ("lost", "started", ["lost"], None):  # only what the state above does not say
             await page.socket.send_json({"type": "signal", "event": event})
@@ -282,7 +284,8 @@ def test_a_headset_around_the_neck_has_its_messages_in_the_terminal(bridge):
     server.stop()
     lines = [line.split(" - ")[-1].strip() for line in server.process.stdout if "Robot: " in line or "headset" in line]
     assert lines == ["The headset is now around the neck", "Robot: ready, right A starts. Stretch both arms",
-                     "Robot: teleoperation", "Robot: connection or tracking lost"]
+                     "Robot: teleoperation", "Robot: no answer from its program. Press B",
+                     "Robot: connection or tracking lost"]
 
 
 def test_a_neck_session_that_outlived_the_choice_steers_nothing_but_right_b_works(bridge):

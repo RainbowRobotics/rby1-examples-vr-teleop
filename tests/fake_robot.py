@@ -149,12 +149,17 @@ def command_feedback(*finished, values=None):
 
 class FakeStream:
     def __init__(self, robot):
-        self.robot = robot
+        self.robot, self.expired = robot, False
+        robot.stream = self
 
     def send_command(self, builder, timeout_ms=1000):
-        if self.robot.stream_error or self.robot.fault:
+        if self.expired or self.robot.stream_error or self.robot.fault:
             raise RuntimeError("This command stream is expired")
         self.robot.sent.append(SentCommand.parse(builder))
+        if self.robot.send_delay_s > timeout_ms / 1000:
+            # As in SDK 0.10.2: after the timeout it holds a lock that the end of the call needs.
+            while not self.robot.closed:
+                time.sleep(0.01)
         time.sleep(self.robot.send_delay_s)
         return command_feedback(*self.robot.finished_parts)
 
@@ -202,6 +207,7 @@ class FakeRobot:
         self.fault = None  # "MinorFault" or "MajorFault"
         self.leaves_fault = True
         self.powered = self.servos_on = False
+        self.stream = None
         self.closed = False
         self.power_off_error = False
         self.sent, self.log = [], []
@@ -271,6 +277,8 @@ class FakeRobot:
 
     def cancel_control(self):
         self.note("cancel_control")
+        if self.stream is not None:
+            self.stream.expired = True
         return True
 
     def create_command_stream(self):
