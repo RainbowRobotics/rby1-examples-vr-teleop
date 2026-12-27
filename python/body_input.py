@@ -54,6 +54,7 @@ LOWEST_HEADSET_M = 0.50
 CARRIED_WINDOW_S = 1.5
 HEADSET_ABOVE_HIPS_M = 0.45
 MAX_CARRIED_M = 0.20
+MAX_CARRIED_BY_A_HAND_M = 0.30  # one of the hands may be the one that takes it, and the other one stays
 HAND_COMES_ALONG = 0.35  # a hand that moves this share of the way in the same direction
 # Less than what a headset at rest changes by. Behind the low-pass of vr_input.py a pose that is repeated only comes
 # closer and closer to the last one.
@@ -309,7 +310,8 @@ class CarriedAway:
         distance = np.linalg.norm(way)
         if distance <= MAX_CARRIED_M or not holding or not holding <= hands.keys() & hands_before.keys():
             return False
-        return all((hands[side][:2] - hands_before[side]) @ way < HAND_COMES_ALONG * distance**2 for side in holding)
+        stay = [(hands[side][:2] - hands_before[side]) @ way < HAND_COMES_ALONG * distance**2 for side in holding]
+        return all(stay) or distance > MAX_CARRIED_BY_A_HAND_M and any(stay)
 
 
 class BodyGuard(TrackingGuard):

@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from scipy.spatial.transform import Rotation
 
+from body_input import MAX_CARRIED_BY_A_HAND_M, MAX_CARRIED_M, CarriedAway
 from body_session import FRAME_S, GRIPS, NO_GRIPS, BodySession, ScriptedOperator, body_control
 from fake_robot import TORSO, teleop
 from rby1_xr_teleop.scripted import HAND_OUT
@@ -273,6 +274,34 @@ def test_hands_that_go_the_other_way_do_not_come_along_with_the_headset(run):
     assert not s.followed("stopped") and s.note_at("stopped") == CARRIED_AWAY
 
 
+@pytest.mark.parametrize("taker, other", [("right", "left"), ("left", "right")])
+def test_a_headset_that_one_of_the_gripping_hands_takes_away_stops_the_robot(run, taker, other):
+    def script(s):
+        yield from put_on(s)
+        yield from s.move(0.4, right_hand=(0.1, 0.0, -0.25), left_hand=(0.1, 0.0, -0.25))
+        yield from s.hold(2.0, **GRIPS)
+        s.mark("away")
+        yield from s.move(1.2, **headset_beside(0.45, 0.0), **{f"{taker}_hand": (0.52, 0.0, -0.2)})
+        s.mark("stopped")
+        yield 0.5
+
+    s = run(script)
+    assert not s.followed("stopped") and s.note_at("stopped") == CARRIED_AWAY
+    assert s.moved(other, "away")[0] < MAX_CARRIED_BY_A_HAND_M + 0.05, "the hand that stays"
+
+
+@pytest.mark.parametrize("comes_along, limit", [((), MAX_CARRIED_M), (("left",), MAX_CARRIED_BY_A_HAND_M),
+                                                (("right", "left"), np.inf)])
+def test_how_far_a_headset_may_go_from_the_gripping_hands(comes_along, limit):
+    for distance in (MAX_CARRIED_M, MAX_CARRIED_BY_A_HAND_M, 0.6):
+        for past in (-0.01, 0.01):
+            carried, way = CarriedAway(), np.array([distance + past, 0.0, 0.0])
+            noticed = [carried.update(way * part, np.array([0.0, 0.0, 1.0]),
+                                      {side: way * part * (side in comes_along) for side in ("right", "left")},
+                                      {"right", "left"}, part) for part in (0.0, 1.0)]
+            assert noticed == [False, distance + past > limit]
+
+
 @pytest.mark.parametrize("motion", [
     {"xy": (0.0, 0.6)}, {"xy": (0.7, 0.0)}, {"xy": (-0.4, 0.4)},  # steps: the hands come along
     {"bow_deg": 40.0}, {"body_deg": 40.0}, {"body_deg": -35.0, "bow_deg": 25.0},
@@ -296,7 +325,6 @@ def test_no_work_looks_like_a_headset_that_is_carried_away(run, motion):
 
 def test_a_bow_over_hands_that_stay_is_no_carried_headset():
     """The hands rest on a table. Without the tilt the way of the headset would count."""
-    from body_input import CarriedAway
     hands = {side: np.array([0.5, y, 0.9]) for side, y in (("right", -0.2), ("left", 0.2))}
     for tilts in (True, False):
         carried, noticed = CarriedAway(), []
