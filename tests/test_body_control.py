@@ -898,13 +898,13 @@ def test_the_base_stands_still_when_the_odometry_is_back(run):
 
 
 @pytest.mark.parametrize("grips", [{}, GRIPS], ids=["X alone", "with both grips"])
-def test_the_base_repeats_the_operators_steps_while_x_is_held(run, grips):
+def test_the_base_repeats_the_operators_steps_after_x(run, grips):
     """In place of the torso."""
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, **grips)
         s.mark("click")
-        yield from s.hold(0.2, left_x=True)
+        yield from s.press_x()
         yield from s.move(1.5, xy=(0.3, 0.1))
         yield 1.5
         s.mark("end")
@@ -948,7 +948,92 @@ def test_x_that_was_held_at_right_a_waits_for_a_new_press(run):
 
     s = run(script)
     assert not base_speeds(s, "held", "again").any() and base_speeds(s, "again").any()
-    assert s.note_at("again") == body_control.PRESS_X_AGAIN
+
+
+def test_a_second_x_ends_it_and_the_torso_follows_again(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.press_x()
+        s.mark("on")
+        yield from s.move(0.5, xy=(0.1, 0.0))
+        yield 0.5
+        s.mark("second")
+        yield from s.press_x()
+        s.mark("off")
+        yield from s.move(0.3, chest_pitch_deg=10.0)
+        yield 0.5
+
+    s = run(script)
+    assert "torso" not in s.followed("on", "second") and base_speeds(s, "on", "second").any()
+    assert "torso" in s.followed("off") and not base_speeds(s, "off")[2:].any()
+
+
+def test_every_press_of_x_switches(run):
+    def script(s):
+        yield from s.start()
+        for press in range(4):
+            yield from s.press_x(0.05)
+            yield 0.1
+            s.mark(press)
+            yield from s.move(0.4, xy=(0.1 * (press + 1), 0.0))
+            yield 0.3
+        s.mark(4)
+
+    s = run(script)
+    assert [bool(base_speeds(s, press, press + 1)[2:].any()) for press in range(4)] == [True, False, True, False]
+
+
+def test_x_during_the_ready_pose_does_not_count(run):
+    def script(s):
+        yield from s.move(0.4, right_hand=HAND_OUT, left_hand=HAND_OUT)
+        yield from s.press_a()
+        yield 0.7
+        yield from s.press_x(0.1)
+        yield 1.2
+        s.mark("ready")
+        yield from s.move(0.5, xy=(0.3, 0.0))
+
+    s = run(script)
+    assert s.sent and not base_speeds(s, "ready").any()
+
+
+def test_a_lost_link_ends_it_although_no_button_is_held(run):
+    def script(s):
+        yield from s.start()
+        yield from s.press_x()
+        yield from s.move(0.4, xy=(0.15, 0.0))
+        s.mark("lost")
+        s.link = False
+        yield 1.0
+        s.link = True
+        s.mark("back")
+        yield from s.move(0.5, xy=(0.4, 0.0))
+
+    s = run(script)
+    assert base_speeds(s, "lost")[0].any() and not base_speeds(s, "back").any()
+
+
+def test_the_torso_waits_when_the_base_stops_by_itself(run, monkeypatch):
+    """The operator is still walking, and the torso must not take up the steps in place of the base."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.press_x()
+        position = type(s.op).head_position
+        with monkeypatch.context() as patch:
+            patch.setattr(type(s.op), "head_position", lambda op: position(op) + [0.4, 0.0, 0.0])
+            yield 0.2
+        s.mark("ended")
+        yield from s.move(0.5, xy=(0.3, 0.0))
+        yield 6.0
+        s.mark("squeeze")
+        yield from s.hold(0.2, **NO_GRIPS)
+        yield from s.hold(0.5, **GRIPS)
+
+    s = run(script)
+    assert "torso" not in s.followed("ended", "squeeze") and "torso" in s.followed("squeeze")
+    assert s.note_at("squeeze") == body_control.PRESS_X_AGAIN and s.statuses[-1][1].get("note") is None
 
 
 def test_x_after_a_turn_takes_the_new_front(run):
@@ -1027,7 +1112,10 @@ def test_a_stick_that_tilts_with_x_moves_nothing(run, options):
         yield from s.hold(0.5, **GRIPS)
         s.mark("click")
         yield from s.hold(1.0, left_x=True, left_stick=(0.8, 0.0), right_stick=(0.0, 0.9))
-        yield from s.hold(0.5, left_x=False)
+        yield from s.hold(0.2, left_x=False)
+        if not no_odometry:  # without it the base has not begun to follow
+            yield from s.press_x()
+        yield 0.3
         s.mark("centre")
         yield from s.hold(0.2, left_stick=(0.0, 0.0), right_stick=(0.0, 0.0))
         yield from s.hold(0.5, right_stick=(0.0, 0.9))

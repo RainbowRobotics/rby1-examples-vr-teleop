@@ -155,7 +155,7 @@ Before the first squeeze you should know:
 - **The two arms can hit each other. Nothing keeps them apart**, because two hands have to be able to work on one thing. With Model M they can touch when its hands are less than about 0.25 m apart, with `--disable elbow` or the headset around the neck already at about 0.5 m, and those of Model A around the neck at about 0.4 m. Do not cross your arms.
 - **To stop, press right B. It stops sooner than letting go.** After you have opened the grip an arm still goes on for some centimetres ([how far](#how-far-the-robot-still-moves)). After right B, a fault or the end of the program the robot holds its arms stiffly: **a person or an object at the arm can then not push it away.** Keep everybody out of the reach of the arms.
 - **When the torso begins to follow again, it goes to your posture by itself**, by about 10° or 5 cm per second. That is so after both grips, left Y or left X. Its lean and its height always belong to yours as they did at the first squeeze after right A, so stand upright then; when you stand upright again, so does the robot. Its place and its turn go on from where it was. When you often bow while it does not follow, its place can shift by up to about a centimetre each time. Right A brings it back.
-- **Let go of the grips before you walk**, or hold left X to take the base along (Model M).
+- **Let go of the grips before you walk**, or press left X to take the base along (Model M). Press it again when you have arrived. **No button is held while you walk, so the base follows until you switch it off:** do that before you put the controllers down or take the headset off.
 
 ### Controls
 
@@ -168,7 +168,7 @@ Before the first squeeze you should know:
 | **Left Y**, held | only the torso follows; the hands keep their place in front of the chest. Works after each arm was squeezed once |
 | **A grip**, held, and look around | the robot's head turns with the headset |
 | **A grip**, held, and a **stick** | drives and turns the base. Without a grip the sticks do nothing |
-| **Left X**, held | the base follows your steps and turns, and the torso stays as it is, also while you hold both grips. No grip is needed; an arm follows as well while its grip is held. The sticks count again once both have been in the centre (Model M only) |
+| **Left X**, pressed | the base follows your steps and turns until you press X again. Letting go of X does not stop it; right B stops everything. The torso stays as it is, also while you hold both grips. No grip is needed; an arm follows as well while its grip is held. The sticks count again once both have been in the centre (Model M only) |
 | **Triggers** | grippers, as without body tracking |
 
 ### Messages
@@ -200,8 +200,8 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 | "No new data from the robot" | the program asks for the data again every second. Check the network to the robot. When the message is gone, squeeze again, or press right A if nothing had started. If it stays, start the program again |
 | "An arm is close to the robot's body and can touch it" | move that hand away from your chest or hip, or turn back. The program can hold the arm there for up to a second |
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
-| "The base follows your steps" | a reminder while left X is held: keep the floor around you free |
-| "The base does not follow you" | release left X, hold still for a moment, then press it again. It comes after your body, the headset or the controller was lost, when the base stays more than 0.6 m or 60° behind you, or when you have turned |
+| "The base follows your steps" | a reminder while the base follows: keep the floor around you free, and press left X to stop it |
+| "The base has stopped following you" | hold still for a moment, then press left X again. If you do not want the base to follow, release both grips and squeeze them again: until then the torso waits, so that it does not take up your steps. It comes after your body, the headset or the controller was lost, when the base stays more than 0.6 m or 60° behind you, or when you have turned |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
 | "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest. If the robot's hand still stays behind when yours is back in front, press right B, look at the robot, stretch both arms forward, press right A |
 | "An arm does not get to your hand" | your hand has been within its reach for some seconds, but the arm is held by one of its joints. Press right B, look at the way to the ready pose, stretch both arms forward, press right A |
@@ -262,7 +262,7 @@ until you leave VR, and is then "On the face" again.
 | The torso follows | your chest | the headset on your chest |
 | Your shoulders are | measured by body tracking | estimated from the headset |
 | Elbows | follow yours | the robot chooses them |
-| Left X: your steps and turns are read from | the headset and your shoulders | the headset alone. A bow moves it too, so stand upright while you hold X |
+| Left X: your steps and turns are read from | the headset and your shoulders | the headset alone. A bow moves it too, so stand upright while the base follows |
 | Messages | panel in the headset | sound, vibration and the PC's terminal |
 | **Taking the headset off** | **stops the robot** | **Open both grips and press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
 
@@ -315,7 +315,7 @@ As in [Body tracking](#body-tracking), with a second person at the robot and the
 
 1. Stand upright, stretch **both** arms straight ahead, your hands as far apart as your shoulders, and press **right A**. The direction from the headset to your hands becomes the robot's forward. Arms that point 30° or more to one side are refused, smaller errors can pass.
 2. **The robot moves to the ready pose without a grip, and up to three times if an arm does not get there.** A pause does not mean that it is over. Only right B stops that. Stay upright until the sound for "teleoperation has started".
-3. Now it follows only while you hold a grip, left Y or left X: a grip for each arm, both grips for the torso too, left X for the base (Model M). **Begin with both grips and a small bow.** If the robot leans to the side, press right B and start again with straight arms.
+3. Now it follows only while you hold a grip or left Y: a grip for each arm, both grips for the torso too. Only the base (Model M) needs no held button: left X switches it on, and off again. **Begin with both grips and a small bow.** If the robot leans to the side, press right B and start again with straight arms.
 4. **Open both grips and press right B before you touch the headset, also with only one hand. After you have hung it up again, press right A.**
 
 What to know:

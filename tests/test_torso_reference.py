@@ -106,9 +106,9 @@ def test_the_torso_does_not_drift(monkeypatch, wear, pause):
         s.mark("first")
         for _ in range(6):
             if pause == "x":
-                yield from s.hold(0.2, left_x=True)
+                yield from s.press_x()
                 yield from s.move(0.5, **bow(3.0))
-                yield from s.hold(0.2, left_x=False)
+                yield from s.press_x()
             else:
                 yield from s.hold(0.2, **NO_GRIPS)
                 yield from s.move(0.5, **bow(3.0))

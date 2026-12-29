@@ -113,7 +113,7 @@ class TurnableCore(XrTeleopCore):
         return self._body_drive is not None
 
     def _gates(self) -> Gates:
-        """The core also wants a grip for this. The held button is a dead man's switch by itself."""
+        """The core also wants a grip for this. Here X alone switches it: see BodyControl._switch_base()."""
         gates, settings = super()._gates(), self.settings
         may_drive = self._mode().active and settings.use_mobile_base and settings.body_drive_enabled
         return replace(gates, body_drive=may_drive, base=gates.base or may_drive and self.drives_with_operator)
@@ -128,6 +128,7 @@ class Trunk(ABC):
     lost: str
     warning: str
     arm_grace_s: float  # how long an arm goes on without the shoulder it is measured from
+    moves_base = False  # whether the base follows it now, which needs no held button
 
     def __init__(self, core: TurnableCore, guard: TrackingGuard):
         self.core, self.guard = core, guard
@@ -258,7 +259,7 @@ class HeadsetTrunk(Trunk):
                 hands[side] = controller.position
             buttons = hand["buttons"]
             if (buttons["grip"] > GRIP_PRESSED
-                    or side == "left" and (buttons["primaryButton"] or buttons["secondaryButton"])):
+                    or side == "left" and (self.moves_base or buttons["secondaryButton"])):
                 holding.add(side)
         spine = self._change_since_a(self.guard.pose)[:, 2]
         return self._carried.update(self.guard.pose.position, spine, hands, holding, now)

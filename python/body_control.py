@@ -57,6 +57,7 @@ HEADING_NOTE_STAYS = math.radians(5)  # below that, or an operator at the limit 
 MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
 WARNING_PERIOD_S = 1.0
+PRESS_X_NOTE_S = 5.0  # after the base has stopped following by itself
 BASE_BRAKES_S = 0.5  # the robot limits the acceleration, so the base moves on after the last velocity
 BASE_TURN_PER_SPEED = 2.0  # rad/s of turning for each m/s of --base_speed, as in the core's defaults
 
@@ -76,8 +77,8 @@ YOU_HAVE_TURNED = ("You have turned. Release both grips, hold still with your ha
                    "again")
 ARM_IS_CLOSE = "An arm is close to the robot's body and can touch it. Move that hand away"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
-BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
-PRESS_X_AGAIN = "The base does not follow you. Release X, hold still, then press X again"
+BASE_FOLLOWS_STEPS = "The base follows your steps. Press X to stop it. Keep the floor around you free"
+PRESS_X_AGAIN = "The base has stopped following you. Hold still, then press X again"
 ARM_WILL_MOVE = "Squeezing a grip moves that arm to your hand"
 NEAR_SINGULAR = "An arm is close to a posture in which the robot stops itself. Move that hand back"
 ARM_TURNED_OVER = "An arm has turned over. Press right B, then stretch both arms straight forward and press A"
@@ -135,7 +136,7 @@ def can_drive_with_body(args: argparse.Namespace) -> bool:
 
 
 # What the operator holds: the grips, both grips or left Y for the torso, and left X for the base.
-INPUTS = frozenset({"right", "left", "torso", "drive"})
+INPUTS = frozenset({"right", "left", "torso"})
 
 
 class RobotKinematics:
@@ -199,6 +200,12 @@ class BodyControl(ControlMode):
 
         self._neck_to_head: Optional[np.ndarray] = None  # when the base began to follow the steps
         self._drives = False
+        # Left X switches the base on and off. A press waits here for the next step().
+        self._x_held = self._x_pressed_anew = False
+        self._base_on = False
+        self._base_ended_at = -math.inf  # by itself, not by X
+        # The torso must not take up the steps of an operator who has not noticed yet that the base has stopped.
+        self._torso_waits_for_base = False
 
         self._new_stream = False
         self._recovery = Recovery()
@@ -277,8 +284,9 @@ class BodyControl(ControlMode):
             closed.add("torso")
         elif self.arms and closed.issuperset(self.arms):
             closed.add("torso")
-        if self._x_pressed(operator):
-            closed.add("drive")
+        x_held = self._x_pressed(operator)
+        self._x_pressed_anew |= x_held and not self._x_held
+        self._x_held = x_held
         opened = INPUTS - closed
         self._locked -= opened
         self._opened |= opened
@@ -299,7 +307,7 @@ class BodyControl(ControlMode):
     def _watch_sticks(self, operator: OperatorInput) -> None:
         """X takes the base from the sticks. They get it back only once both have been in the centre."""
         sticks = [hand["buttons"]["thumbstickAxis"] for hand in operator.state["hands"].values()]
-        if self._x_pressed(operator):
+        if self._base_on:
             self._sticks_blocked = True
         elif sticks and np.abs(sticks).max() <= STICK_RELEASED:
             self._sticks_blocked = False
@@ -374,6 +382,7 @@ class BodyControl(ControlMode):
         self._gripped_since_start.clear()
         for elbow in self.elbows.values():
             elbow.reset()
+        self._x_pressed_anew, self._base_ended_at = False, -math.inf  # X was not meant for a base that could not follow
         return True
 
     def _measure_arms(self, read_state, next_operator) -> Optional[str]:
@@ -467,9 +476,11 @@ class BodyControl(ControlMode):
         self._arm_deadline.clear()
         self._resets.clear()
         self._locked = set(INPUTS)  # a grip that is held now was not meant for what comes next
+        self._base_on = self._torso_waits_for_base = False
         self.trunk.followed(False)
         self._base_velocity = np.zeros(3)
         self._neck_to_head, self._drives = None, False
+        self.trunk.moves_base = False
         self.trunk.let_torso_follow(False)
         self._publish_following()
 
@@ -496,9 +507,12 @@ class BodyControl(ControlMode):
         resting = as_before - self._following
         if as_before:
             logging.warning(f"A new command stream is open. Still following: {', '.join(sorted(going_on)) or 'nothing'}")
-        driving = {"drive"} if as_before and self._drives else set()
+        base_on, waits = bool(as_before) and self._base_on, bool(as_before) and self._torso_waits_for_base
+        if self._base_on and not base_on:
+            self._base_ended_at = time.monotonic()
         self._stop_following()
-        self._following, self._locked = going_on, self._locked - going_on - driving
+        self._following, self._locked = going_on, self._locked - going_on
+        self._base_on, self._torso_waits_for_base = base_on, waits
         measured = {"torso": self.robot.pose(TORSO), **{side: ("base", self.robot.pose(HAND[side])) for side in SIDES}}
         self._sent = {**{part: self._sent[part] if part in resting else pose for part, pose in measured.items()},
                       "head": self.robot.head}
@@ -529,6 +543,7 @@ class BodyControl(ControlMode):
         if self._new_stream or not self._sent:
             self._new_stream = False
             self._begin_stream()
+        self._switch_base()  # before the losses, which end it again
         self._state_is_old = is_old(state)
         if self._state_is_old:
             self._state_lost()
@@ -540,7 +555,7 @@ class BodyControl(ControlMode):
             self._face_the_way_of_the_chest()
         drive = self._base_may_follow_steps(operator)
         grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
-        torso = self._torso_may_follow(operator, grips) and not self._x_pressed(operator)
+        torso = self._torso_may_follow(operator, grips) and not self._base_on and not self._torso_waits_for_base
         self.trunk.let_torso_follow(torso)
         self.core.torso_was_sent(self._sent["torso"])
         self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
@@ -548,7 +563,8 @@ class BodyControl(ControlMode):
 
         self._drives = self.core.drives_with_operator
         if drive and not self._drives:
-            self._locked.add("drive")  # the core would begin again by itself
+            self._end_base()  # the core would begin again by itself
+        self.trunk.moves_base = self._drives
         self._note_following(grips)
         self._base_velocity = self._limited_base_velocity()
         if self._base_velocity.any():
@@ -572,15 +588,33 @@ class BodyControl(ControlMode):
     def _lock_all(self) -> None:
         self._locked |= INPUTS
         self._sticks_blocked = True
+        self._end_base()
+
+    def _switch_base(self) -> None:
+        """Each press of X lets the base follow the operator's steps, or ends that."""
+        if "torso" in self._opened:
+            self._torso_waits_for_base = False
+        if not self._x_pressed_anew:
+            return
+        self._x_pressed_anew = False
+        self._base_on = not self._base_on
+        self._base_ended_at, self._torso_waits_for_base = -math.inf, False
+        self._sticks_blocked = True
+
+    def _end_base(self) -> None:
+        """Without a press of X. Only a new one lets the base follow again."""
+        if self._base_on:
+            self._base_on, self._torso_waits_for_base = False, True
+            self._base_ended_at = time.monotonic()
 
     def _base_may_follow_steps(self, operator: OperatorInput) -> bool:
-        if not self._x_pressed(operator) or "drive" in self._opened | self._locked:
+        if not self._base_on:
             self._neck_to_head = None
             return False
         # With an arm that follows, the base may begin at any turn: both use the same forward direction.
         may_go_on = self.guard.usable if self._drives or self._following else self._may_start()
         if not may_go_on or self.trunk.sees_body and not self._head_stays_on_the_neck(operator):
-            self._locked.add("drive")
+            self._end_base()
             return False
         return True
 
@@ -593,7 +627,7 @@ class BodyControl(ControlMode):
         if self._neck_to_head is None:
             self._neck_to_head = neck_to_head
         elif not np.linalg.norm(neck_to_head - self._neck_to_head) <= MAX_HEAD_SHIFT_M:
-            self._warn("head", "The headset jumped. Release X and press it again to move the base.")
+            self._warn("head", "The headset jumped. Press X again to move the base.")
             return False
         return True
 
@@ -619,8 +653,7 @@ class BodyControl(ControlMode):
         squeezed = any(self._button(operator, side, "grip") > GRIP_PRESSED for side in set(self.arms) - blocked)
         y_counts = (self._y_pressed(operator) and "torso" not in blocked
                     and self._gripped_since_start.issuperset(self.arms))
-        x_counts = self._x_pressed(operator) and "drive" not in blocked
-        return ((squeezed or y_counts or x_counts) and abs(self._heading()) > MAX_HEADING_AT_SQUEEZE
+        return ((squeezed or y_counts or self._base_on) and abs(self._heading()) > MAX_HEADING_AT_SQUEEZE
                 and self._facing_is_steady() and self.trunk.shows_the_front())
 
     def _face_the_way_of_the_chest(self) -> None:
@@ -696,9 +729,9 @@ class BodyControl(ControlMode):
             told = self.note == YOU_HAVE_TURNED
             turned = abs(self._heading()) > MAX_HEADING_AT_SQUEEZE - told * HEADING_NOTE_STAYS
             return YOU_HAVE_TURNED if turned else SQUEEZE_AGAIN
-        if self._x_pressed(operator) and "drive" in self._locked:
-            return PRESS_X_AGAIN
         now = time.monotonic()
+        if self._torso_waits_for_base or now - self._base_ended_at < PRESS_X_NOTE_S:
+            return PRESS_X_AGAIN
         watches = [self.watches[side] for side in self._following & set(SIDES)]
         if any(watch.turned_over(now) for watch in watches):
             return ARM_TURNED_OVER

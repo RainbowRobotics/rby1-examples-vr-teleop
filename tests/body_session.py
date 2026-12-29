@@ -573,6 +573,10 @@ class BodySession:
         yield from self.hold(seconds, right_a=True)
         self.op.right_a = False
 
+    def press_x(self, seconds=0.2):
+        yield from self.hold(seconds, left_x=True)
+        self.op.left_x = False
+
     def start(self, hands=HAND_OUT):
         """Arms out, right A, and hands back to rest during the ready pose."""
         yield from self.move(0.4, right_hand=hands, left_hand=hands)

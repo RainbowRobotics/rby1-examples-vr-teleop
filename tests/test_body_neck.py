@@ -744,7 +744,7 @@ def test_no_elbow_and_a_wrong_body_is_ignored(run):
 
 
 @pytest.mark.parametrize("grips", [{}, GRIPS], ids=["X alone", "with both grips"])
-def test_the_base_follows_the_headset_while_x_is_held(run, grips):
+def test_the_base_follows_the_headset_after_x(run, grips):
     """The core reads turns from shoulders, which only the headset shows here."""
     def script(s):
         yield from put_on(s)
@@ -770,7 +770,10 @@ def test_the_torso_goes_on_from_where_it_is_after_the_drive(run):
         yield from s.hold(0.2, left_x=True)
         yield from s.move(1.5, xy=(-0.3, 0.0))
         yield 1.0
-        yield from s.hold(1.5, left_x=False)
+        s.set(left_x=False)
+        yield 0.1
+        yield from s.press_x()
+        yield 1.5
 
     s = run(script)
     assert s.sent[-1].following == {"right", "left", "torso"}
@@ -780,7 +783,7 @@ def test_the_torso_goes_on_from_where_it_is_after_the_drive(run):
 def test_a_headset_that_is_taken_off_ends_the_drive(run):
     def script(s):
         yield from put_on(s)
-        yield from s.hold(0.3, left_x=True)
+        yield from s.press_x()
         s.mark("off")
         yield from s.hold(1.0, head_tracked=False)
         s.set(head_tracked=True)
