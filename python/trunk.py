@@ -15,9 +15,10 @@ from body_input import (BodyGuard, CarriedAway, HeadsetGuard, TrackingGuard, bod
                         body_yaw, controller_state, head_state)
 from grip_control import heading
 from rby1_xr_teleop.core import XrTeleopCore
+from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
 from rby1_xr_teleop.state import RobotInfo
-from rby1_xr_teleop.xr_frame import HeadState, XRFrame
+from rby1_xr_teleop.xr_frame import HeadState, XRFrame, rotate_frame_about_z
 from vr_input import GRIP_PRESSED, OperatorInput
 
 # Each hand has to be this far in front of the headset at right A. Hands that hang down are behind it, and the robot
@@ -30,6 +31,8 @@ MIN_ARM_OUT_M = 0.25
 # up to 20 deg off, one stretched 8 cm farther). Hands that are close together have no such line.
 MAX_FRONT_ERROR = math.radians(25)
 MIN_HANDS_APART_M = 0.15
+# At a squeeze after a turn the hands only have to be somewhere before the chest.
+MAX_HANDS_OFF_FRONT, MIN_HANDS_OUT_M = math.radians(45), 0.05
 # Stretched arms are at the height of the shoulders, at most this far above a headset that hangs from the neck.
 MAX_HANDS_ABOVE_HEADSET_M = 0.45
 # Between the two right A. Farther off, the operator is bent or the headset has moved on the chest.
@@ -47,6 +50,19 @@ CARRIED_AWAY = ("The headset has moved away from your hands. Hang it around your
 OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset around your neck. " + STRETCH_ARMS
 
 
+class TurnableCore(XrTeleopCore):
+    """The core takes the operator's forward direction only at right A. This one can also turn it later."""
+
+    def turn_operator(self, by: float) -> None:
+        """Everything goes on as if the operator had turned by this angle (rad, to the left) on the spot.
+
+        The core does the same while the base follows the operator's turn, so what it has measured stays valid.
+        """
+        self._frame.yaw += by
+        self._on_operator_frame_changed(turned_by=by)
+        self._last_frame = rotate_frame_about_z(self._last_frame, by)
+
+
 class Trunk(ABC):
     """One way to wear the headset, with the core that works for it."""
 
@@ -57,7 +73,7 @@ class Trunk(ABC):
     warning: str
     arm_grace_s: float  # how long an arm goes on without the shoulder it is measured from
 
-    def __init__(self, core: XrTeleopCore, guard: TrackingGuard):
+    def __init__(self, core: TurnableCore, guard: TrackingGuard):
         self.core, self.guard = core, guard
 
     @abstractmethod
@@ -74,7 +90,11 @@ class Trunk(ABC):
 
     @abstractmethod
     def turn(self) -> float:
-        """How far the operator has turned since right A (rad, to the left), or NaN."""
+        """How far the operator is turned against the forward direction (rad, to the left), or NaN."""
+
+    def shows_the_front(self) -> bool:
+        """Whether turn() can be trusted to be the way the operator faces, also after a large turn."""
+        return True
 
     def misplaced(self) -> Optional[str]:
         """Why nothing may begin to follow although the trunk is tracked, or None."""
@@ -117,7 +137,7 @@ class BodyTrunk(Trunk):
     arm_grace_s = 1.0
 
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
-        super().__init__(XrTeleopCore(settings, robot), BodyGuard())
+        super().__init__(TurnableCore(settings, robot), BodyGuard())
 
     def observe(self, operator, now):
         return self.guard.update(body_pose(operator.body), operator.measured_at, now)
@@ -198,6 +218,14 @@ class HeadsetTrunk(Trunk):
         head = self.core.last_frame.head
         return math.nan if head is None else self._turn_of(head)
 
+    def shows_the_front(self):
+        """A headset in a hand can point anywhere. At the neck it points to where the operator's hands are."""
+        frame = self.core.last_frame
+        if frame.head is None or frame.right is None or frame.left is None:
+            return False
+        x, y, _ = (frame.right.position + frame.left.position) / 2 - frame.head.position
+        return math.hypot(x, y) >= MIN_HANDS_OUT_M and abs(wrap_pi(math.atan2(y, x) - self.turn())) <= MAX_HANDS_OFF_FRONT
+
     def _turn_of(self, head) -> float:
         return 0.0 if self._at_a is None else float(heading(self._change_since_a(head)))
 
@@ -261,7 +289,7 @@ class HeadsetTrunk(Trunk):
         self.guard.forget_height()
 
 
-class HeldTorsoCore(XrTeleopCore):
+class HeldTorsoCore(TurnableCore):
     """The core with a torso that only moves while BodyControl lets it: torso_source has no effect around the neck.
 
     And with shoulders that turn with the chest: the core puts them beside the headset as if the operator always faced the

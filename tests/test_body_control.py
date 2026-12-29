@@ -514,55 +514,92 @@ def test_a_late_loop_needs_a_new_squeeze(run):
     assert len(s.robot.events("stream.create")) == 2 and s.between("late") and not s.followed("late")
 
 
+@pytest.mark.parametrize("turned", [-60, 90, 180])
 @pytest.mark.parametrize("inputs, parts", [({"left_y": True}, {"torso"}), (GRIPS, ALL)])
-def test_an_operator_who_has_turned_away_cannot_begin(run, inputs, parts):
-    """The core would turn a bow into a sideways tilt, and take the hands to the robot's side."""
+def test_a_squeeze_makes_the_way_the_operator_has_turned_to_the_new_front(run, inputs, parts, turned):
+    """All commands are those of an operator who has done the same without turning, but for the jitter of the tracking,
+    which does not turn along.
+    """
+    def script(angle):
+        def turns_and_works(s):
+            yield from s.start()
+            yield from s.hold(0.5, **GRIPS)
+            yield from s.hold(0.2, **NO_GRIPS)
+            yield from s.move(1.0, body_deg=float(angle))
+            yield 0.5
+            s.mark("squeeze")
+            yield from s.hold(2.5, **inputs)
+            yield from s.move(0.5, chest_pitch_deg=12.0, lean=(0.05, 0.0), right_hand=HAND_FORWARD)
+            yield 0.5
+        return turns_and_works
+
+    s, straight = run(script(turned)), run(script(0))
+    assert s.followed("squeeze") == straight.followed("squeeze") == parts
+    assert s.moved("torso", "squeeze")[0] > 0.04
+    sent, expected = s.between("squeeze"), straight.between("squeeze")
+    assert len(sent) == len(expected)
+    for a, b in zip(sent, expected):
+        for part in ("torso", "right", "left"):
+            np.testing.assert_allclose(a.pose(part), b.pose(part), atol=5e-4)
+        np.testing.assert_allclose(a.targets.head, b.targets.head, atol=5e-4)
+        for elbow in ("right_elbow", "left_elbow"):
+            x, y = getattr(a.targets, elbow), getattr(b.targets, elbow)
+            assert (x is None) == (y is None)
+            if x is not None:
+                np.testing.assert_allclose(x, y, atol=2e-3)
+
+
+def test_a_small_turn_keeps_the_front(run):
+    """Reaching out with one arm turns the shoulders too."""
     def script(s):
         yield from s.start()
+        yield from s.move(0.5, body_deg=25.0)
+        yield 0.5
         yield from s.hold(0.5, **GRIPS)
-        yield from s.hold(0.2, **NO_GRIPS)
-        yield from s.move(1.0, body_deg=90.0)
-        s.mark("away")
-        yield from s.hold(0.3, **inputs)
-        yield from s.move(0.5, chest_pitch_deg=12.0, lean=(0.05, 0.0))
-        s.mark("back")
-        yield from s.move(1.0, body_deg=20.0)
+        s.mark("lean")
+        yield from s.move(0.5, lean=(0.08, 0.0))
+        yield 0.5
+
+    s = run(script)
+    moved = s.sent[-1].pose("torso")[:3, 3] - s.between("lean")[0].pose("torso")[:3, 3]
+    np.testing.assert_allclose(moved[:2], 0.08 * np.array([np.cos(np.deg2rad(25)), np.sin(np.deg2rad(25))]), atol=5e-3)
+
+
+def test_the_front_stays_while_an_arm_follows(run):
+    """Turning it then would swing that arm to the side."""
+    def script(s):
+        yield from s.start()
+        yield from s.hold(2.5, right_squeeze=1.0)
+        yield from s.move(1.5, body_deg=60.0)
+        yield 0.5
+        s.mark("second")
+        yield from s.hold(0.5, left_squeeze=1.0)
         s.mark("open")
-        yield from s.hold(0.2, **{name: type(value)(0) for name, value in inputs.items()})
-        yield from s.hold(0.5, **inputs)
+        yield from s.hold(0.4, **NO_GRIPS)
+        s.mark("again")
+        yield from s.hold(0.5, **GRIPS)
 
     s = run(script)
-    assert not s.followed("away", "open") and s.followed("open") == parts
-    assert s.note_at("back") == body_control.TURN_RIGHT
+    assert s.followed("second", "open") == {"right"} and s.note_at("open") == body_control.YOU_HAVE_TURNED
+    assert s.followed("again") == ALL
 
 
-def test_the_way_to_turn_is_seen_from_the_operator(run):
+def test_a_squeeze_during_a_turn_does_not_count(run):
     def script(s):
         yield from s.start()
-        yield from s.move(1.0, body_deg=-60.0)  # to the right
-        yield from s.hold(0.3, right_squeeze=1.0)
-        s.mark("end")
-
-    assert run(script).note_at("end") == body_control.TURN_LEFT
-
-
-def test_the_note_about_the_way_to_turn_does_not_flicker(run):
-    def script(s):
-        yield from s.start()
-        yield from s.move(1.0, body_deg=33.0)
-        yield from s.hold(0.3, right_squeeze=1.0)
-        s.mark("turned")
-        for _ in range(4):
-            yield from s.move(0.3, body_deg=28.0)
-            yield from s.move(0.3, body_deg=33.0)
-        s.mark("still")
-        yield from s.move(0.5, body_deg=20.0)
-        yield 0.2
-        s.mark("end")
+        yield from s.move(1.0, body_deg=60.0)
+        s.mark("turning")
+        s.set(right_squeeze=1.0)
+        yield from s.move(0.5, body_deg=90.0)
+        yield 0.5
+        s.mark("open")
+        yield from s.hold(0.4, **NO_GRIPS)
+        s.mark("again")
+        yield from s.hold(0.5, right_squeeze=1.0)
 
     s = run(script)
-    assert s.note_at("turned") == body_control.TURN_RIGHT and s.note_at("end") == body_control.SQUEEZE_AGAIN
-    assert not [status for t, status in s.statuses if s.marks["turned"] < t <= s.marks["still"]]
+    assert not s.followed("turning", "open") and s.note_at("open") == body_control.YOU_HAVE_TURNED
+    assert s.followed("again") == {"right"}
 
 
 @pytest.mark.parametrize("stopped_in, press_after_s", [

@@ -9,7 +9,7 @@ from scipy.spatial.transform import Rotation
 from body_input import MAX_CARRIED_BY_A_HAND_M, MAX_CARRIED_M, CarriedAway
 from body_session import FRAME_S, GRIPS, NO_GRIPS, BodySession, ScriptedOperator, body_control
 from fake_robot import TORSO, teleop
-from rby1_xr_teleop.scripted import HAND_OUT
+from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST
 from rby1_xr_teleop.state import RobotInfo
 from rby1_xr_teleop.xr_frame import XRFrame
 from robot_models import RobotModel
@@ -595,20 +595,42 @@ def test_a_headset_that_only_repeats_its_last_pose_stops_the_robot(run):
     assert s.followed("arms stop") == set() and s.note_at("end") == HeadsetTrunk.lost
 
 
-def test_the_operator_has_to_face_the_way_of_the_chest(run):
+@pytest.mark.parametrize("turned", [-60, 90, 180])
+def test_a_squeeze_makes_the_way_the_operator_has_turned_to_the_new_front(run, turned):
+    def script(angle):
+        def turns_and_bows(s):
+            yield from put_on(s)
+            yield from s.hold(0.5, **GRIPS)
+            yield from s.hold(0.2, **NO_GRIPS)
+            yield from s.move(1.5, body_deg=float(angle), right_hand=HAND_REST, left_hand=HAND_REST)
+            yield 0.5
+            s.mark("squeeze")
+            yield from s.hold(2.2, **GRIPS)
+            yield from s.move(1.0, bow_deg=15.0)
+            yield 1.0
+        return turns_and_bows
+
+    s, straight = run(script(turned)), run(script(0))
+    assert s.followed("squeeze") == straight.followed("squeeze") == {"right", "left", "torso"}
+    sent, expected = s.between("squeeze"), straight.between("squeeze")
+    assert len(sent) == len(expected) and s.moved("torso", "squeeze")[0] > 0.05
+    for a, b in zip(sent, expected):
+        for part in ("torso", "right", "left"):
+            np.testing.assert_allclose(a.pose(part), b.pose(part), atol=5e-4)
+
+
+def test_a_headset_that_points_away_from_the_hands_does_not_show_the_front(run):
+    """It was turned by a hand or on the neck, not by the operator."""
     def script(s):
         yield from put_on(s)
-        yield from s.move(0.5, body_deg=45.0)
-        s.mark("turned")
+        yield from s.move(1.5, body_deg=90.0, right_hand=(0.0, -0.25, -0.35), left_hand=(0.0, -0.25, -0.35))
+        yield 0.5
+        s.mark("squeeze")
         yield from s.hold(1.0, **GRIPS)
-        s.mark("told")
-        yield from s.hold(0.1, **NO_GRIPS)
-        yield from s.move(0.5, body_deg=20.0)
-        yield from s.hold(1.0, **GRIPS)
+        s.mark("end")
 
     s = run(script)
-    assert s.followed("turned", "told") == set() and "Turn right" in s.note_at("told")
-    assert s.followed("told") == {"right", "left", "torso"}
+    assert not s.followed("squeeze") and s.note_at("end") == body_control.YOU_HAVE_TURNED
 
 
 @pytest.mark.parametrize("held", [GRIPS, NO_GRIPS])

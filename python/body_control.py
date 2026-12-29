@@ -11,6 +11,7 @@ import math
 import re
 import sys
 import time
+from collections import deque
 from typing import Optional
 
 import numpy as np
@@ -46,9 +47,12 @@ READY_WITHIN_M = 0.05  # of a hand from its place in front of the chest
 TAKE_OVER_TIMEOUT_S = 2.0  # for a fresh state and a visible body after the ready pose
 MAX_STATE_AGE_S = 0.2
 MAX_COMMAND_STEP_S = 0.1  # a late command must not make up for the time it missed
-# The core turns the operator's motion the way it was at right A. From a body that has turned since, a bow would tilt
-# the robot sideways and a hand in front would go to its side. Reaching out with one arm turns the shoulders too.
+# The core knows the operator's forward direction from right A. From a body that has turned since, a bow would tilt the
+# robot sideways and a hand in front would go to its side. So a squeeze from a body that is turned farther than this
+# sets the direction anew. Below it the old one stays, because reaching out with one arm turns the shoulders too.
 MAX_HEADING_AT_SQUEEZE = math.radians(30)
+# A body that still turns, or is seen badly, does not show where the operator wants to work.
+FACING_STEADY_S, FACING_STEADY_TURN = 0.3, math.radians(10)
 HEADING_NOTE_STAYS = math.radians(5)  # below that, or an operator at the limit could not read the note
 MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
@@ -68,8 +72,8 @@ SQUEEZE_AGAIN = "Not following. Release the grip, then squeeze again"
 GRIPS_BEFORE_Y = "Squeeze the grip of each arm once before Y"
 STATE_IS_OLD = "No new data from the robot. Release the grips, then squeeze again. If this stays, start the program again"
 NO_STATE = "No new data from the robot. Wait a moment, then press A. If this stays, start the program again"
-TURN_LEFT = "Turn left until you face the way the robot's chest does, then squeeze again"
-TURN_RIGHT = "Turn right until you face the way the robot's chest does, then squeeze again"
+YOU_HAVE_TURNED = ("You have turned. Release both grips, hold still with your hands in front of you, then squeeze "
+                   "again")
 ARM_IS_CLOSE = "An arm is close to the robot's body and can touch it. Move that hand away"
 TORSO_OUT_OF_REACH = "The torso cannot reach this posture"
 BASE_FOLLOWS_STEPS = "The base follows your steps. Keep the floor around you free"
@@ -204,6 +208,7 @@ class BodyControl(ControlMode):
         self._opened = set()
         self._arm_deadline = {}  # arms that go on for a moment without a body, and until when
         self._gripped_since_start = set()
+        self._headings = deque()  # (time, heading) of the last FACING_STEADY_S
         self._sticks_blocked = False
         self._lost_sticks = set()  # "right", "left": sticks of controllers that were lost since they counted last
         self._resets = set()  # collected until the next command, because the core runs faster than the commands
@@ -518,8 +523,11 @@ class BodyControl(ControlMode):
         self._recovery.wear_changed |= operator.wear != self.trunk.wear
         if self._recovery.wear_changed:
             self._lock_all()
-        grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
         self._drives = drive = self._base_may_follow_steps(operator)
+        self._watch_heading(now)
+        if self._begins_turned_away(operator) and not drive:
+            self._face_the_way_of_the_chest()
+        grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
         torso = self._torso_may_follow(operator, grips) and not drive
         self.trunk.let_torso_follow(torso)
         self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
@@ -567,8 +575,35 @@ class BodyControl(ControlMode):
         return True
 
     def _heading(self) -> float:
-        """How far the operator is turned against the robot's chest since right A (rad), to the left, or NaN."""
+        """How far the operator is turned against the robot's chest (rad), to the left, or NaN."""
         return wrap_pi(self.trunk.turn() - heading(self.robot.pose(TORSO)[:3, :3]))
+
+    def _watch_heading(self, now: float) -> None:
+        self._headings.append((now, self._heading()))
+        while self._headings[0][0] < now - FACING_STEADY_S:
+            self._headings.popleft()
+
+    def _facing_is_steady(self) -> bool:
+        (first, _), (last, latest) = self._headings[0], self._headings[-1]
+        changes = [abs(wrap_pi(angle - latest)) for _, angle in self._headings]  # NaN while the body was not seen
+        return last - first > FACING_STEADY_S / 2 and all(change <= FACING_STEADY_TURN for change in changes)
+
+    def _begins_turned_away(self, operator: OperatorInput) -> bool:
+        """Whether the operator has turned, holds still and squeezes while no part follows, so that none can jump."""
+        if self._following or not self.guard.usable or self.trunk.misplaced():
+            return False
+        blocked = self._opened | self._locked
+        squeezed = any(self._button(operator, side, "grip") > GRIP_PRESSED for side in set(self.arms) - blocked)
+        y_counts = (self._y_pressed(operator) and "torso" not in blocked
+                    and self._gripped_since_start.issuperset(self.arms))
+        return ((squeezed or y_counts) and abs(self._heading()) > MAX_HEADING_AT_SQUEEZE
+                and self._facing_is_steady() and self.trunk.shows_the_front())
+
+    def _face_the_way_of_the_chest(self) -> None:
+        turned = self._heading()
+        logging.info(f"The operator has turned by {math.degrees(turned):.0f} deg: this is the new forward direction.")
+        self.trunk.core.turn_operator(-turned)
+        self._headings.clear()
 
     def _may_start(self) -> bool:
         return (self.guard.usable and self.trunk.misplaced() is None
@@ -634,10 +669,9 @@ class BodyControl(ControlMode):
         if self._arm_deadline or not self.guard.usable and (held or y_pressed):
             return self.trunk.lost
         if locked:
-            told_to_turn = self.note in (TURN_LEFT, TURN_RIGHT)
-            if abs(self._heading()) > MAX_HEADING_AT_SQUEEZE - told_to_turn * HEADING_NOTE_STAYS:
-                return TURN_RIGHT if self._heading() > 0 else TURN_LEFT
-            return SQUEEZE_AGAIN
+            told = self.note == YOU_HAVE_TURNED
+            turned = abs(self._heading()) > MAX_HEADING_AT_SQUEEZE - told * HEADING_NOTE_STAYS
+            return YOU_HAVE_TURNED if turned else SQUEEZE_AGAIN
         now = time.monotonic()
         watches = [self.watches[side] for side in self._following & set(SIDES)]
         if any(watch.turned_over(now) for watch in watches):
