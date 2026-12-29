@@ -384,11 +384,11 @@ def test_the_operator_chooses_how_to_wear_the_headset(body_bridge):
     _, headset = body_bridge()
     page = headset.page
     assert page.is_disabled("#around-neck") and headset.requested[0][1]["optionalFeatures"] == ["body-tracking"]
-    assert page.is_hidden("#neck-notes") and page.locator("text=let the base follow your steps").is_visible()
+    assert page.is_hidden("#neck-notes") and page.locator("text=the base follows your steps").is_visible()
 
     page.reload()
     page.click("text=Around the neck")
-    assert page.is_visible("#neck-notes") and page.is_visible("text=let the base follow your steps")
+    assert page.is_visible("#neck-notes") and page.is_visible("text=the base follows your steps")
     assert page.is_hidden("text=with your chest too") and page.is_visible("text=torso with the headset too")
     headset.start_vr()
     page.wait_for_timeout(300)
