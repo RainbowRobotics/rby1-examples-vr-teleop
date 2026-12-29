@@ -542,6 +542,7 @@ class BodyControl(ControlMode):
         grips = {side for side in SIDES if self._grip_counts(operator, side, now)}
         torso = self._torso_may_follow(operator, grips) and not self._x_pressed(operator)
         self.trunk.let_torso_follow(torso)
+        self.core.torso_was_sent(self._sent["torso"])
         self._target = self.core.step(self._frame(operator, grips, drive=drive), self._core_state, now)
         self._opened.clear()
 
@@ -655,7 +656,7 @@ class BodyControl(ControlMode):
     def _note_following(self, grips: set) -> None:
         following = {part for part in (*self.arms, "torso") if self.core.arm_engaged(part)}
         started = following - self._following
-        self._resets |= started
+        self._resets |= started & set(SIDES)  # the torso goes on from its last target, which the robot already holds
         for side in started & set(SIDES):
             self._barriers[side].forget()
         # The core takes its arms up again by itself when tracking returns.

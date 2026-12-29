@@ -89,11 +89,29 @@ def test_a_squeeze_after_a_pause_does_not_repeat_what_happened_in_it(run):
         yield from s.hold(2.2, **GRIPS)
         yield from s.hold(0.5, **NO_GRIPS)
         s.mark("pause")
-        yield from s.move(1.0, xy=(0.5, 0.0), bow_deg=15.0)
+        yield from s.move(1.0, xy=(0.5, 0.0))
         yield from s.hold(1.5, **GRIPS)
 
     s = run(script)
     assert "torso" in s.followed("pause") and s.moved("torso", "pause")[0] < 0.005
+
+
+def test_a_squeeze_after_a_bow_leads_the_torso_slowly_to_the_operators_lean(run):
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(2.2, **GRIPS)
+        yield from s.hold(0.5, **NO_GRIPS)
+        yield from s.move(1.0, xy=(0.5, 0.0), bow_deg=15.0)
+        s.mark("squeeze")
+        yield from s.hold(0.5, **GRIPS)
+        s.mark("on the way")
+        yield 2.5
+        s.mark("there")
+
+    s = run(script)
+    assert 0.5 < s.moved("torso", "squeeze", "on the way")[1] < 6
+    shift, turn = s.moved("torso", "squeeze", "there")
+    assert turn == pytest.approx(15, abs=0.5) and shift < 0.2, "the bow counts, the walk does not"
 
 
 @pytest.mark.parametrize("fault", [{"head_tracked": False}, {"hang": (0.15, 0.0, 0.0)}, {"mount": (10.0, 90.0, 8.0)}])

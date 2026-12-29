@@ -753,7 +753,7 @@ def test_every_reference_reset_is_sent_once(run):
     s = run(script)
     assert s.sent[0].targets.reset_reference == ALL
     resets = [set(sent.targets.reset_reference) for sent in s.between("a") if sent.targets.reset_reference]
-    assert resets == [{"right"}, {"left", "torso"}] + [{"right", "torso"}] * 5
+    assert resets == [{"right"}, {"left"}] + [{"right"}] * 5, "the torso goes on from its last target"
 
 
 def test_the_head_follows_the_headset_only_while_a_grip_is_held(run):

@@ -18,8 +18,10 @@ from rby1_xr_teleop.core import XrTeleopCore
 from rby1_xr_teleop.gating import Gates
 from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
+from rby1_xr_teleop.so3 import quat_from_matrix
 from rby1_xr_teleop.state import RobotInfo, RobotState
 from rby1_xr_teleop.xr_frame import HeadState, XRFrame, rotate_frame_about_z
+from torso_reference import HIP_BELOW_CHEST_M, HIP_BELOW_NECK_HEADSET_M, Approach, TorsoReference
 from vr_input import GRIP_PRESSED, OperatorInput
 
 # Each hand has to be this far in front of the headset at right A. Hands that hang down are behind it, and the robot
@@ -55,7 +57,46 @@ OTHER_ORIGIN = "VR was started again or its view was reset. Hang the headset aro
 
 
 class TurnableCore(XrTeleopCore):
-    """The core takes the operator's forward direction only at right A. This one can also turn it later."""
+    """The core takes the operator's forward direction only at right A. This one can also turn it later.
+
+    And its torso does not drift: see torso_reference.py.
+    """
+
+    hip_below_m = HIP_BELOW_CHEST_M  # below the pose that moves the torso
+
+    def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
+        super().__init__(settings, robot)
+        self._torso_reference, self._approach = TorsoReference(self.hip_below_m), None
+        self._torso_sent: Optional[np.ndarray] = None
+
+    def reset(self, state: RobotState) -> None:
+        super().reset(state)
+        self._torso_reference.forget()
+        self._approach = None
+
+    def torso_was_sent(self, pose: np.ndarray) -> None:
+        """Where the torso rests or goes to, in the base frame. Before every step(), or the measured torso counts."""
+        self._torso_sent = pose
+
+    def _operator_turn(self, frame: XRFrame) -> float:
+        """How far the operator is turned against the forward direction (rad, to the left)."""
+        return body_yaw(frame.body)
+
+    def _update_torso(self, frame: XRFrame, snap: RobotState, gates: Gates) -> None:
+        clutch = self._clutch["torso"]
+        followed = clutch is not None and clutch.engaged
+        super()._update_torso(frame, snap, gates)
+        if clutch is None or not clutch.engaged:
+            self._approach = None
+            return
+        now = self._last_tick_t
+        if not followed:
+            chest = self._torso_driver_pose(frame)
+            rest = snap.torso if self._torso_sent is None else self._torso_sent
+            target = self._torso_reference.begin(chest, self._operator_turn(frame), rest)
+            clutch.engage(chest[:3, 3], quat_from_matrix(chest[:3, :3]), target)
+            self._approach = Approach(rest, target, now)
+        self._torso_target = self._approach.pose(clutch.last_commanded, now)
 
     def turn_operator(self, by: float) -> None:
         """Everything goes on as if the operator had turned by this angle (rad, to the left) on the spot.
@@ -314,6 +355,8 @@ class HeldTorsoCore(TurnableCore):
     same way.
     """
 
+    hip_below_m = HIP_BELOW_NECK_HEADSET_M
+
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo, turn_of: Callable[[HeadState], float]):
         """`turn_of`: how far the operator has turned since right A (rad, to the left), from the headset."""
         super().__init__(settings, robot)
@@ -344,6 +387,9 @@ class HeldTorsoCore(TurnableCore):
             axis = raw.head.position - HEADSET_BEFORE_AXIS_M * np.array([math.cos(turn), math.sin(turn), 0.0])
             raw = replace(raw, body=body_facing(turn), head=replace(raw.head, position=axis))
         super()._update_body_drive(raw, snap)
+
+    def _operator_turn(self, frame: XRFrame) -> float:
+        return self._turn_of(frame.head)
 
     def _torso_engage_allowed(self) -> bool:
         return self._torso_may_follow
