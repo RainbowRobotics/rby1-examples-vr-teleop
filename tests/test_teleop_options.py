@@ -42,7 +42,7 @@ def unity(yaw=0.0, pitch=0.0):
 
 @pytest.mark.parametrize("facing", [unity(), unity(pitch=40), unity(yaw=90), unity(yaw=-150, pitch=60)])
 def test_the_torso_follows_the_head_in_all_directions(session, facing):
-    s = session(torso_all_directions=True)
+    s = session()
     s.begin(pose(0, 1.6, 0, facing))
     before = s.last
     s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.6, 0, facing))
@@ -56,13 +56,21 @@ def test_the_torso_follows_the_head_in_all_directions(session, facing):
 
 @pytest.mark.parametrize("head, expected", [((5, 0, 5), (0.3, -0.2)), ((-5, 0, -5), (-0.2, 0.2))])
 def test_the_torso_stops_before_the_robot_tips_over(session, head, expected):
-    s = session(torso_all_directions=True)
+    s = session()
     s.begin(pose(0, 1.6, 0))
     s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(0, 1.6, 0))
     s.wait(0.3)
     s.headset.show(hand(grip=1.0), hand(grip=1.0), pose(head[0], 1.6, head[2]))
     s.wait(0.5)
     np.testing.assert_allclose(s.last.targets[TORSO][:2, 3], expected, atol=1e-6)
+
+
+@pytest.mark.parametrize("model, farthest", [("m", (0.30, 0.20)), ("a", (0.15, 0.05)), ("A", (0.15, 0.05))])
+def test_each_model_has_its_own_torso_range(model, farthest):
+    start, head = np.eye(4), np.eye(4)
+    start[:3, 3], head[:3, 3] = (0.10, 0.0, 1.0), (1.0, 1.0, 0.0)
+    target = teleop.torso_target_in_all_directions(np.eye(4), head, start, model)
+    np.testing.assert_allclose(target[:2, 3], farthest)
 
 
 def test_a_torso_outside_the_range_does_not_jump_back(session):
@@ -149,6 +157,13 @@ def test_a_taken_port_ends_the_program_instead_of_running_without_input(session)
 def test_command_line_defaults(arguments, expected):
     args = vars(teleop.parse_args(arguments))
     assert {name: args[name] for name in expected} == expected
+
+
+@pytest.mark.parametrize("arguments, expected", [
+    ([], True), (["--torso_all_directions"], True), (["--no_torso_all_directions"], False),
+    (["--whole_body"], True), (["--cartesian_position"], True)])
+def test_the_torso_follows_in_all_directions_by_default(arguments, expected):
+    assert teleop.parse_args(["--webxr", *arguments]).torso_all_directions is expected
 
 
 @pytest.mark.parametrize("arguments", [[], ["--local_ip", "a"], ["--webxr", "--disable", "leg"],

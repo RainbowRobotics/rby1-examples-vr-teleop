@@ -1833,7 +1833,8 @@ def test_a_dry_run_prints_the_targets(run, caplog):
 
 @pytest.mark.parametrize("arguments", [
     ["--local_ip", "a", "--meta_quest_ip", "b"], ["--webxr", "--whole_body"], ["--webxr", "--cartesian_position"],
-    ["--webxr", "--torso_all_directions"], ["--webxr", "--torso_max_pitch", "0"],
+    ["--webxr", "--torso_all_directions"], ["--webxr", "--no_torso_all_directions"],
+    ["--webxr", "--torso_max_pitch", "0"],
     ["--webxr", "--torso_max_pitch", "60"], ["--webxr", "--rby1_model", "ub"], ["--webxr", "--disable", "leg"]])
 def test_options_that_do_not_fit_body_tracking(arguments):
     with pytest.raises(SystemExit):

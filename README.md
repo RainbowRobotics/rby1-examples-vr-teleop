@@ -80,7 +80,8 @@ To finish, press right B, leave VR and end the program with `Ctrl+C`.
 Good to know:
 
 - **An arm starts from where it is.** Out of reach? Release the grip, bring your hand back and grip again.
-- **The torso follows your head up and down and as you tilt and turn it**, so look around with your eyes while it follows.
+- **The torso follows your head in all directions, and as you tilt and turn it**, so look around with your eyes while it follows.
+- **Let go of the grips and left Y before you walk**, or the torso goes with you to the end of its range.
 - **After an interruption nothing moves by itself.** Release the grip or stick once, then use it again.
 - The robot's head looks at the middle between its hands. It does not follow the headset.
 - After cutting the power or a robot fault, the program ends. Start it again. (With `--body_tracking` it goes on after a minor fault: the page says so, and the next right A resets it.)
@@ -104,8 +105,9 @@ venv/bin/python python/webxr_bridge.py --check
 venv/bin/python python/main.py --webxr --rby1_model m --disable left_arm,torso,base   # only the right arm
 ```
 
-**…move the torso forward, backward and sideways too**: add `--torso_all_directions`. It stays within a
-range chosen so that the robot does not tip over with up to 3 kg in each hand. Let go of the grips before you walk.
+**…move the torso only up and down**: add `--no_torso_all_directions`. By default it also follows you forward, backward
+and sideways, within a range chosen so that a robot that stands still does not tip over with up to 3 kg in each hand
+(calculated). Drive slowly while the torso is far out. `--whole_body` does not keep this range: far hands pull the torso out.
 
 **…follow the hands more exactly**: add `--cartesian_position`. By default the arms are compliant: they lag a little
 and give way to a contact. With this option **they do not give way**; the motors push with all the force they have.
@@ -157,7 +159,7 @@ systemctl --user restart webxr-teleop   # only if it starts at boot; ends a runn
 
 | How it moves | |
 | --- | --- |
-| `--torso_all_directions` | the torso also follows forward (0.3 m), backward (0.2 m) and sideways (0.2 m) |
+| `--no_torso_all_directions` | the torso follows only up and down. By default it also follows, from the ready pose, about 0.2 m forward, 0.3 m backward and 0.15 m sideways (Model A: 0.05 m each way) |
 | `--body_tracking` | arms, elbows, torso, head and base follow your body ([Body tracking](docs/webxr.md#body-tracking)). Needs `--webxr` and a Quest 3 or 3S; not with the other options of this table, except `--standard_mode` |
 | `--torso_max_pitch` | with `--body_tracking`: how far the torso leans forward, in degrees from upright (default: 25, at most 45) |
 | `--cartesian_position` | position control instead of impedance: more exact, but does not give way to a contact. Not with `--whole_body` |

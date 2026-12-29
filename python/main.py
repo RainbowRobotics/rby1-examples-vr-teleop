@@ -668,9 +668,14 @@ def build_parser() -> argparse.ArgumentParser:
              f"(default: {Settings.torso_max_pitch_deg:.0f})"
     )
     parser.add_argument(
-        "--torso_all_directions", action="store_true",
-        help="The torso also follows the head forward, backward and sideways, not only up and down; "
-             "it stops before the robot could tip over"
+        # Not True: --body_tracking has to tell a default from a wish that it cannot fulfil.
+        "--torso_all_directions", action="store_true", default=None,
+        help="The torso follows the head in all directions, within a range for each model that keeps the robot from tipping "
+             "over while it stands. This is the default"
+    )
+    parser.add_argument(
+        "--no_torso_all_directions", dest="torso_all_directions", action="store_false", default=None,
+        help="The torso follows the head only up and down, not forward, backward or sideways"
     )
     parser.add_argument(
         "--base_speed", type=parse_base_speed,
@@ -690,6 +695,8 @@ def check_body_tracking_options(parser: argparse.ArgumentParser, args: argparse.
     for option in ("whole_body", "cartesian_position", "torso_all_directions"):
         if getattr(args, option):
             parser.error(f"--body_tracking cannot be combined with --{option}")
+    if args.torso_all_directions is False:
+        parser.error("--body_tracking cannot be combined with --no_torso_all_directions")
     if args.rby1_model.lower() not in ("a", "m"):
         parser.error("--body_tracking supports the models a and m")
 
@@ -711,6 +718,7 @@ def parse_args(arguments=None) -> argparse.Namespace:
         args.torso_max_pitch = args.torso_max_pitch or Settings.torso_max_pitch_deg
     else:
         refuse_body_tracking_options(parser, args)
+        args.torso_all_directions = args.torso_all_directions is not False
     if args.webxr:
         args.local_ip = args.meta_quest_ip = "127.0.0.1"
     elif not (args.local_ip and args.meta_quest_ip):

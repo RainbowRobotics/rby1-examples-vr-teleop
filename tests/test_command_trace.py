@@ -30,7 +30,7 @@ FIRST_FRAME_S, FIRST_STATE_S = 0.003, 0.007
 DECIMALS, TOLERANCE = 6, 2e-6
 SESSIONS = {
     "default": {},
-    "torso_all_directions": {"torso_all_directions": True},
+    "torso_up_and_down": {"torso_all_directions": False},
     "whole_body": {"whole_body": True},
     "cartesian_position": {"cartesian_position": True},
     "disable_left_arm_torso_base": {"disable": {"left_arm", "torso", "base"}, "base_speed": 0.0},

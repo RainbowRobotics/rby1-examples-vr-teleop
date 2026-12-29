@@ -11,11 +11,8 @@ from torso_reach import JOINTS as TORSO_JOINTS, TorsoReach
 
 CONTROL_HOLD_S = 1.0
 
-# Range of link_torso_5 in the base frame (m). Forward it ends where the center of mass, with outstretched arms and
-# 3 kg in each hand, is about 10 cm behind the front wheels. The support behind and beside a Model A is not known
-# yet, so that one stays near its ready pose, which has x 0.10.
-TORSO_X_RANGE = {"m": Settings.torso_x_range, "a": (0.05, 0.15)}
-TORSO_Y_RANGE = {"m": Settings.torso_y_range, "a": (-0.05, 0.05)}
+# Range of link_torso_5 in the base frame (m), by model.
+TORSO_X_RANGE, TORSO_Y_RANGE = Settings.torso_x_range, Settings.torso_y_range
 TORSO_Z_RANGE = (0.80, 1.20)
 # Forward end while the base moves: braking the base at BASE_LINEAR_ACCELERATION also pushes the robot forward.
 TORSO_X_MAX_BASE_MOVING = {"m": 0.15, "a": 0.10}

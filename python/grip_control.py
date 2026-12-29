@@ -54,13 +54,15 @@ def heading(rotation: np.ndarray) -> float:
     return np.arctan2(rotation[1, 0] - rotation[0, 1], rotation[0, 0] + rotation[1, 1])
 
 
-def torso_target_in_all_directions(head_start: np.ndarray, head: np.ndarray, torso_start: np.ndarray) -> np.ndarray:
+def torso_target_in_all_directions(head_start: np.ndarray, head: np.ndarray, torso_start: np.ndarray,
+                                   model: str = "m") -> np.ndarray:
     """Torso pose that repeats the head's motion since the grips closed, forward meaning the operator's forward."""
     turn = R.from_euler("z", heading(torso_start[:3, :3]) - heading(head_start[:3, :3])).as_matrix()
     target = np.identity(4)
     target[:3, :3] = torso_start[:3, :3] @ head_start[:3, :3].T @ head[:3, :3]
     target[:3, 3] = torso_start[:3, 3] + turn @ (head[:3, 3] - head_start[:3, 3])
-    for axis, (low, high) in enumerate((Settings.torso_x_range, Settings.torso_y_range)):
+    for axis, ranges in enumerate((Settings.torso_x_range, Settings.torso_y_range)):
+        low, high = ranges.get(model.lower(), ranges["m"])
         # A start outside the range must not make the torso jump back into it.
         start = torso_start[axis, 3]
         target[axis, 3] = np.clip(target[axis, 3], min(low, start), max(high, start))
@@ -293,7 +295,8 @@ class GripControl(ControlMode):
                 torso_T = torso_target_in_all_directions(
                     self.vr_state.head_controller_start_pose,
                     self.vr_state.head_controller_current_pose,
-                    self.vr_state.torso_start_pose)
+                    self.vr_state.torso_start_pose,
+                    self.args.rby1_model)
             self.vr_state.torso_locked_pose = torso_T
         else:
             torso_T = self.vr_state.torso_locked_pose

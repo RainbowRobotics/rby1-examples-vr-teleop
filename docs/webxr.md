@@ -100,8 +100,8 @@ Add one thing at a time, with the emergency stop in your hand:
 1. `--dry_run`: the robot is read, but not powered. Check the panel in the headset.
 2. `--disable left_arm,torso,base`: only the right arm follows. **A still moves torso, both arms and head to the ready pose**, so keep the whole range clear at every step.
 3. `--disable torso,base`: both arms.
-4. Everything. `--base_speed` limits the mobile base.
-5. `--torso_all_directions`: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
+4. `--no_torso_all_directions`: everything, but the torso follows the head only up and down. `--base_speed` limits the mobile base.
+5. Without that option: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
 
 ## Body tracking
 
@@ -139,7 +139,7 @@ Then go on one step after the other, with free hands and nothing in the grippers
 
 Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 
-`--body_tracking` cannot be combined with `--whole_body`, `--cartesian_position` or `--torso_all_directions`.
+`--body_tracking` cannot be combined with `--whole_body`, `--cartesian_position` or `--no_torso_all_directions`. The torso always follows the chest in all directions.
 
 ### Start
 

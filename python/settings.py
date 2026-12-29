@@ -29,10 +29,11 @@ class Settings:
     # Shorter than the arms': the base must not travel on if this program hangs.
     mobile_control_hold_time: float = 0.5
 
-    # Where link_torso_5 may be sent in the base frame (m). Outside it the center of mass of a Model M
-    # with outstretched arms and 3 kg in each hand comes close to the wheels, and the robot can tip over.
-    torso_x_range: ClassVar[tuple] = (-0.20, 0.30)
-    torso_y_range: ClassVar[tuple] = (-0.20, 0.20)
+    # Where link_torso_5 may be sent in the base frame (m), by model. Outside it the center of mass, with outstretched
+    # arms and 3 kg in each hand, comes close to the edge of the support, and the robot can tip over. A Model A is
+    # lighter and narrower: in the range of a Model M it would have no margin left at the back.
+    torso_x_range: ClassVar[dict] = {"m": (-0.20, 0.30), "a": (0.05, 0.15)}
+    torso_y_range: ClassVar[dict] = {"m": (-0.20, 0.20), "a": (-0.05, 0.05)}
 
     # Where right A takes torso_0 to torso_5, right_arm_0 to right_arm_6 and left_arm_0 to left_arm_6.
     ready_pose_deg: ClassVar[tuple] = (0.0, 45.0, -80.0, 45.0, 0.0, 0.0,

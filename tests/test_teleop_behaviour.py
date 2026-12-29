@@ -72,8 +72,8 @@ def test_releasing_the_grip_holds_the_last_target(session):
     np.testing.assert_allclose(s.moved(LEFT_ARM, before), (0.1, 0, 0), atol=1e-4)
 
 
-def test_both_grips_let_the_torso_follow_head_height_only(session):
-    s = session()
+def test_both_grips_let_the_torso_follow_head_height_only_on_request(session):
+    s = session(torso_all_directions=False)
     head = lambda *xyz: pose(*xyz)
     s.begin(head(0, 1.6, 0))
     before = s.last
