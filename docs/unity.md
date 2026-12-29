@@ -2,9 +2,8 @@
 
 The app needs no PIN and no browser, but it has to be built and installed with Unity. If you have a Meta Quest 3,
 [the headset's browser](../README.md#quick-start) is the shorter way. The controls are
-[the same](../README.md#controls), with two differences:
+[the same](../README.md#controls), with one difference:
 
-- **A single press of left X cuts the 48 V motor power.**
 - The robot is powered as soon as the Python program starts, not only when you put the headset on.
 
 ## You need

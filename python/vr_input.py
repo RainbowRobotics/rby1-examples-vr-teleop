@@ -9,16 +9,16 @@ robot, and "tracked": false on a hand whose pose is only the last known one. Wit
 tracking it also sends "body": {joint: [x, y, z, qx, qy, qz, qw]}, see webxr_packet.BODY_JOINTS,
 and "wear": "neck" while the headset hangs around the neck instead of sitting on the face, then with "origin", a
 number that changes with the origin of the poses.
-"stops" and "power_offs" say how often right B was pressed and left X was held so far, once that has happened.
+"stops" says how often right B was pressed so far, once that has happened.
 
 Safety rules, in one place:
   * no packet for STALE_AFTER_S, or "paused", is an interruption: no hands, no motion;
     so is another way to wear the headset, because its pose then means something else;
   * after an interruption a control counts only once it has been seen released;
-    for a grip and a click of the stick, a controller that was not tracked is an interruption too;
-  * the stop button (right B) always counts, and so does left X, which cuts the motor power: also in a packet that is
-    malformed otherwise, and with the bridge also when the packets with the press were lost;
-  * a packet with a malformed pose is lost as a whole apart from those two; with body tracking it costs only the
+    for a grip and left X, a controller that was not tracked is an interruption too;
+  * the stop button (right B) always counts: also in a packet that is malformed otherwise, and with the bridge also
+    when the packets with the press were lost;
+  * a packet with a malformed pose is lost as a whole apart from that; with body tracking it costs only the
     device with that pose, which counts as not tracked, and every button counts;
   * a release between two reads is remembered, so an arm restarts from where it is.
 """
@@ -116,8 +116,7 @@ class JumpDetector:
 
 
 class VRInput:
-    def __init__(self, on_power_off=None, body_tracking=False):
-        self.on_power_off = on_power_off
+    def __init__(self, body_tracking=False):
         self._body_tracking = body_tracking
         self._lock = threading.Lock()
         self._state = {"hands": {}}
@@ -133,13 +132,12 @@ class VRInput:
         # Controls that must be seen released before they count again.
         self._held_since_interruption = set()
         self._arm_release_gate()
-        self._pressed = {}
+        self._stop_held = self._start_held = False
         self._gripping = set()
         self._start_pressed_at = None
         self._unread_stops = 0  # presses of right B
         self._read_at = None
-        self._x_open_at = -math.inf  # in a packet that was malformed otherwise
-        self._counted = {}  # "stops" and "power_offs" in the last packet
+        self._stops_counted = None  # "stops" in the last packet
         self._released = set()
         self._filters = {name: PoseFilter() for name in ("right", "left", "head")}
         self._jumps = {side: JumpDetector() for side in ("right", "left")}
@@ -261,7 +259,7 @@ class VRInput:
                     self._warn("sender", f"Ignoring a second input source at {sender}; {self._sender} is active.")
                     return False
                 self._sender = sender
-                self._counted.clear()
+                self._stops_counted = None
         return True
 
     def _announce_loop(self, headset, local_ip, local_port):
@@ -303,39 +301,27 @@ class VRInput:
                 self._interrupt()
             self._last_packet = now
             self._paused = paused
-            power_off = self._update_buttons(hands, paused, now, self._newly_counted(packet, "stops"))
-            power_off |= self._newly_counted(packet, "power_offs") > 0
+            self._update_buttons(hands, paused, now, self._newly_counted_stops(packet))
             if not paused:
                 self._update_state(hands, head, timestamp)
                 self._body = body
                 self._measured_at = timestamp
                 self._origin = origin
-        if power_off:
-            self._request_power_off()
 
     def _feed_stops(self, packet):
         """The rest of this packet cannot be used, and it does not count as a sign of life either."""
-        now, power_off = time.monotonic(), False
-        stop, x = _is_pressed(packet, "right", "secondaryButton"), _is_pressed(packet, "left", "primaryButton")
+        stop = _stop_is_pressed(packet)
         with self._lock:
-            self._unread_stops += max(bool(stop and not self._pressed.get("stop")), self._newly_counted(packet, "stops"))
-            self._pressed["stop"] = stop or self._pressed.get("stop")
-            power_off = self._newly_counted(packet, "power_offs") > 0
-            if x is False:
-                self._x_open_at, self._pressed["left"] = now, False
-                self._held_since_interruption.discard(("left", "primary"))
-            elif x and not self._pressed.get("left") and now - self._x_open_at <= STALE_AFTER_S:
-                # Like the release gate, which every read() closes again while no packet counts.
-                power_off = self._pressed["left"] = True
-        if power_off:
-            self._request_power_off()
+            self._unread_stops += max(stop and not self._stop_held, self._newly_counted_stops(packet))
+            self._stop_held |= stop
 
-    def _newly_counted(self, packet, name):
+    def _newly_counted_stops(self, packet):
         """Presses since the last packet that has arrived. What the first one brings is from before this program."""
-        count = packet.get(name, 0) if isinstance(packet, dict) else None
+        count = packet.get("stops", 0) if isinstance(packet, dict) else None
         if type(count) is not int:
             return 0
-        before, self._counted[name] = self._counted.get(name, count), count
+        before = count if self._stops_counted is None else self._stops_counted
+        self._stops_counted = count
         return max(0, count - before)  # a bridge that was started again begins at 0
 
     def _read_hand(self, data):
@@ -367,18 +353,6 @@ class VRInput:
             self._warned_at[topic] = now
             logging.warning(message)
 
-    def _request_power_off(self):
-        if self.on_power_off is not None:
-            # Not a daemon: main.py may exit on the stream error this causes, and the
-            # request must still go out.
-            threading.Thread(target=self._power_off, name="power_off").start()
-
-    def _power_off(self):
-        try:
-            self.on_power_off()
-        except Exception as error:  # noqa: BLE001 - whatever the SDK raises, input must live on
-            logging.error(f"Power off failed: {error}")
-
     def _is_stale(self, now):
         return self._last_packet is None or now - self._last_packet > STALE_AFTER_S
 
@@ -396,7 +370,7 @@ class VRInput:
 
     def _arm_release_gate(self):
         self._held_since_interruption = {
-            (side, control) for side in ("right", "left") for control in ("primary", "grip", "stick", "click")}
+            (side, control) for side in ("right", "left") for control in ("primary", "grip", "stick")}
         self._held_since_interruption.add(("left", "secondary"))
 
     def _release(self, *names):
@@ -413,24 +387,19 @@ class VRInput:
         return (side, control) in self._held_since_interruption
 
     def _update_buttons(self, hands, paused, now, counted_stops):
-        """Rising edges only: a held button is one press. Returns True for a new power-off press."""
+        """Rising edges only: a held button is one press."""
         # A right hand that comes back with B down stops again: a press may have been missed.
         stop = "right" in hands and hands["right"][1]["secondaryButton"]
-        self._unread_stops += max(bool(stop and not self._pressed.get("stop")), counted_stops)
-        self._pressed["stop"] = stop
-        if paused:
-            return False
-        power_off = False
-        for side, (_, buttons, _) in hands.items():
-            pressed = not self._is_blocked(side, "primary", buttons["primaryButton"]) and buttons["primaryButton"]
-            if pressed and not self._pressed.get(side):
-                if side == "right":
-                    # A and B lie under the same thumb: a held stop button wins.
-                    self._start_pressed_at = None if stop else now
-                else:
-                    power_off = True
-            self._pressed[side] = pressed
-        return power_off
+        self._unread_stops += max(stop and not self._stop_held, counted_stops)
+        self._stop_held = stop
+        if paused or "right" not in hands:
+            return
+        start = hands["right"][1]["primaryButton"]
+        start = not self._is_blocked("right", "primary", start) and start
+        if start and not self._start_held:
+            # A and B lie under the same thumb: a held stop button wins.
+            self._start_pressed_at = None if stop else now
+        self._start_held = start
 
     def _update_state(self, hands, head, timestamp):
         state, waiting_grips = {"hands": {}}, set()
@@ -438,11 +407,15 @@ class VRInput:
         torso_button = not self._is_blocked("left", "secondary", torso_button) and torso_button
         if not torso_button:
             self._released.add("torso")
+        drive_button = "left" in hands and hands["left"][1]["primaryButton"]
+        drive_button = not self._is_blocked("left", "primary", drive_button) and drive_button and hands["left"][2]
         for side in ("right", "left"):
             pose, buttons, tracked = hands.get(side, (None, None, False))
             if pose is None or not tracked:
                 self._release(side)
-                self._held_since_interruption |= {(side, "grip"), (side, "click")}
+                self._held_since_interruption.add((side, "grip"))
+                if side == "left":
+                    self._held_since_interruption.add((side, "primary"))
             elif self._jumps[side].jumped(*pose, timestamp):
                 logging.warning(f"The {side} controller pose jumped. Squeeze the grip again to continue.")
                 self._release(side)
@@ -456,7 +429,6 @@ class VRInput:
                 grip = 0.0
             if self._is_blocked(side, "stick", max(map(abs, stick)) > STICK_RELEASED):
                 stick = [0.0, 0.0]
-            click = not self._is_blocked(side, "click", buttons["thumbstickButton"]) and buttons["thumbstickButton"]
             if grip <= GRIP_PRESSED:
                 self._released.add(side)
                 self._gripping.discard(side)
@@ -473,10 +445,9 @@ class VRInput:
             else:
                 continue
             state["hands"][side] = {**place,
-                                    "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick,
-                                                "thumbstickButton": click}}
+                                    "buttons": {**buttons, "grip": grip, "thumbstickAxis": stick}}
         if "left" in state["hands"]:
-            state["hands"]["left"]["buttons"]["secondaryButton"] = torso_button
+            state["hands"]["left"]["buttons"].update(primaryButton=drive_button, secondaryButton=torso_button)
         if head is None:
             self._release("head")
         else:
@@ -515,11 +486,11 @@ def _parse_body(data):
     return body
 
 
-def _is_pressed(packet, side, button):
-    """None without the buttons of that hand. The packet may be anything."""
-    for key in ("hands", side, "buttons"):
+def _stop_is_pressed(packet):
+    """The packet may be anything."""
+    for key in ("hands", "right", "buttons"):
         packet = packet.get(key) if isinstance(packet, dict) else None
-    return packet.get(button) is True if isinstance(packet, dict) else None
+    return isinstance(packet, dict) and packet.get("secondaryButton") is True
 
 
 def _parse_buttons(source):

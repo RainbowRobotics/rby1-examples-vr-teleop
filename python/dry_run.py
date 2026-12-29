@@ -42,10 +42,6 @@ class DryRunRobot:
     def cancel_control(self):
         return True
 
-    def power_off(self, device):
-        logging.info(f"[dry run] power off {device}")
-        return True
-
     def send_command(self, builder):
         logging.info("[dry run] ready pose")
         finished = types.SimpleNamespace(finish_code=rby.RobotCommandFeedback.FinishCode.Ok)

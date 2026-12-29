@@ -716,18 +716,62 @@ def test_an_arm_that_rests_keeps_its_posture(run):
     assert s.sent[-1].targets.right_elbow is None and "right" in s.sent[-1].following
 
 
-def test_no_elbow_no_steps_and_a_wrong_body_is_ignored(run):
+def test_no_elbow_and_a_wrong_body_is_ignored(run):
     def script(s):
         yield from put_on(s)
         yield from s.hold(2.2, body_tracked=True, shoulder_shift=(0.0, 0.0, -0.3), **GRIPS)
-        s.mark("click")
-        yield from s.hold(0.2, left_click=True)
-        yield from s.move(0.5, xy=(0.3, 0.0))
-        yield 0.5
 
     s = run(script)
     assert all(getattr(sent.targets, f"{side}_elbow") is None for sent in s.sent for side in sent.following - {"torso"})
-    assert not any(np.any(sent.targets.base_velocity) for sent in s.sent)
+
+
+@pytest.mark.parametrize("grips", [{}, GRIPS], ids=["X alone", "with both grips"])
+def test_the_base_follows_the_headset_while_x_is_held(run, grips):
+    """The core reads turns from shoulders, which only the headset shows here."""
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(2.2, **grips)
+        s.mark("x")
+        yield from s.hold(0.2, left_x=True)
+        yield from s.move(2.0, xy=(0.3, 0.1), body_deg=30.0)
+        yield 2.0
+        s.mark("end")
+
+    s = run(script)
+    odometry = s.robot.odometry
+    assert odometry[:2, 2] == pytest.approx((0.3, 0.1), abs=0.04)
+    assert np.rad2deg(np.arctan2(odometry[1, 0], odometry[0, 0])) == pytest.approx(30, abs=2)
+    assert s.moved("torso", "x", "end")[0] < 1e-3
+
+
+def test_the_torso_goes_on_from_where_it_is_after_the_drive(run):
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(2.2, **GRIPS)
+        s.mark("x")
+        yield from s.hold(0.2, left_x=True)
+        yield from s.move(1.5, xy=(-0.3, 0.0))
+        yield 1.0
+        yield from s.hold(1.5, left_x=False)
+
+    s = run(script)
+    assert s.sent[-1].following == {"right", "left", "torso"}
+    assert s.moved("torso", "x")[0] < 0.01
+
+
+def test_a_headset_that_is_taken_off_ends_the_drive(run):
+    def script(s):
+        yield from put_on(s)
+        yield from s.hold(0.3, left_x=True)
+        s.mark("off")
+        yield from s.hold(1.0, head_tracked=False)
+        s.set(head_tracked=True)
+        yield from s.move(0.5, xy=(0.2, 0.0))
+        s.mark("end")
+
+    s = run(script)
+    speeds = [sent.targets.base_velocity for sent in s.between("off", "end")]
+    assert not np.any(speeds[10:])
 
 
 def test_the_head_keeps_its_gaze_while_the_torso_bows_and_the_core_warns_of_nothing(run, caplog):

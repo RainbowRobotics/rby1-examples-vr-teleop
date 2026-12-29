@@ -215,11 +215,17 @@ def test_b_stops_and_a_is_needed_to_resume(session):
     assert s.robot.events("stream.cancel") and len(s.robot.sent) == count
 
 
-def test_x_cuts_48_v_even_before_a(session):
+def test_x_does_nothing(session):
+    """It has cut the motor power once."""
     s = session()
-    s.headset.show(hand(), hand(primary=True))
+    s.begin()
+    before = s.last
+    s.headset.show(hand(), hand())
     s.wait(0.2)
-    assert s.robot.events("power_off 48v")
+    s.headset.show(hand(), hand(primary=True))
+    s.wait(1.5)
+    assert not s.robot.events("power_off") and not s.robot.events("stream.cancel") and not s.last.base_linear.any()
+    np.testing.assert_allclose(s.moved(RIGHT_ARM, before), 0, atol=1e-9)
 
 
 def test_whole_body_option_sends_one_controller_with_three_targets(session):

@@ -371,12 +371,6 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
                          mode_class.state_rate_hz, mode_class.check_robot)
     state_stream = StateStreamKeeper(robot, mode_class.state_rate_hz)
 
-    def power_off():
-        logging.warning("Left X button pressed. Shutting down power.")
-        robot.power_off("48v")
-
-    vr_input.on_power_off = power_off
-
     gripper = None
     if not args.no_gripper and not args.dry_run:
         for arm in ["left", "right"]:
@@ -658,9 +652,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--body_tracking", action="store_true",
-        help="With --webxr on a Quest 3 or 3S: the arms, torso, elbows and head follow the operator's body, and a "
-             "click of the left stick lets the base follow the operator's steps. Stretch both arms forward and press "
-             "right A"
+        help="With --webxr on a Quest 3 or 3S: the arms, torso, elbows and head follow the operator's body, and "
+             "while left X is held the base follows the operator's steps. Stretch both arms forward and press right A"
     )
     parser.add_argument(
         "--torso_max_pitch", type=parse_torso_pitch, metavar="DEGREES",

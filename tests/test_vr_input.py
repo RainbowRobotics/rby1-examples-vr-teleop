@@ -3,7 +3,6 @@ import copy
 import json
 import math
 import random
-import threading
 import types
 
 import pytest
@@ -22,9 +21,9 @@ class Headset:
     """Sends packets to a VRInput and reads it like a control loop."""
 
     def __init__(self, monkeypatch, **options):
-        self.now, self.power_offs = 100.0, []
+        self.now = 100.0
         monkeypatch.setattr(vr_input, "time", types.SimpleNamespace(monotonic=lambda: self.now))
-        self.vr = VRInput(on_power_off=lambda: self.power_offs.append(self.now), **options)
+        self.vr = VRInput(**options)
         self.position = 0.0
 
     def packet(self, malformed=None, pose=MALFORMED[0], right=None, left=None, **extra):
@@ -40,9 +39,6 @@ class Headset:
 
     def send(self, *arguments, **options):
         self.vr.feed(json.dumps(self.packet(*arguments, **options)))
-        for thread in threading.enumerate():
-            if thread.name == "power_off":
-                thread.join()
         return self.vr.read()
 
 
@@ -54,7 +50,7 @@ def headset(monkeypatch):
 @pytest.mark.parametrize("body_tracking", [False, True])
 @pytest.mark.parametrize("pose", MALFORMED, ids=lambda pose: json.dumps(pose)[:40])
 @pytest.mark.parametrize("device", ["head", "right", "left"])
-def test_right_b_and_left_x_count_with_a_malformed_pose(headset, body_tracking, pose, device):
+def test_right_b_counts_with_a_malformed_pose(headset, body_tracking, pose, device):
     s = headset(body_tracking=body_tracking)
     s.send()
     for _ in range(20):  # longer than a packet is good for
@@ -63,60 +59,39 @@ def test_right_b_and_left_x_count_with_a_malformed_pose(headset, body_tracking, 
     assert not s.send(device, pose, right={"secondaryButton": True}).stop_pressed, "one press"
     s.send()
     assert s.send(device, pose, right={"secondaryButton": True}).stop_pressed, "it was released in between"
-    assert not s.power_offs
-    for _ in range(3):
-        s.send(device, pose, left={"primaryButton": True})
-    assert len(s.power_offs) == 1
 
 
-@pytest.mark.parametrize("body_tracking", [False, True])
-def test_a_left_x_that_was_held_before_does_not_count_with_a_malformed_pose(headset, body_tracking):
-    s = headset(body_tracking=body_tracking)
-    for device in ("head", None, "left", "left"):
-        s.send(device, left={"primaryButton": True})
-    s.now += 1.0
-    s.send("head", left={"primaryButton": True})
-    assert not s.power_offs
-
-
-COUNTS = {"stops": lambda s, operator: operator.stop_pressed, "power_offs": lambda s, operator: s.power_offs.pop() > 0
-          if s.power_offs else False}
-
-
-@pytest.mark.parametrize("name", COUNTS)
 @pytest.mark.parametrize("extra", [{}, {"paused": True}, {"hands": None}], ids=["", "paused", "malformed"])
-def test_a_press_counts_once_although_the_packets_with_it_were_lost(headset, name, extra):
+def test_a_press_counts_once_although_the_packets_with_it_were_lost(headset, extra):
     """The program has stood still, and its receive buffer was full."""
-    s, happened = headset(), COUNTS[name]
+    s = headset()
 
     def send(**more):
-        return happened(s, s.send(**more))
+        return s.send(**more).stop_pressed
 
     assert not any(send() for _ in range(3))
     s.now += 5.0
-    assert send(**extra, **{name: 1})
-    assert not send(**extra, **{name: 1}) and not send(**{name: 1})
-    assert send(**{name: 3}) and not send(**{name: 3}), "more than one at once"
+    assert send(**extra, stops=1)
+    assert not send(**extra, stops=1) and not send(stops=1)
+    assert send(stops=3) and not send(stops=3), "more than one at once"
 
 
-@pytest.mark.parametrize("name", COUNTS)
-def test_presses_from_before_do_not_count(headset, name):
-    s, happened = headset(), COUNTS[name]
-    assert not happened(s, s.send(**{name: 7})), "before this program was started"
-    assert not happened(s, s.send()), "the bridge was started again"
-    assert happened(s, s.send(**{name: 1}))
+def test_presses_from_before_do_not_count(headset):
+    s = headset()
+    assert not s.send(stops=7).stop_pressed, "before this program was started"
+    assert not s.send().stop_pressed, "the bridge was started again"
+    assert s.send(stops=1).stop_pressed
     s.now += 1.0
     s.vr._accept_sender(("127.0.0.1", 1))
-    assert not happened(s, s.send(**{name: 5})), "another one"
-    assert not happened(s, s.send(**{name: "8"}))
+    assert not s.send(stops=5).stop_pressed, "another one"
+    assert not s.send(stops="8").stop_pressed
 
 
-@pytest.mark.parametrize("button, side, name", [("secondaryButton", "right", "stops"), ("primaryButton", "left", "power_offs")])
-def test_a_press_that_arrives_with_its_number_counts_once(headset, button, side, name):
-    s, happened = headset(), COUNTS[name]
+def test_a_press_that_arrives_with_its_number_counts_once(headset):
+    s, held = headset(), {"secondaryButton": True}
     s.send()
-    assert happened(s, s.send(**{side: {button: True}, name: 1}))
-    assert not happened(s, s.send(**{side: {button: True}, name: 1})) and not happened(s, s.send(**{name: 1}))
+    assert s.send(right=held, stops=1).stop_pressed
+    assert not s.send(right=held, stops=1).stop_pressed and not s.send(stops=1).stop_pressed
 
 
 def test_a_grip_that_waits_for_its_release_is_named(headset):

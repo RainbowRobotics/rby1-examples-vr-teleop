@@ -339,7 +339,7 @@ def test_the_base_follows_the_steps_while_the_arms_work(run, model_m):
         yield from s.start()
         yield from s.hold(2.5, **GRIPS)
         s.mark("walk")
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(2.0, xy=(0.4, 0.1), body_deg=30.0)
         yield 2.0
 
@@ -734,7 +734,7 @@ def test_a_wild_operator_never_breaks_a_limit(run, model):
     def script(s):
         yield from s.start()
         for _ in range(40):
-            s.set(**{name: bool(rng.random() < 0.15) for name in ("left_y", "left_click")},
+            s.set(**{name: bool(rng.random() < 0.15) for name in ("left_y", "left_x")},
                   **{name: float(rng.random() < 0.8) for name in ("right_squeeze", "left_squeeze")},
                   **{name: bool(rng.random() < 0.9) for name in ("right_tracked", "left_tracked", "body_tracked",
                                                                  "head_tracked")},

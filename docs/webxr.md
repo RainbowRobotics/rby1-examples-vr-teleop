@@ -100,8 +100,8 @@ Add one thing at a time, with the emergency stop in your hand:
 1. `--dry_run`: the robot is read, but not powered. Check the panel in the headset.
 2. `--disable left_arm,torso,base`: only the right arm follows. **A still moves torso, both arms and head to the ready pose**, so keep the whole range clear at every step.
 3. `--disable torso,base`: both arms.
-4. `--no_torso_all_directions`: everything, but the torso follows the head only up and down. `--base_speed` limits the mobile base.
-5. Without that option: the torso also follows the head forward, backward and sideways. Let go of a grip before you walk, or the torso goes with you to the end of its range.
+4. `--no_torso_all_directions`: everything, but the torso follows the head only up and down and as you tilt and turn it. `--base_speed` limits the mobile base.
+5. Without that option: the torso also follows the head forward, backward and sideways. Let go of the grips and left Y before you walk, or the torso goes with you to the end of its range.
 
 ## Body tracking
 
@@ -135,7 +135,7 @@ Then go on one step after the other, with free hands and nothing in the grippers
 | 3 | `--disable torso,elbow,head,base` | one arm, then both. Squeeze again with the hand at another place |
 | 4 | `--disable elbow,head,base` | both grips, then left Y |
 | 5 | `--disable base` | head and elbows |
-| 6 | `--base_speed 0.1` | sticks with a grip; the base can stop for a moment when you squeeze the other one. Then the click of the left stick |
+| 6 | `--base_speed 0.1` | sticks with a grip; the base can stop for a moment when you squeeze the other one. Then left X and slow, small steps |
 
 Raise `--torso_max_pitch` only after that, in steps: 35, then 45.
 
@@ -154,7 +154,7 @@ Before the first squeeze you should know:
 - **An arm can touch the torso.** The program holds the arms back near it and stops an arm that is about to touch it. That is no guarantee, because the way that the robot chooses to your hand can lead through the torso. In the simulator, with the hands close to the body, the last 17 runs of 3 to 5 minutes (both models, both versions of the robot software) had an arm in it once, by 0.1 cm for 0.7 seconds. With earlier versions of the program it went up to 2.6 cm into it, with robot software 0.10.6 up to 11 cm, and other motions can still lead there. **Keep your hands away from your chest and your hip, and do not lean or turn over them.** The program knows neither the grippers nor what they hold.
 - **The two arms can hit each other. Nothing keeps them apart**, because two hands have to be able to work on one thing. With Model M they can touch when its hands are less than about 0.25 m apart, with `--disable elbow` or the headset around the neck already at about 0.5 m, and those of Model A around the neck at about 0.4 m. Do not cross your arms.
 - **To stop, press right B. It stops sooner than letting go.** After you have opened the grip an arm still goes on for some centimetres ([how far](#how-far-the-robot-still-moves)). After right B, a fault or the end of the program the robot holds its arms stiffly: **a person or an object at the arm can then not push it away.** Keep everybody out of the reach of the arms.
-- **Let go of the grips before you walk**, or click and hold the left stick to take the base along.
+- **Let go of the grips before you walk**, or hold left X to take the base along (Model M).
 
 ### Controls
 
@@ -167,8 +167,8 @@ Before the first squeeze you should know:
 | **Left Y**, held | only the torso follows; the hands keep their place in front of the chest. Works after each arm was squeezed once |
 | **A grip**, held, and look around | the robot's head turns with the headset |
 | **A grip**, held, and a **stick** | drives and turns the base. Without a grip the sticks do nothing |
-| **A grip** and a **click of the left stick**, both held | the base follows your steps and turns, the torso holds (Model M only) |
-| **Triggers**, **left X** for 1 second | grippers, **48 V power cut**: as without body tracking |
+| **Left X**, held | the base follows your steps and turns, and the torso stays as it is, also while you hold both grips. No grip is needed; an arm follows as well while its grip is held. The sticks count again once both have been in the centre (Model M only) |
+| **Triggers** | grippers, as without body tracking |
 
 ### Messages
 
@@ -199,7 +199,8 @@ The panel begins with "Stopped" instead of "Ready" when the robot has stopped wi
 | "No new data from the robot" | the program asks for the data again every second. Check the network to the robot. When the message is gone, squeeze again, or press right A if nothing had started. If it stays, start the program again |
 | "An arm is close to the robot's body and can touch it" | move that hand away from your chest or hip, or turn back. The program can hold the arm there for up to a second |
 | "Squeezing a grip moves that arm to your hand" | a reminder: bring your hand to where the robot's is, or keep its way free |
-| "The base follows your steps" | a reminder while the left stick is clicked: keep the floor around you free |
+| "The base follows your steps" | a reminder while left X is held: keep the floor around you free |
+| "The base does not follow you" | release left X, hold still for a moment, then press it again. It comes after your body, the headset or the controller was lost, when the base stays more than 0.6 m or 60° behind you, or when you have turned |
 | "The torso cannot reach this posture" | lean less, or do not crouch so low |
 | "A hand stays behind" | the arm is at the end of its range. Bring your hand lower, or closer to the front of your chest. If the robot's hand still stays behind when yours is back in front, press right B, look at the robot, stretch both arms forward, press right A |
 | "An arm does not get to your hand" | your hand has been within its reach for some seconds, but the arm is held by one of its joints. Press right B, look at the way to the ready pose, stretch both arms forward, press right A |
@@ -259,7 +260,8 @@ until you leave VR, and is then "On the face" again.
 | The robot's head | looks where you look | keeps its gaze: when the torso bows, `head_1` turns back by as much |
 | The torso follows | your chest | the headset on your chest |
 | Your shoulders are | measured by body tracking | estimated from the headset |
-| Elbows, and the base following your steps | yes | no. The robot chooses its elbows. The sticks move the base while a grip is held |
+| Elbows | follow yours | the robot chooses them |
+| Left X: your steps and turns are read from | the headset and your shoulders | the headset alone. A bow moves it too, so stand upright while you hold X |
 | Messages | panel in the headset | sound, vibration and the PC's terminal |
 | **Taking the headset off** | **stops the robot** | **Open both grips and press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
 
@@ -303,7 +305,6 @@ Both controllers vibrate in the rhythm of the sound.
 | 3 short | a message: a start or a squeeze is refused, or you have to do something. The text is in the terminal. While the robot follows, a reminder is heard once |
 | 3 long, low | connection or tracking lost: network, headset asleep or in its menu, headset or a controller in use not tracked. Without controllers there is only the sound |
 | 1 short | it is back. Release the grips, then squeeze again |
-| 1 very long, low | the motor power (48 V) is being cut |
 
 The terminal shows the same as lines that begin with `Robot:`.
 
@@ -313,7 +314,7 @@ As in [Body tracking](#body-tracking), with a second person at the robot and the
 
 1. Stand upright, stretch **both** arms straight ahead, your hands as far apart as your shoulders, and press **right A**. The direction from the headset to your hands becomes the robot's forward. Arms that point 30° or more to one side are refused, smaller errors can pass.
 2. **The robot moves to the ready pose without a grip, and up to three times if an arm does not get there.** A pause does not mean that it is over. Only right B stops that. Stay upright until the sound for "teleoperation has started".
-3. Now it follows only while you hold a grip or left Y: a grip for each arm, both grips for the torso too. **Begin with both grips and a small bow.** If the robot leans to the side, press right B and start again with straight arms.
+3. Now it follows only while you hold a grip, left Y or left X: a grip for each arm, both grips for the torso too, left X for the base (Model M). **Begin with both grips and a small bow.** If the robot leans to the side, press right B and start again with straight arms.
 4. **Open both grips and press right B before you touch the headset, also with only one hand. After you have hung it up again, press right A.**
 
 What to know:
@@ -361,7 +362,8 @@ The robot forwards its hotspot to the UPC, so no access point is needed. Connect
 | With `--body_tracking`: the robot stops itself with a minor fault, for example "Singularity" | hold their pose stiffly until right A | stops |
 | The robot loses its power or its servos, its control is switched off, or it has any other fault (without `--body_tracking` a minor one too) | the program ends, after a loss of power about 2 seconds later | stops |
 | `main.py` ends, or stands still, for example because the robot does not answer | command expires after 1 s | command expires after 0.5 s |
-| Left X held for 1 s | **48 V motor power is cut** | **cut** |
+
+No button of the headset cuts the motor power. Only the emergency stop does.
 
 With `--body_tracking` the sticks stop together with the arms that follow. The grip of an arm that is switched off with `--disable` follows nothing: while it is held, the sticks go on moving the base although the body or the headset around the neck is lost. Open that grip to stop, or let go of the sticks.
 
@@ -400,9 +402,8 @@ venv/bin/pip install --no-index --find-links wheels -r python/requirements.txt
 | "Robot program is not running" | `webxr_bridge.py` was started alone. Use `main.py --webxr`. |
 | "could not start: ... address already in use" | Another copy is running, or choose another `--webxr_port`. |
 | "NO ANSWER FROM THE ROBOT PROGRAM" | `main.py` has stood still for a second, mostly because the robot does not answer. **Right B still ends the control of the robot**; the panel says when it has. If the robot moves and does not stop, use its emergency stop. With `--body_tracking` the program goes on by itself when the robot answers again; then squeeze again. Without it, end the program with Ctrl+C, or with Ctrl+\ if that does nothing, and start it again. |
-| "MOTOR POWER IS NOT CUT" | The hold was interrupted. Release X and hold it again. |
 | An arm does not follow | Release the grip once, keep the controller in the headset's view and squeeze again. |
 
 ## Use the bridge with your own program
 
-`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation" | "stalled", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them, and `"stopped": true` when that note says why control has ended. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. `"wear": "neck"` means that the headset hangs around the neck, and `"origin"` is then a number that changes when VR starts again or resets its view: poses from before do not compare with later ones. Both keys are missing otherwise. `"stops"` and `"power_offs"` count how often right B was pressed and left X was held for 1 s since the bridge started; they are missing before the first time. A receiver that has lost packets finds out with them that it missed one. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
+`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation" | "stalled", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them, and `"stopped": true` when that note says why control has ended. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. `"wear": "neck"` means that the headset hangs around the neck, and `"origin"` is then a number that changes when VR starts again or resets its view: poses from before do not compare with later ones. Both keys are missing otherwise. `"stops"` counts how often right B was pressed since the bridge started; it is missing before the first time. A receiver that has lost packets finds out with it that it missed one. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.

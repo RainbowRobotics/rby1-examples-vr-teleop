@@ -15,9 +15,10 @@ from body_input import (BodyGuard, CarriedAway, HeadsetGuard, TrackingGuard, bod
                         body_yaw, controller_state, head_state)
 from grip_control import heading
 from rby1_xr_teleop.core import XrTeleopCore
+from rby1_xr_teleop.gating import Gates
 from rby1_xr_teleop.retargeters import wrap_pi
 from rby1_xr_teleop.settings import XrTeleopSettings
-from rby1_xr_teleop.state import RobotInfo
+from rby1_xr_teleop.state import RobotInfo, RobotState
 from rby1_xr_teleop.xr_frame import HeadState, XRFrame, rotate_frame_about_z
 from vr_input import GRIP_PRESSED, OperatorInput
 
@@ -33,6 +34,9 @@ MAX_FRONT_ERROR = math.radians(25)
 MIN_HANDS_APART_M = 0.15
 # At a squeeze after a turn the hands only have to be somewhere before the chest.
 MAX_HANDS_OFF_FRONT, MIN_HANDS_OUT_M = math.radians(45), 0.05
+# How far a headset at the neck is before the axis that the operator turns about. Assumed, not measured. An error of
+# 5 cm shifts the base by 2.6 cm in a turn of 30 deg.
+HEADSET_BEFORE_AXIS_M = 0.15
 # Stretched arms are at the height of the shoulders, at most this far above a headset that hangs from the neck.
 MAX_HANDS_ABOVE_HEADSET_M = 0.45
 # Between the two right A. Farther off, the operator is bent or the headset has moved on the chest.
@@ -62,12 +66,23 @@ class TurnableCore(XrTeleopCore):
         self._on_operator_frame_changed(turned_by=by)
         self._last_frame = rotate_frame_about_z(self._last_frame, by)
 
+    @property
+    def drives_with_operator(self) -> bool:
+        """Whether the base follows the operator's steps and turns."""
+        return self._body_drive is not None
+
+    def _gates(self) -> Gates:
+        """The core also wants a grip for this. The held button is a dead man's switch by itself."""
+        gates, settings = super()._gates(), self.settings
+        may_drive = self._mode().active and settings.use_mobile_base and settings.body_drive_enabled
+        return replace(gates, body_drive=may_drive, base=gates.base or may_drive and self.drives_with_operator)
+
 
 class Trunk(ABC):
     """One way to wear the headset, with the core that works for it."""
 
     wear: str
-    sees_body: bool  # and with it the operator's elbows and steps
+    sees_body: bool  # and with it the operator's elbows
     not_seen: str
     lost: str
     warning: str
@@ -200,7 +215,9 @@ class HeadsetTrunk(Trunk):
             controller = controller_state(hand, grip=False)
             if controller is not None:
                 hands[side] = controller.position
-            if hand["buttons"]["grip"] > GRIP_PRESSED or side == "left" and hand["buttons"]["secondaryButton"]:
+            buttons = hand["buttons"]
+            if (buttons["grip"] > GRIP_PRESSED
+                    or side == "left" and (buttons["primaryButton"] or buttons["secondaryButton"])):
                 holding.add(side)
         spine = self._change_since_a(self.guard.pose)[:, 2]
         return self._carried.update(self.guard.pose.position, spine, hands, holding, now)
@@ -212,7 +229,7 @@ class HeadsetTrunk(Trunk):
         return {"head": self.guard.pose if self.guard.usable and not arms_in_grace else None}
 
     def let_torso_follow(self, follows):
-        self.core.torso_may_follow = follows
+        self.core.let_torso_follow(follows)
 
     def turn(self):
         head = self.core.last_frame.head
@@ -224,7 +241,8 @@ class HeadsetTrunk(Trunk):
         if frame.head is None or frame.right is None or frame.left is None:
             return False
         x, y, _ = (frame.right.position + frame.left.position) / 2 - frame.head.position
-        return math.hypot(x, y) >= MIN_HANDS_OUT_M and abs(wrap_pi(math.atan2(y, x) - self.turn())) <= MAX_HANDS_OFF_FRONT
+        off_front = abs(wrap_pi(math.atan2(y, x) - self.turn()))
+        return math.hypot(x, y) >= MIN_HANDS_OUT_M and off_front <= MAX_HANDS_OFF_FRONT
 
     def _turn_of(self, head) -> float:
         return 0.0 if self._at_a is None else float(heading(self._change_since_a(head)))
@@ -296,12 +314,17 @@ class HeldTorsoCore(TurnableCore):
     same way.
     """
 
-    torso_may_follow = False
-
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo, turn_of: Callable[[HeadState], float]):
         """`turn_of`: how far the operator has turned since right A (rad, to the left), from the headset."""
         super().__init__(settings, robot)
         self._turn_of = turn_of
+        self._torso_may_follow = False
+
+    def let_torso_follow(self, follows: bool) -> None:
+        self._torso_may_follow = follows
+        if not follows:
+            # The average would go on from where the headset was before the pause and pull the torso back there.
+            self._neck_driver = None
 
     def _update_arm_absolute(self, side, frame, *rest):
         if frame.head is not None:  # which counts for nothing else here
@@ -311,8 +334,16 @@ class HeldTorsoCore(TurnableCore):
             frame = replace(frame, head=replace(frame.head, position=frame.head.position + turned - offset))
         super()._update_arm_absolute(side, frame, *rest)
 
+    def _update_body_drive(self, raw: XRFrame, snap: RobotState) -> None:
+        """The core reads the operator's turns from the shoulders and the steps from the headset.
+
+        Here the headset shows both. It hangs before the axis that the operator turns about, so a turn alone moves it.
+        """
+        if raw.head is not None:
+            turn = self._turn_of(raw.head)
+            axis = raw.head.position - HEADSET_BEFORE_AXIS_M * np.array([math.cos(turn), math.sin(turn), 0.0])
+            raw = replace(raw, body=body_facing(turn), head=replace(raw.head, position=axis))
+        super()._update_body_drive(raw, snap)
+
     def _torso_engage_allowed(self) -> bool:
-        if not self.torso_may_follow:
-            # The average would go on from where the headset was before the pause and pull the torso back there.
-            self._neck_driver = None
-        return self.torso_may_follow
+        return self._torso_may_follow

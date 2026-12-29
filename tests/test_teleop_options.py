@@ -135,10 +135,10 @@ def test_a_second_input_source_is_ignored(session):
     s = session()
     s.begin()
     other = FakeHeadset(s.port)
-    other.show(hand(stick=(0, 1)), hand(primary=True))
+    other.show(hand(stick=(0, 1), primary=True), hand())
     s.wait(0.6)
     other.closed = True
-    assert not s.robot.events("power_off") and not s.last.base_linear.any()
+    assert len(s.robot.events("ready.start")) == 1 and not s.last.base_linear.any()
 
 
 def test_a_taken_port_ends_the_program_instead_of_running_without_input(session):

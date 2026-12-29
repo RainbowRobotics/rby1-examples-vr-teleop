@@ -197,7 +197,6 @@ class FakeRobot:
     def __init__(self):
         self.poses = dict(READY_POSES)
         self.ready_s = 0.4
-        self.power_off_s = 0.05
         self.send_delay_s = 0.0
         self.stream_error = False
         self.finished_parts = []  # paths in the feedback, see command_feedback()
@@ -209,7 +208,6 @@ class FakeRobot:
         self.powered = self.servos_on = False
         self.stream = None
         self.closed = self.state_stopped = False
-        self.power_off_error = False
         self.sent, self.log = [], []
 
     def note(self, event):
@@ -298,9 +296,6 @@ class FakeRobot:
 
     def power_off(self, device):
         self.note(f"power_off {device}")
-        time.sleep(self.power_off_s)
-        if self.power_off_error:
-            raise RuntimeError("gRPC call failed")
         return True
 
 

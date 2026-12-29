@@ -66,7 +66,7 @@ BODY = """
 
 # Strength and length (ms) of the vibrations in docs/webxr.md, "Headset around the neck".
 SIGNALS = {"started": [(0.6, 100), (0.6, 350)], "stopped": [(0.8, 300), (0.8, 400)], "note": [(0.6, 80)] * 3,
-           "lost": [(1, 350)] * 3, "back": [(0.4, 80)], "power off": [(1, 1500)]}
+           "lost": [(1, 350)] * 3, "back": [(0.4, 80)]}
 
 
 class Headset:
@@ -244,24 +244,6 @@ def test_stop_pressed_during_an_outage_survives_the_reconnection(teleoperation):
     assert running.robot.events("stream.cancel")
 
 
-def test_motor_power_needs_a_long_press(teleoperation):
-    running, headset = teleoperation
-    begin(running, headset)
-    headset.press("left", "x-button", wait=0.6)
-    assert "KEEP HOLDING X" in headset.panel
-    headset.press("left", "x-button", 0)
-    assert not running.robot.events("power_off")
-
-    # An interrupted hold does not count, and the operator must not believe that it did.
-    headset.press("left", "x-button", wait=0.3)
-    headset.run(STALL, wait=1.5)
-    assert "NOT CUT" in headset.panel and not running.robot.events("power_off")
-    headset.press("left", "x-button", 0)
-
-    headset.press("left", "x-button", wait=1.4)
-    assert len(running.robot.events("power_off 48v")) == 1 and "REQUESTED" in headset.panel
-
-
 def test_check_mode_accepts_the_emulated_quest_3(chromium, iwer, tmp_path):
     server = BridgeProcess(tmp_path, "--check")
     headset = Headset(chromium, iwer, server.url)
@@ -406,7 +388,7 @@ def test_the_operator_chooses_how_to_wear_the_headset(body_bridge):
 
     page.reload()
     page.click("text=Around the neck")
-    assert page.is_visible("#neck-notes") and page.is_hidden("text=let the base follow your steps")
+    assert page.is_visible("#neck-notes") and page.is_visible("text=let the base follow your steps")
     assert page.is_hidden("text=with your chest too") and page.is_visible("text=torso with the headset too")
     headset.start_vr()
     page.wait_for_timeout(300)
@@ -573,7 +555,7 @@ class ScriptedPC:
 
     def run(self, seconds, **status):
         for _ in range(round(1000 * seconds / self.STATUS_EVERY_MS)):
-            self._send(type="tick", id=0, heard=0, power_off=0, robot={"state": "teleoperation", **status})
+            self._send(type="tick", id=0, heard=0, robot={"state": "teleoperation", **status})
             self.page.clock.run_for(self.STATUS_EVERY_MS)
 
 
@@ -676,12 +658,9 @@ def test_a_controller_that_is_not_used_may_lie_on_the_table(around_the_neck):
     assert headset.signals == ["started"]
 
 
-def test_the_end_of_the_connection_and_of_the_motor_power_are_signalled(around_the_neck):
+def test_the_end_of_the_connection_is_signalled(around_the_neck):
     server, headset, robot = around_the_neck()
-    headset.press("left", "x-button", wait=0)
-    robot(3.2, state="press_a")
-    assert headset.signals == ["power off"]
-    headset.press("left", "x-button", 0)
+    robot(1.0, state="press_a")
     server.process.kill()
     headset.run("", wait=3.0)
     assert headset.signals == ["lost"]
@@ -693,18 +672,10 @@ def test_the_terminal_says_what_only_the_page_notices(around_the_neck):
     robot(1.0, state="press_a")
     headset.run("headLost = false", wait=0)
     robot(1.0, state="press_a")
-    headset.press("left", "x-button", wait=0.3)
-    headset.run(STALL, wait=0.8)
-    robot(0.4, state="press_a")
-    headset.press("left", "x-button", 0)
-    headset.press("left", "x-button", wait=0)
-    robot(1.6, state="press_a")
     signals = ["lost", "back", *headset.signals]  # around_the_neck() has read the first two
     server.stop()
     said = [line.split("Robot: ")[1].strip() for line in server.process.stdout if "Robot: " in line]
-    words = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
-             "note": "the motor power is not cut. Release X, then hold it again",
-             "power off": "the motor power is being cut"}
+    words = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again"}
     assert set(signals) == set(words)
     # The other lines are the robot's state.
     assert [line for line in said if line in words.values()] == [words[signal] for signal in signals]

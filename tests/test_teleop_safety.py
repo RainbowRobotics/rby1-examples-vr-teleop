@@ -132,17 +132,6 @@ def test_holding_a_runs_the_ready_pose_once(session):
     assert len(s.robot.events("ready.start")) == 1
 
 
-def test_holding_x_requests_power_off_once_and_survives_an_error(session):
-    s = session()
-    s.robot.power_off_error = True
-    s.headset.show(hand(), hand(primary=True))
-    s.wait(0.6)
-    s.headset.show(hand(primary=True), hand())
-    s.wait(0.8)
-    assert len(s.robot.events("power_off")) == 1 and not s.failures
-    assert s.robot.events("ready.start")
-
-
 @pytest.mark.parametrize("gap", [0.02, 0.05])
 def test_a_short_release_never_makes_the_arm_jump(session, gap):
     s = session()

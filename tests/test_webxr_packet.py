@@ -69,20 +69,17 @@ def test_level_controller_moves_the_arm_the_same_way(webxr, robot):
 def test_every_packet_says_how_often_the_robot_was_stopped_so_far():
     converter, now = PacketConverter(), 0.0
 
-    def counts(right=(), left=(), send=converter.convert):
+    def stops(right=(), send=converter.convert):
         nonlocal now
         now += 0.5
-        packet = send(frame(now, right=hand(pressed=right), left=hand(pressed=left)), *([now] * (send == converter.convert)))
-        return packet.get("stops"), packet.get("power_offs")
+        packet = send(frame(now, right=hand(pressed=right)), *([now] * (send == converter.convert)))
+        return packet.get("stops")
 
-    assert counts() == (None, None), "a packet without a press stays as it always was"
-    assert [counts(right) for right in ((SECONDARY,), (SECONDARY,), (), (SECONDARY,), ())] == [
-        (count, None) for count in (1, 1, 1, 2, 2)]
-    assert [counts(left=left) for left in ((PRIMARY,), (PRIMARY,), (PRIMARY,), (PRIMARY,), ())] == [
-        (2, None), (2, None), (2, 1), (2, 1), (2, 1)]
-    assert counts(send=converter.pause) == (2, 1) and converter.pause()["stops"] == 2
-    assert counts((SECONDARY,), send=converter.pause) == (3, 1), "a press in an outdated frame"
-    assert counts((SECONDARY,)) == (3, 1)
+    assert stops() is None, "a packet without a press stays as it always was"
+    assert [stops(right) for right in ((SECONDARY,), (SECONDARY,), (), (SECONDARY,), ())] == [1, 1, 1, 2, 2]
+    assert stops(send=converter.pause) == 2 and converter.pause()["stops"] == 2
+    assert stops((SECONDARY,), send=converter.pause) == 3, "a press in an outdated frame"
+    assert stops((SECONDARY,)) == 3
 
 
 def test_buttons_and_stick():
@@ -113,22 +110,13 @@ def test_stop_button_works_without_tracking():
     assert vr.read().stop_pressed
 
 
-def test_power_off_needs_one_uninterrupted_second():
+def test_x_is_passed_on_as_it_is():
     converter = PacketConverter()
 
-    def power_off(now, pressed=True):
-        left = hand(pressed=(PRIMARY,) if pressed else ())
-        return converter.convert(frame(left=left), now)["hands"]["left"]["buttons"]["primaryButton"]
+    def x(now, *pressed):
+        return converter.convert(frame(left=hand(pressed=pressed)), now)["hands"]["left"]["buttons"]["primaryButton"]
 
-    assert not power_off(0.0) and not power_off(5.0), "held since before the connection"
-    assert converter.power_off_progress == 0
-    power_off(5.1, pressed=False)
-    assert not power_off(5.2) and not power_off(6.1)
-    assert converter.power_off_progress == pytest.approx(0.9)
-    converter.pause()
-    assert not power_off(6.3) and not power_off(9.0), "interrupted"
-    power_off(9.1, pressed=False)
-    assert not power_off(9.2) and power_off(10.3)
+    assert not x(0.0) and x(0.1, PRIMARY) and x(5.0, PRIMARY) and not x(5.1)
 
 
 @pytest.mark.parametrize("change", [{"buttons": []}, {"axes": [0]}])
@@ -186,17 +174,6 @@ def test_a_malformed_pose_has_to_settle_only_after_the_time_of_a_gap(body_tracki
 
     # Without body tracking the whole frame was lost.
     assert tracked_after(0.1) == {"right", "left"} and tracked_after(0.3) == ({"left"} if body_tracking else set())
-
-
-def test_the_hold_of_left_x_goes_on_through_malformed_poses():
-    converter = PacketConverter()
-
-    def power_off(now, *pressed):
-        left = {**hand(pressed=pressed), "grip": [math.nan] * 7}
-        return converter.convert(frame(left=left), now)["hands"]["left"]["buttons"]["primaryButton"]
-
-    assert not power_off(0.0) and not power_off(0.1, PRIMARY) and not power_off(1.0, PRIMARY)
-    assert power_off(1.2, PRIMARY)
 
 
 def test_frame_age_needs_no_common_clock():
@@ -267,21 +244,21 @@ def test_body_and_tracked_hands_end_with_an_interruption():
 
 
 @pytest.mark.parametrize("fault", ["paused", "not tracked"])
-def test_a_click_of_the_stick_held_through_a_fault_does_not_count(fault):
+def test_x_held_through_a_fault_does_not_count(fault):
     vr = VRInput()
 
-    def clicked(click, **packet):
-        buttons = {"thumbstickButton": click}
+    def counts(held, **packet):
+        buttons = {"primaryButton": held}
         hand_packet = {"position": [0, 0, 0], "rotation": [0, 0, 0, 1], "buttons": buttons,
                        "tracked": packet.pop("tracked", True)}
         vr.feed(json.dumps({"hands": {"left": hand_packet}, **packet}))
-        return vr.read().state["hands"].get("left", {}).get("buttons", {}).get("thumbstickButton", False)
+        return vr.read().state["hands"].get("left", {}).get("buttons", {}).get("primaryButton", False)
 
-    assert not clicked(True), "held since before the start"
-    assert not clicked(False) and clicked(True)
-    assert not clicked(True, **({"paused": True} if fault == "paused" else {"tracked": False}))
-    assert not clicked(True)
-    assert not clicked(False) and clicked(True)
+    assert not counts(True), "held since before the start"
+    assert not counts(False) and counts(True)
+    assert not counts(True, **({"paused": True} if fault == "paused" else {"tracked": False}))
+    assert not counts(True)
+    assert not counts(False) and counts(True)
 
 
 def test_only_a_headset_around_the_neck_changes_the_packet():

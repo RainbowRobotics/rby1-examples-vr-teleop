@@ -36,9 +36,7 @@ REPORT_PERIOD_S = 1.0
 ROBOT_STATES = {"starting": "robot is starting", "ready_pose": "moving to the ready pose",
                 "press_a": "ready, right A starts", "stalled": "no answer from its program"}
 # What the page signals and the robot's state does not say.
-SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again",
-           "powerOff": "the motor power is being cut",
-           "powerOffIgnored": "the motor power is not cut. Release X, then hold it again"}
+SIGNALS = {"lost": "connection or tracking lost", "back": "it is back. Release the grips, then squeeze again"}
 PAGE_HEADERS = {
     "Cache-Control": "no-store",
     "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
@@ -283,8 +281,8 @@ class Bridge:
             try:
                 # A stalled connection must not stall this loop.
                 await asyncio.wait_for(operator.socket.send_json(
-                    {"type": "tick", "id": operator.clock.tick(now), "robot": status, "heard": operator.heard,
-                     "power_off": self.converter.power_off_progress}), TICK_PERIOD_S)
+                    {"type": "tick", "id": operator.clock.tick(now), "robot": status, "heard": operator.heard}),
+                    TICK_PERIOD_S)
             except (asyncio.TimeoutError, ConnectionError, RuntimeError):
                 pass
 

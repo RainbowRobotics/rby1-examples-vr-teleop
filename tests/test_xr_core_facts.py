@@ -194,7 +194,7 @@ def test_an_unknown_robot_version_silently_becomes_1_3():
 
 
 def test_a_tilted_stick_moves_the_base_when_the_body_drive_cannot_start():
-    # The body drive is on left.primary, here the click of the left stick, which is easily tilted by the click.
+    # The thumb that goes to X can still tilt the stick.
     s = CoreSession(state=ready_state(odometry=None))
     s.start()
     s.tick(left_x=True, **GRIPS)
@@ -236,14 +236,14 @@ def test_the_torso_of_the_neck_mode_can_be_held_and_forgets_the_pause():
     start = position(s.robot.state.torso)
     s.hold(0.5, **GRIPS)
     np.testing.assert_allclose(position(s.move(0.5, lean=(0.2, 0.0)).torso), start, atol=1e-12)
-    s.core.torso_may_follow = True
+    s.core.let_torso_follow(True)
     np.testing.assert_allclose(position(s.hold(0.5).torso), start, atol=1e-9)
     s.move(0.5, lean=(0.3, 0.0))
     np.testing.assert_allclose(position(s.hold(0.5).torso), start + [0.1, 0, 0], atol=1e-3)
-    s.core.torso_may_follow = False
+    s.core.let_torso_follow(False)
     held = position(s.hold(0.5).torso)
     s.move(0.5, xy=(1.0, 0.0))
-    s.core.torso_may_follow = True
+    s.core.let_torso_follow(True)
     np.testing.assert_allclose(position(s.hold(1.0).torso), held, atol=1e-9)
 
 

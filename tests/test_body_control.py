@@ -1,7 +1,6 @@
 """--body_tracking from the headset's frames to the targets: scripted operators, a following robot and faults."""
 import logging
 import subprocess
-import threading
 import types
 
 import numpy as np
@@ -463,23 +462,16 @@ def test_a_malformed_pose_of_a_controller_stops_only_its_arm(run, seconds):
 
 
 @pytest.mark.parametrize("device", ["head", "right", "left"])
-def test_right_b_and_a_long_left_x_count_with_a_malformed_pose(run, device):
+def test_right_b_counts_with_a_malformed_pose(run, device):
     def script(s):
         yield from s.start()
         yield from s.hold(1.0, **GRIPS)
         yield from s.hold(1.0, malformed=frozenset({device}))
         s.mark("b")
         yield from s.hold(0.1, right_b=True)
-        yield from s.hold(0.5, right_b=False)
-        assert not s.robot.events("power_off")
-        yield from s.hold(1.2, left_x=True)
 
     s = run(script)
     assert all(sent.time - s.marks["b"] < 0.04 for sent in s.between("b"))
-    for thread in threading.enumerate():
-        if thread.name == "power_off":
-            thread.join()
-    assert len(s.robot.events("power_off")) == 1
 
 
 def test_one_grip_again_moves_one_arm(run):
@@ -905,12 +897,14 @@ def test_the_base_stands_still_when_the_odometry_is_back(run):
     assert not base_speeds(s, "lost", "released")[2:].any() and base_speeds(s, "again")[-1].any()
 
 
-def test_the_base_repeats_the_operators_steps_while_the_stick_is_clicked(run):
+@pytest.mark.parametrize("grips", [{}, GRIPS], ids=["X alone", "with both grips"])
+def test_the_base_repeats_the_operators_steps_while_x_is_held(run, grips):
+    """In place of the torso."""
     def script(s):
         yield from s.start()
-        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.5, **grips)
         s.mark("click")
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(1.5, xy=(0.3, 0.1))
         yield 1.5
         s.mark("end")
@@ -919,13 +913,78 @@ def test_the_base_repeats_the_operators_steps_while_the_stick_is_clicked(run):
     np.testing.assert_allclose(s.robot.odometry[:2, 2], (0.3, 0.1), atol=0.02)
     assert np.linalg.norm(base_speeds(s, "click")[:, :2], axis=1).max() <= 0.3 + 1e-6
     assert s.moved("torso", "click", "end")[0] < STILL and "torso" not in s.between("click")[5].following
+    assert np.linalg.norm(s.robot.odometry[:2, 2]) > 0.3
+    assert s.followed("click") == ({"right", "left"} if grips else set())
+
+
+def test_x_alone_moves_only_the_base(run):
+    def script(s):
+        yield from s.start()
+        yield from s.hold(0.5, **GRIPS)
+        yield from s.hold(0.5, **NO_GRIPS)
+        s.mark("x")
+        yield from s.hold(0.2, left_x=True)
+        yield from s.move(1.0, xy=(0.2, 0.0), body_deg=20.0, right_hand=HAND_FORWARD)
+        yield 1.0
+        s.mark("end")
+
+    s = run(script)
+    assert np.rad2deg(np.arctan2(*s.robot.odometry[[1, 0], 0])) == pytest.approx(20, abs=2)
+    assert all(s.moved(part, "x", "end")[0] < STILL for part in ("torso", "right", "left"))
+    heads = np.array([sent.targets.head for sent in s.between("x", "end")])
+    np.testing.assert_allclose(heads - heads[0], 0, atol=1e-6)
+
+
+def test_x_that_was_held_at_right_a_waits_for_a_new_press(run):
+    def script(s):
+        s.set(left_x=True)
+        yield from s.start()
+        s.mark("held")
+        yield from s.move(0.5, xy=(0.2, 0.0))
+        s.mark("again")
+        yield from s.hold(0.2, left_x=False)
+        yield from s.hold(0.2, left_x=True)
+        yield from s.move(0.5, xy=(0.4, 0.0))
+
+    s = run(script)
+    assert not base_speeds(s, "held", "again").any() and base_speeds(s, "again").any()
+    assert s.note_at("again") == body_control.PRESS_X_AGAIN
+
+
+def test_x_after_a_turn_takes_the_new_front(run):
+    """The operator has turned without the robot. A step forward is then forward for the robot too."""
+    def script(s):
+        yield from s.start()
+        yield from s.move(1.0, body_deg=90.0)
+        yield 0.5
+        s.mark("x")
+        yield from s.hold(0.2, left_x=True)
+        yield from s.move(1.0, xy=(0.0, 0.3))
+        yield 1.0
+
+    s = run(script)
+    np.testing.assert_allclose(s.robot.odometry[:2, 2], (0.3, 0.0), atol=0.03)
+
+
+def test_x_during_a_turn_waits(run):
+    def script(s):
+        yield from s.start()
+        yield from s.move(0.5, body_deg=60.0)
+        s.mark("x")
+        s.set(left_x=True)
+        yield from s.move(0.5, body_deg=120.0)
+        yield 0.5
+        s.mark("end")
+
+    s = run(script)
+    assert not base_speeds(s, "x").any() and s.note_at("end") == body_control.PRESS_X_AGAIN
 
 
 def test_a_headset_that_jumps_alone_does_not_move_the_base(run, monkeypatch):
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, **GRIPS)
-        yield from s.hold(0.3, left_click=True)
+        yield from s.hold(0.3, left_x=True)
         position = type(s.op).head_position
         s.mark("jump")
         with monkeypatch.context() as patch:
@@ -933,8 +992,8 @@ def test_a_headset_that_jumps_alone_does_not_move_the_base(run, monkeypatch):
             yield 1.0
         yield 0.5
         s.mark("again")
-        yield from s.hold(0.2, left_click=False)
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=False)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(0.4, xy=(0.15, 0.0))
 
     s = run(script)
@@ -956,8 +1015,8 @@ def test_the_page_reminds_that_a_new_squeeze_moves_the_arm(run):
     assert s.note_at("released") == body_control.ARM_WILL_MOVE
 
 
-@pytest.mark.parametrize("options", [{}, {"rby1_model": "a"}, {"disable": {"body_drive"}}, {"no_odometry": True}])
-def test_a_stick_that_tilts_with_the_click_moves_nothing(run, options):
+@pytest.mark.parametrize("options", [{}, {"no_odometry": True}])
+def test_a_stick_that_tilts_with_x_moves_nothing(run, options):
     options = dict(options)
     no_odometry = options.pop("no_odometry", False)
 
@@ -967,8 +1026,8 @@ def test_a_stick_that_tilts_with_the_click_moves_nothing(run, options):
             s.robot.odometry = np.full((3, 3), np.nan)
         yield from s.hold(0.5, **GRIPS)
         s.mark("click")
-        yield from s.hold(1.0, left_click=True, left_stick=(0.8, 0.0), right_stick=(0.0, 0.9))
-        yield from s.hold(0.5, left_click=False)
+        yield from s.hold(1.0, left_x=True, left_stick=(0.8, 0.0), right_stick=(0.0, 0.9))
+        yield from s.hold(0.5, left_x=False)
         s.mark("centre")
         yield from s.hold(0.2, left_stick=(0.0, 0.0), right_stick=(0.0, 0.0))
         yield from s.hold(0.5, right_stick=(0.0, 0.9))
@@ -983,19 +1042,19 @@ def test_model_a_does_not_follow_steps(run):
         yield from s.start()
         yield from s.hold(0.5, **GRIPS)
         s.mark("click")
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(0.5, xy=(0.2, 0.0))
 
     assert not base_speeds(run(script, rby1_model="a"), "click").any()
 
 
 @pytest.mark.parametrize("fault", ["body", "state", "controller"])
-def test_a_base_that_lost_its_reference_waits_for_a_new_click(run, fault):
+def test_a_base_that_lost_its_reference_waits_for_a_new_press(run, fault):
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, **GRIPS)
         s.mark("click")
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(0.4, xy=(0.15, 0.0))
         s.mark("fault")
         if fault == "body":
@@ -1011,9 +1070,9 @@ def test_a_base_that_lost_its_reference_waits_for_a_new_click(run, fault):
         yield from s.move(0.5, xy=(0.4, 0.0))
         yield 0.5
         s.mark("again")
-        yield from s.hold(0.2, left_click=False, **NO_GRIPS)
+        yield from s.hold(0.2, left_x=False, **NO_GRIPS)
         yield from s.hold(0.4, **GRIPS)
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(0.4, xy=(0.55, 0.0))
 
     s = run(script)
@@ -1025,7 +1084,7 @@ def test_a_base_speed_of_zero_leaves_the_base_out(run):
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, right_stick=(0.0, 1.0), **GRIPS)
-        yield from s.hold(0.2, left_click=True)
+        yield from s.hold(0.2, left_x=True)
         yield from s.move(0.4, xy=(0.15, 0.0))
 
     s = run(script, base_speed=0.0)

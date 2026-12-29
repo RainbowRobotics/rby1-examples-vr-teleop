@@ -75,7 +75,6 @@ To finish, press right B, leave VR and end the program with `Ctrl+C`.
 | **Right trigger** / **left trigger** | closes the right / left gripper |
 | **Right stick** | drives (Model A: forward and backward only) |
 | **Left stick**, sideways | turns |
-| **Left X**, held for 1 second | **cuts the 48 V motor power** |
 
 Good to know:
 
@@ -84,7 +83,7 @@ Good to know:
 - **Let go of the grips and left Y before you walk**, or the torso goes with you to the end of its range.
 - **After an interruption nothing moves by itself.** Release the grip or stick once, then use it again.
 - The robot's head looks at the middle between its hands. It does not follow the headset.
-- After cutting the power or a robot fault, the program ends. Start it again. (With `--body_tracking` it goes on after a minor fault: the page says so, and the next right A resets it.)
+- After a robot fault or a loss of its power, the program ends. Start it again. (With `--body_tracking` it goes on after a minor fault: the page says so, and the next right A resets it.)
 - **"NO ANSWER FROM THE ROBOT PROGRAM"** on the page means that the program stands still. Right B still ends the control of the robot ([more](docs/webxr.md#troubleshooting)).
 
 ---

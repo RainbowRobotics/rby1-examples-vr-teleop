@@ -18,7 +18,6 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 MAX_FRAME_AGE_S = 0.2
-POWER_OFF_HOLD_S = 1.0
 TRACKING_SETTLE_S = 0.15
 STICK_DEADBAND = 0.1
 
@@ -147,39 +146,14 @@ class FrameClock:
         return now - (frame["time"] / 1000 + max(self._offsets))
 
 
-class PowerOffHold:
-    """X cuts the 48 V supply, so a page needs a deliberate press: one second, uninterrupted."""
-
-    def __init__(self):
-        self.interrupt()
-
-    def interrupt(self):
-        self._released, self._since, self.progress = False, None, 0.0
-
-    def update(self, pressed, now):
-        """Returns True once the hold is complete. `progress` runs from 0 to 1."""
-        if not pressed:
-            self._released, self._since = True, None
-        elif self._released and self._since is None:
-            self._since = now
-        self.progress = 0.0 if self._since is None else min(1.0, (now - self._since) / POWER_OFF_HOLD_S)
-        return self.progress >= 1.0
-
-
 class PacketConverter:
     def __init__(self, body_tracking=False):
         """`body_tracking`: a malformed pose costs only its own device. See vr_input.py."""
         self._body_tracking = body_tracking
-        self._power_off = PowerOffHold()
         self._last_pose = {}
         self._tracked_since = {}
         self._malformed_since = {}  # device -> when
-        self._presses = {"stops": 0, "power_offs": 0}  # so far, sent with every packet from the first one on
-        self._pressed = dict.fromkeys(self._presses, False)
-
-    @property
-    def power_off_progress(self):
-        return self._power_off.progress
+        self._stops, self._stop_held = 0, False  # presses so far, sent with every packet from the first one on
 
     def convert(self, frame, now):
         """Raises one of MALFORMED_FRAME for a frame that is malformed in anything but a pose: see pause_for_unreadable()."""
@@ -198,27 +172,23 @@ class PacketConverter:
             packet["wear"] = "neck"
             if parse_origin(frame) is not None:
                 packet["origin"] = parse_origin(frame)
-        if "left" not in packet["hands"]:
-            self._power_off.interrupt()
-        return self._count_presses(packet)
+        return self._count_stops(packet)
 
     def pause(self, frame=None):
         """The packet for "do not move". A stop press in an outdated frame still counts."""
-        self._power_off.interrupt()
         self._tracked_since.clear()
         packet = {"hands": {}, "paused": True}
         if frame is not None and self._stop_pressed(frame):
             packet["hands"]["right"] = {**NEUTRAL_POSE, "buttons": {**RELEASED_BUTTONS, "secondaryButton": True}}
-        return self._count_presses(packet)
+        return self._count_stops(packet)
 
-    def _count_presses(self, packet):
-        """A program that stands still loses packets. The numbers still tell it of a stop when it goes on."""
-        for name, side, button in (("stops", "right", "secondaryButton"), ("power_offs", "left", "primaryButton")):
-            pressed = side in packet["hands"] and packet["hands"][side]["buttons"][button]
-            self._presses[name] += pressed and not self._pressed[name]
-            self._pressed[name] = pressed
-            if self._presses[name]:
-                packet[name] = self._presses[name]
+    def _count_stops(self, packet):
+        """A program that stands still loses packets. The number still tells it of a stop when it goes on."""
+        held = "right" in packet["hands"] and packet["hands"]["right"]["buttons"]["secondaryButton"]
+        self._stops += held and not self._stop_held
+        self._stop_held = held
+        if self._stops:
+            packet["stops"] = self._stops
         return packet
 
     def pause_for_unreadable(self, frame):
@@ -261,11 +231,8 @@ class PacketConverter:
 
         pressed = [button[0] is True for button in hand["buttons"]]
         value = [float(button[1]) for button in hand["buttons"]]
-        primary = pressed[PRIMARY]
-        if side == "left":
-            primary = self._power_off.update(primary, now)
         return {**pose, "tracked": settled, "buttons": {
-            "primaryButton": primary, "secondaryButton": pressed[SECONDARY],
+            "primaryButton": pressed[PRIMARY], "secondaryButton": pressed[SECONDARY],
             "trigger": value[TRIGGER], "grip": value[GRIP],
             "thumbstickButton": pressed[STICK_CLICK],
             # Forward is negative in WebXR and positive in Unity.

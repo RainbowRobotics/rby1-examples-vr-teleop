@@ -26,7 +26,7 @@ from fake_robot import LEFT_ARM, READY_POSES, RIGHT_ARM, TORSO, SentCommand, tra
 from rby1_xr_teleop.scripted import HAND_OUT, HAND_REST, SEGMENT, Operator
 from rby1_xr_teleop.so3 import quat_from_matrix
 from test_command_trace import ScriptEnded, TracedRobot, VirtualTime, load_main
-from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_CLICK, STICK_X, STICK_Y, PacketConverter)
+from webxr_packet import (BODY_JOINTS, GRIP, PRIMARY, SECONDARY, STICK_X, STICK_Y, PacketConverter)
 import body_control
 import loop_watch
 import vr_input
@@ -491,9 +491,8 @@ class JointedRobot(FollowingRobot):
 
 @dataclass
 class ScriptedOperator(Operator):
-    """The core's scripted operator with the click of the left stick and faults of the tracking."""
+    """The core's scripted operator with faults of the tracking."""
 
-    left_click: bool = False
     chest_shift: tuple = (0.0, 0.0, 0.0)  # an error of the chest alone
     shoulder_shift: tuple = (0.0, 0.0, 0.0)
     elbow_lift_deg: float = 0.0  # both elbows away from the chest, the hands stay
@@ -503,7 +502,6 @@ class ScriptedOperator(Operator):
     spoil: dict = field(default_factory=dict)  # joint -> pose to send instead
     frozen: bool = False
     malformed: frozenset = frozenset()  # of "head", "right" and "left": devices with a pose that is none
-    left_x: bool = False
     wear: str = "head"
     # With "neck": the headset from the middle of the shoulders, and how it hangs (roll, down, yaw in deg).
     hang: tuple = (0.15, 0.0, -0.10)
@@ -626,9 +624,7 @@ class BodySession:
         for side in ("right", "left"):
             inputs = self.op.controller_inputs(side)
             state = getattr(frame, side)
-            pressed = {PRIMARY: inputs["primary"] or side == "left" and self.op.left_x,
-                       SECONDARY: inputs["secondary"], GRIP: inputs["squeeze"] > 0.5,
-                       STICK_CLICK: side == "left" and self.op.left_click}
+            pressed = {PRIMARY: inputs["primary"], SECONDARY: inputs["secondary"], GRIP: inputs["squeeze"] > 0.5}
             turn = Rotation.from_euler("y", self.op.hands_down_deg, degrees=True)
             axes = [0.0] * 4
             axes[STICK_X], axes[STICK_Y] = inputs["thumb"][0], -inputs["thumb"][1]
