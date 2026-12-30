@@ -1014,16 +1014,15 @@ def test_a_lost_link_ends_it_although_no_button_is_held(run):
     assert base_speeds(s, "lost")[0].any() and not base_speeds(s, "back").any()
 
 
-def test_the_torso_waits_when_the_base_stops_by_itself(run, monkeypatch):
+def test_the_torso_waits_when_the_base_stops_by_itself(run):
     """The operator is still walking, and the torso must not take up the steps in place of the base."""
     def script(s):
         yield from s.start()
         yield from s.hold(0.5, **GRIPS)
         yield from s.press_x()
-        position = type(s.op).head_position
-        with monkeypatch.context() as patch:
-            patch.setattr(type(s.op), "head_position", lambda op: position(op) + [0.4, 0.0, 0.0])
-            yield 0.2
+        s.set(body_tracked=False)
+        yield 0.4
+        s.set(body_tracked=True)
         s.mark("ended")
         yield from s.move(0.5, xy=(0.3, 0.0))
         yield 6.0
@@ -1033,7 +1032,8 @@ def test_the_torso_waits_when_the_base_stops_by_itself(run, monkeypatch):
 
     s = run(script)
     assert "torso" not in s.followed("ended", "squeeze") and "torso" in s.followed("squeeze")
-    assert s.note_at("squeeze") == body_control.PRESS_X_AGAIN and s.statuses[-1][1].get("note") is None
+    assert s.statuses[-1][1].get("note") is None
+    assert (s.statuses[-1][1]["base"], s.statuses[-1][1]["base_losses"]) == (False, 1)
 
 
 def test_x_after_a_turn_takes_the_new_front(run):
@@ -1065,25 +1065,58 @@ def test_x_during_a_turn_waits(run):
     assert not base_speeds(s, "x").any() and s.note_at("end") == body_control.PRESS_X_AGAIN
 
 
-def test_a_headset_that_jumps_alone_does_not_move_the_base(run, monkeypatch):
+def test_a_headset_that_moves_against_the_neck_moves_no_base(run, monkeypatch):
+    """Eyes are before and above the neck: the operator looks down, turns, and the headset even jumps."""
     def script(s):
-        yield from s.start()
-        yield from s.hold(0.5, **GRIPS)
-        yield from s.hold(0.3, left_x=True)
         position = type(s.op).head_position
-        s.mark("jump")
-        with monkeypatch.context() as patch:
-            patch.setattr(type(s.op), "head_position", lambda op: position(op) + [0.4, 0.0, 0.0])
-            yield 1.0
+
+        def eyes(op):
+            forward = Rotation.from_euler("z", op.body_deg + op.neck_deg, degrees=True).apply([0.12 + look["down"], 0, 0])
+            return position(op) + forward - [0.0, 0.0, look["down"] / 2]
+
+        look = {"down": 0.0}
+        monkeypatch.setattr(type(s.op), "head_position", eyes)
+        yield from s.start()
+        yield from s.press_x()
         yield 0.5
-        s.mark("again")
-        yield from s.hold(0.2, left_x=False)
-        yield from s.hold(0.2, left_x=True)
-        yield from s.move(0.4, xy=(0.15, 0.0))
+        s.mark("look")
+        for _ in range(30):
+            look["down"] += 0.12 / 30
+            yield 1 / 60
+        yield from s.move(0.5, neck_deg=60.0)
+        look["down"] = 0.5
+        yield 0.5
+        look["down"] = 0.0
+        yield from s.move(0.5, neck_deg=0.0)
+        s.mark("turn")
+        yield from s.move(2.0, body_deg=90.0)
+        yield 1.0
+        s.mark("walk")
+        yield from s.move(1.0, xy=(0.0, 0.2))
+        yield 1.0
 
     s = run(script)
-    assert not base_speeds(s, "jump", "again").any() and base_speeds(s, "again").any()
-    assert s.note_at("jump") == body_control.BASE_FOLLOWS_STEPS
+    assert not base_speeds(s, "look", "turn").any()
+    turned = base_speeds(s, "turn", "walk")
+    assert abs(turned[:, 2]).max() > 0.1 and np.linalg.norm(turned[:, :2], axis=1).max() < 0.03
+    np.testing.assert_allclose(s.robot.odometry[:2, 2], (0.0, 0.2), atol=0.04)
+    assert s.statuses[-1][1]["base"] and s.statuses[-1][1]["base_losses"] == 0
+
+
+def test_the_page_learns_of_every_change_of_the_base(run):
+    def script(s):
+        yield from s.start()
+        for _ in range(2):
+            yield from s.press_x()
+            yield 0.2
+        yield from s.move(0.3, body_deg=60.0)
+        s.set(left_x=True)
+        yield from s.move(0.5, body_deg=120.0)  # refused while turning
+
+    s = run(script)
+    changes = [(status["base"], status["base_losses"]) for _, status in s.statuses if "base" in status]
+    assert [change for i, change in enumerate(changes) if not i or change != changes[i - 1]] == [
+        (False, 0), (True, 0), (False, 0), (False, 1)]
 
 
 def test_the_page_reminds_that_a_new_squeeze_moves_the_arm(run):

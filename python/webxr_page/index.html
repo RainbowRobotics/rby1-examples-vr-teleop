@@ -343,7 +343,10 @@ const SIGNALS = {
   note: [[784, 0.6, 80], PAUSE, [784, 0.6, 80], PAUSE, [784, 0.6, 80]],
   lost: [[330, 1, 350], PAUSE, [330, 1, 350], PAUSE, [330, 1, 350]],
   back: [[784, 0.4, 80]],
+  baseOn: [[523, 0.8, 120], PAUSE, [784, 0.8, 120]],
+  baseOff: [[784, 0.8, 350], PAUSE, [392, 0.8, 120]],
 };
+SIGNALS.baseLost = [...SIGNALS.baseOff, PAUSE, PAUSE, PAUSE, ...SIGNALS.note]; // not by left X
 const signals = createSignals();
 // The PC's terminal has the messages in words, but it does not know what only this page notices.
 const tell = (name, event = name) => { signals.play(name); send({ type: "signal", event }); };
@@ -396,8 +399,9 @@ function createSignals() {
 // Decides what the operator has to be told, from the same data as the panel.
 function createWatch(signal) {
   const GRIP_PRESSED = 0.8;  // as in vr_input.py
-  const TRACKING_SETTLES_MS = 200, SQUEEZE_ANSWER_MS = 300, NOTE_SETTLES_MS = 800, STOP_EXPLAINED_MS = 500;
-  let phase = null, stoppedAt = -Infinity;
+  const TRACKING_SETTLES_MS = 200, SQUEEZE_ANSWER_MS = 300, NOTE_SETTLES_MS = 800, EXPLAINED_MS = 500;
+  let phase = null, explainedAt = -Infinity; // by a signal of its own
+  let base = false, baseLosses = null;
   let lost = false, tracked = true, trackingChangedAt = null;
   let note = null, noteSince = 0, noteTold = true;
   const told = new Set(); // notes of this teleoperation
@@ -435,16 +439,27 @@ function createWatch(signal) {
     return ignored;
   }
 
+  // The base goes on without a held button, so every change is told.
+  function baseNews(robot) {
+    const [was, losses] = [base, baseLosses];
+    [base, baseLosses] = [Boolean(robot.base), robot.base_losses ?? 0];
+    if (losses === null) return null; // they were before this session
+    if (baseLosses > losses) return "baseLost";
+    return base === was ? null : base ? "baseOn" : "baseOff";
+  }
+
   function news(robot) {
-    const now = performance.now(), before = phase;
+    const now = performance.now(), before = phase, baseSignal = baseNews(robot);
     phase = robot.state in ROBOT_STATES || robot.state === "check" ? robot.state : "teleoperation";
     if (phase !== before) {
       told.clear();
       if (phase === "teleoperation") return "started";
-      if (["teleoperation", "ready_pose"].includes(before) && phase !== "ready_pose") { stoppedAt = now; return "stopped"; }
+      if (["teleoperation", "ready_pose"].includes(before) && phase !== "ready_pose") { explainedAt = now; return "stopped"; }
     }
-    if ((robot.note ?? null) !== note) // the note that follows a stop only explains it
-      [note, noteSince, noteTold] = [robot.note ?? null, now, now - stoppedAt < STOP_EXPLAINED_MS];
+    if (baseSignal) explainedAt = now;
+    if ((robot.note ?? null) !== note) // the note that comes with a stop or with the base only explains it
+      [note, noteSince, noteTold] = [robot.note ?? null, now, now - explainedAt < EXPLAINED_MS];
+    if (baseSignal) return baseSignal;
     const ignored = phase === "teleoperation" && squeezeIgnored(robot, now);
     const settled = note !== null && !noteTold && now - noteSince > NOTE_SETTLES_MS;
     if (!ignored && !settled) return null;
@@ -459,7 +474,8 @@ function createWatch(signal) {
     watchGrips(data.hands);
     watchTracking(data);
     if (nobodyAnswers() || !link.robot || !tracked) return lose();
-    const message = news(link.robot) ?? (lost ? "back" : null);
+    const message = news(link.robot);
+    if (lost && (!message || message.startsWith("base"))) signal("back");
     lost = false;
     if (message) signal(message);
   }

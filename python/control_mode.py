@@ -56,6 +56,10 @@ class ControlMode(ABC):
     note: Optional[str] = None
     # Whether `note` says why teleoperation has ended although nobody here has asked for it.
     explains_stop: bool = False
+    # Whether the base repeats the operator's steps, for a mode that can do that, and how often that has ended, or was
+    # refused, without the operator.
+    base_follows: Optional[bool] = None
+    base_losses: int = 0
     # Whether the operator knows of the minor fault that holds the robot now. Right A does not reset it before that.
     fault_told: bool = False
     # Read after command_sent(): the mode asks for a new command stream although the robot follows this one.

@@ -66,7 +66,9 @@ BODY = """
 
 # Strength and length (ms) of the vibrations in docs/webxr.md, "Headset around the neck".
 SIGNALS = {"started": [(0.6, 100), (0.6, 350)], "stopped": [(0.8, 300), (0.8, 400)], "note": [(0.6, 80)] * 3,
-           "lost": [(1, 350)] * 3, "back": [(0.4, 80)]}
+           "lost": [(1, 350)] * 3, "back": [(0.4, 80)],
+           "baseLost": [(0.8, 350), (0.8, 120), *[(0.6, 80)] * 3],  # begins like the next one, so it comes first
+           "baseOff": [(0.8, 350), (0.8, 120)], "baseOn": [(0.8, 120)] * 2}
 
 
 class Headset:
@@ -679,6 +681,30 @@ def test_the_terminal_says_what_only_the_page_notices(around_the_neck):
     assert set(signals) == set(words)
     # The other lines are the robot's state.
     assert [line for line in said if line in words.values()] == [words[signal] for signal in signals]
+
+
+def test_every_change_of_the_base_is_heard(around_the_neck):
+    server, headset, robot = around_the_neck()
+    robot(1.0, base=False, base_losses=2)
+    assert headset.signals == ["started"], "losses before this session are no news"
+    for _ in range(2):  # not only the first time, and without a second signal for the note
+        robot(1.8, base=True, base_losses=2, note="The base follows your steps")
+        assert headset.signals == ["baseOn"]
+        robot(1.8, base=False, base_losses=2)
+        assert headset.signals == ["baseOff"]
+    for losses in (3, 4):  # refused, without having followed
+        robot(2.6, base=False, base_losses=losses, note="The base has stopped following you")
+        assert headset.signals == ["baseLost"]
+    robot(1.4, base=True, base_losses=4)
+    assert headset.signals == ["baseOn"]
+    headset.run("headLost = true", wait=0)
+    robot(1.0, base=True, base_losses=4)
+    robot(1.4, base=False, base_losses=5)
+    assert headset.signals == ["lost"]
+    headset.run("headLost = false", wait=0)
+    robot(3.0, base=False, base_losses=5)
+    assert headset.signals == ["back", "baseLost"]
+    assert not headset.errors
 
 
 def test_a_session_does_not_begin_with_the_signals_of_the_last_one(around_the_neck):

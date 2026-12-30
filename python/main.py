@@ -345,6 +345,10 @@ def note_of(mode: ControlMode) -> dict:
     return {"note": mode.note, **({"stopped": True} if mode.explains_stop else {})} if mode.note else {}
 
 
+def base_of(mode: ControlMode) -> dict:
+    return {} if mode.base_follows is None else {"base": mode.base_follows, "base_losses": mode.base_losses}
+
+
 def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Popen, None] = None):
     logging.info("=== VR Control System Starting ===")
     logging.info(f"Server Address       : {args.server}")
@@ -504,7 +508,7 @@ def run(args: argparse.Namespace, vr_input: VRInput, bridge: Union[subprocess.Po
             else "press_a",
             right=SystemContext.vr_state.is_right_following, left=SystemContext.vr_state.is_left_following,
             torso=SystemContext.vr_state.is_torso_following, dry_run=args.dry_run,
-            **note_of(mode))
+            **base_of(mode), **note_of(mode))
 
         state = measured_state()
         if not SystemContext.vr_state.is_initialized:

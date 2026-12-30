@@ -54,7 +54,6 @@ MAX_HEADING_AT_SQUEEZE = math.radians(30)
 # A body that still turns, or is seen badly, does not show where the operator wants to work.
 FACING_STEADY_S, FACING_STEADY_TURN = 0.3, math.radians(10)
 HEADING_NOTE_STAYS = math.radians(5)  # below that, or an operator at the limit could not read the note
-MAX_HEAD_SHIFT_M = 0.10  # of the headset against the neck while the base follows the steps
 REACHABILITY_CHECK_S = 0.5
 WARNING_PERIOD_S = 1.0
 PRESS_X_NOTE_S = 5.0  # after the base has stopped following by itself
@@ -198,7 +197,6 @@ class BodyControl(ControlMode):
         self._base_velocity = np.zeros(3)  # vx, vy, wz
         self._base_moved_at = -math.inf
 
-        self._neck_to_head: Optional[np.ndarray] = None  # when the base began to follow the steps
         self._drives = False
         # Left X switches the base on and off. A press waits here for the next step().
         self._x_held = self._x_pressed_anew = False
@@ -479,7 +477,7 @@ class BodyControl(ControlMode):
         self._base_on = self._torso_waits_for_base = False
         self.trunk.followed(False)
         self._base_velocity = np.zeros(3)
-        self._neck_to_head, self._drives = None, False
+        self._drives = False
         self.trunk.moves_base = False
         self.trunk.let_torso_follow(False)
         self._publish_following()
@@ -510,6 +508,7 @@ class BodyControl(ControlMode):
         base_on, waits = bool(as_before) and self._base_on, bool(as_before) and self._torso_waits_for_base
         if self._base_on and not base_on:
             self._base_ended_at = time.monotonic()
+            self.base_losses += 1
         self._stop_following()
         self._following, self._locked = going_on, self._locked - going_on
         self._base_on, self._torso_waits_for_base = base_on, waits
@@ -590,6 +589,10 @@ class BodyControl(ControlMode):
         self._sticks_blocked = True
         self._end_base()
 
+    @property
+    def base_follows(self) -> Optional[bool]:
+        return self._base_on if self.body_drive else None
+
     def _switch_base(self) -> None:
         """Each press of X lets the base follow the operator's steps, or ends that."""
         if "torso" in self._opened:
@@ -606,28 +609,15 @@ class BodyControl(ControlMode):
         if self._base_on:
             self._base_on, self._torso_waits_for_base = False, True
             self._base_ended_at = time.monotonic()
+            self.base_losses += 1
 
     def _base_may_follow_steps(self, operator: OperatorInput) -> bool:
         if not self._base_on:
-            self._neck_to_head = None
             return False
         # With an arm that follows, the base may begin at any turn: both use the same forward direction.
         may_go_on = self.guard.usable if self._drives or self._following else self._may_start()
-        if not may_go_on or self.trunk.sees_body and not self._head_stays_on_the_neck(operator):
+        if not may_go_on or head_state(operator.state.get("head")) is None:
             self._end_base()
-            return False
-        return True
-
-    def _head_stays_on_the_neck(self, operator: OperatorInput) -> bool:
-        """The steps are read from the headset, which can be tracked wrong while the body is right."""
-        head = head_state(operator.state.get("head"))
-        if head is None:
-            return False
-        neck_to_head = head.position - self.guard.body.neck
-        if self._neck_to_head is None:
-            self._neck_to_head = neck_to_head
-        elif not np.linalg.norm(neck_to_head - self._neck_to_head) <= MAX_HEAD_SHIFT_M:
-            self._warn("head", "The headset jumped. Press X again to move the base.")
             return False
         return True
 

@@ -11,7 +11,7 @@ from typing import Callable, Optional
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from body_input import (BodyGuard, CarriedAway, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state,
+from body_input import (CORE_JOINTS, BodyGuard, CarriedAway, HeadsetGuard, TrackingGuard, body_facing, body_pose, body_state,
                         body_yaw, controller_state, head_state)
 from grip_control import heading
 from rby1_xr_teleop.core import XrTeleopCore
@@ -194,7 +194,7 @@ class BodyTrunk(Trunk):
     arm_grace_s = 1.0
 
     def __init__(self, settings: XrTeleopSettings, robot: RobotInfo):
-        super().__init__(TurnableCore(settings, robot), BodyGuard())
+        super().__init__(WalkingNeckCore(settings, robot), BodyGuard())
 
     def observe(self, operator, now):
         return self.guard.update(body_pose(operator.body), operator.measured_at, now)
@@ -216,6 +216,21 @@ class BodyTrunk(Trunk):
             self.guard.remember_size()
         else:
             self.guard.forget_size()
+
+
+class WalkingNeckCore(TurnableCore):
+    """The base follows the operator's neck instead of the headset.
+
+    The headset is before and above the neck, so a look down or aside moves it by about 10 cm without any step.
+    """
+
+    def _update_body_drive(self, raw: XRFrame, snap: RobotState) -> None:
+        neck = CORE_JOINTS["neck"]
+        if raw.head is not None and raw.body is not None and raw.body.valid[neck]:
+            raw = replace(raw, head=replace(raw.head, position=raw.body.positions[neck]))
+        else:
+            raw = replace(raw, head=None)  # lost: the headset instead would be a step
+        super()._update_body_drive(raw, snap)
 
 
 class HeadsetTrunk(Trunk):

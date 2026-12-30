@@ -35,7 +35,7 @@ ARM_ROWS = {side: [BODY_JOINTS.index(f"{side}-{joint}") for joint in ("arm-upper
 MAX_TRACKING_GAP_S = 0.2
 MAX_GAP_SHIFT_M, MAX_GAP_TURN = 0.05, math.radians(10)
 MAX_CHEST_SPEED, MAX_CHEST_TURN_RATE = 1.5, 4.0  # m/s, rad/s
-MAX_SHOULDER_SPEED = 2.5  # m/s, faster than the chest because a turning body swings them
+MAX_SHOULDER_SPEED = 2.5  # m/s, also for the neck. Faster than the chest: a body that turns or bows swings them
 MAX_BONE_CHANGE = 0.10
 BONE_WINDOW_S = 0.5
 MIN_BONE_SAMPLES = 5
@@ -339,9 +339,9 @@ class BodyGuard(TrackingGuard):
 
     def _jumped(self, body: BodyPose, elapsed: float) -> bool:
         shift = np.linalg.norm(body.positions - self.body.positions, axis=1)
-        shoulders = [ARM_ROWS[side][0] for side in SIDES]
+        shoulders_and_neck = [*(ARM_ROWS[side][0] for side in SIDES), NECK]
         return (shift[CHEST] > min(MAX_GAP_SHIFT_M, MAX_CHEST_SPEED * elapsed)
-                or shift[shoulders].max() > min(MAX_GAP_SHIFT_M, MAX_SHOULDER_SPEED * elapsed)
+                or shift[shoulders_and_neck].max() > min(MAX_GAP_SHIFT_M, MAX_SHOULDER_SPEED * elapsed)
                 or turn_between(body.orientations[CHEST], self.body.orientations[CHEST])
                 > min(MAX_GAP_TURN, MAX_CHEST_TURN_RATE * elapsed))
 

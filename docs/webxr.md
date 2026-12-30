@@ -262,7 +262,7 @@ until you leave VR, and is then "On the face" again.
 | The torso follows | your chest | the headset on your chest |
 | Your shoulders are | measured by body tracking | estimated from the headset |
 | Elbows | follow yours | the robot chooses them |
-| Left X: your steps and turns are read from | the headset and your shoulders | the headset alone. A bow moves it too, so stand upright while the base follows |
+| Left X: your steps and turns are read from | your neck and your shoulders: looking down or aside moves nothing | the headset alone. A bow moves it too, so stand upright while the base follows |
 | Messages | panel in the headset | sound, vibration and the PC's terminal |
 | **Taking the headset off** | **stops the robot** | **Open both grips and press right B first.** Its sensor is covered, so nothing else stops the robot for certain |
 
@@ -306,6 +306,11 @@ Both controllers vibrate in the rhythm of the sound.
 | 3 short | a message: a start or a squeeze is refused, or you have to do something. The text is in the terminal. While the robot follows, a reminder is heard once |
 | 3 long, low | connection or tracking lost: network, headset asleep or in its menu, headset or a controller in use not tracked. Without controllers there is only the sound |
 | 1 short | it is back. Release the grips, then squeeze again |
+| 2 short, rising | the base follows your steps now (left X) |
+| 1 long and 1 short, falling | the base does not follow you any more, because you have pressed left X |
+| the same, then 3 short | the base has stopped following you by itself, or could not begin. Hold still, then press left X again |
+
+The three signals of the base come every time, because no button is held while it follows.
 
 The terminal shows the same as lines that begin with `Robot:`.
 
@@ -407,4 +412,4 @@ venv/bin/pip install --no-index --find-links wheels -r python/requirements.txt
 
 ## Use the bridge with your own program
 
-`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation" | "stalled", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them, and `"stopped": true` when that note says why control has ended. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. `"wear": "neck"` means that the headset hangs around the neck, and `"origin"` is then a number that changes when VR starts again or resets its view: poses from before do not compare with later ones. Both keys are missing otherwise. `"stops"` counts how often right B was pressed since the bridge started; it is missing before the first time. A receiver that has lost packets finds out with it that it missed one. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
+`webxr_bridge.py` speaks the Unity app's protocol. Send `{"ip": "127.0.0.1", "port": 5005}` to UDP `127.0.0.1:6000` every 0.5 s, and it sends JSON packets to that port. An optional `"status"` object tells the headset what to show: `{"state": "starting" | "ready_pose" | "press_a" | "teleoperation" | "stalled", "right": bool, "left": bool, "torso": bool, "dry_run": bool}`, and optionally `"note"`, a line of text below them, `"stopped": true` when that note says why control has ended, `"base": bool` for whether the base follows the operator's steps, and `"base_losses"`, how often that has ended or was refused without left X. Without a state it shows teleoperation. With `--body`, a packet also has `"body"`: `[x, y, z, qx, qy, qz, qw]` for each of nine joints. The key is missing while there is no body. `"wear": "neck"` means that the headset hangs around the neck, and `"origin"` is then a number that changes when VR starts again or resets its view: poses from before do not compare with later ones. Both keys are missing otherwise. `"stops"` counts how often right B was pressed since the bridge started; it is missing before the first time. A receiver that has lost packets finds out with it that it missed one. See [`vr_input.py`](../python/vr_input.py) for the packet format and the safety rules a receiver should keep.
