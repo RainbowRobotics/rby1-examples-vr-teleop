@@ -6,6 +6,22 @@ The app needs no PIN and no browser, but it has to be built and installed with U
 
 - The robot is powered as soon as the Python program starts, not only when you put the headset on.
 
+## What has changed
+
+For those who have used the app with the version before the WebXR page. The app itself stays as it is, and so do all
+options of the program.
+
+| | Before | Now |
+| --- | --- | --- |
+| **Left X** | cut the 48 V supply of the motors | **does not cut anything.** Right B stops the robot; to cut the power use the emergency stop |
+| **Both grips**: the torso | followed your head up and down, and as you tilt and turn it | also follows forward, backward and sideways. `--no_torso_all_directions` brings the old way back |
+| **Left Y** | did nothing | held, it moves only the torso |
+| After an interruption of the headset's data | the robot went on with the last data | the robot stops following. Release the grip or stick once, then use it again |
+| RB-Y1 SDK | 0.7.0 or newer | 0.9.0 or newer: `venv/bin/pip install -r python/requirements.txt` |
+
+Try the update with `--dry_run` first, and then with free space around the robot. So far the new version was tested with
+the app's data format, but not with the app itself on a robot.
+
 ## You need
 
 - Unity Editor (tested on **Unity 6000.1.0f1**) with Android Build Support, installed via Unity Hub

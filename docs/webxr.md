@@ -108,10 +108,10 @@ Add one thing at a time, with the emergency stop in your hand:
 With `--body_tracking` the robot follows your body instead of only your hands: shoulders and hands move the arms, elbows
 the arms' posture, the chest the torso, the headset the robot's head, and your steps the base.
 
-> **Not yet checked on a robot or with a real headset's body data**, only with a simulated operator: in automatic tests
-> and in the MuJoCo simulator of Model A 1.2 and Model M 1.3. The numbers in this section come from there, mostly from
-> a development build of robot software 0.12.0. The released version and a real robot can behave differently. Keep the
-> emergency stop in your hand and a second person at the robot.
+> **Trial version.** It was used for a short time with a real headset on a Model M, but not on a Model A, and later changes
+> were only simulated. The numbers in this section come from a simulated operator, in automatic tests and in the MuJoCo
+> simulator of Model A 1.2 and Model M 1.3, mostly with a development build of robot software 0.12.0. A real robot can
+> behave differently. Keep the emergency stop in your hand and a second person at the robot.
 
 **You need** a Quest 3 or 3S, and an RB-Y1 Model A or M of version 1.0 to 1.3, best with robot software 0.12.0 or newer
 ([why](#robot-software-0106)). Use 0.12.0 or newer for the first run. [Measure body tracking](#measure-body-tracking) first. If shoulders, dropouts, bones or
@@ -251,10 +251,10 @@ With `--body_tracking` the page asks how you wear the headset: **On the face**, 
 Around the neck you look at the robot directly, for example during long work. The choice is made before **Start VR**, holds
 until you leave VR, and is then "On the face" again.
 
-> **Not yet checked with a headset or on a robot**, only with a scripted operator: in automatic tests and in the MuJoCo
-> simulator of Model A 1.2 and Model M 1.3. The numbers in this section come from there. It is not confirmed that the
-> browser keeps the session running, that the cameras see your hands from there, or how much the headset swings.
-> [Test it without a robot](#test-it-first) first.
+> **Trial version.** It was used for a short time with a real headset on a Model M, but not on a Model A, and later changes
+> were only simulated. The numbers in this section come from a scripted operator, in automatic tests and in the MuJoCo
+> simulator of Model A 1.2 and Model M 1.3. How well the cameras see your hands from there, and how much the headset
+> swings, was not measured. [Test it without a robot](#test-it-first) first.
 
 | | On the face | Around the neck |
 | --- | --- | --- |

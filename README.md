@@ -7,6 +7,9 @@ You open a page in the headset's browser. No app to install, no developer mode, 
 > robot.** It also stops following when you take the headset off, open its menu or lose the network. While the headset's
 > sensor is covered for wearing it [around the neck](docs/webxr.md#headset-around-the-neck), taking it off stops nothing.
 
+> **You have used this program before, with the Unity app?** The same command now moves the robot differently, and
+> **left X no longer cuts the motor power**. Read [what has changed](docs/unity.md#what-has-changed) before you update.
+
 **Contents**: [Quick start](#quick-start) · [Controls](#controls) · [How to…](#how-to) · [Options](#options) ·
 [If something does not work](#if-something-does-not-work) · [More](#more)
 
@@ -111,7 +114,7 @@ and sideways, within a range chosen so that a robot that stands still does not t
 **…follow the hands more exactly**: add `--cartesian_position`. By default the arms are compliant: they lag a little
 and give way to a contact. With this option **they do not give way**; the motors push with all the force they have.
 
-**…let the robot follow your whole body** (trial version, **not yet checked on a robot**): on a Quest 3 or 3S add
+**…let the robot follow your whole body** (trial version: used on a Model M, **on a Model A only in the simulator**): on a Quest 3 or 3S add
 `--body_tracking`. The controls change: read [Body tracking](docs/webxr.md#body-tracking) first and begin with `--dry_run`.
 You can then also wear the headset [around the neck](docs/webxr.md#headset-around-the-neck) and look at the robot directly.
 Taking the headset off does not stop the robot then: press right B first.

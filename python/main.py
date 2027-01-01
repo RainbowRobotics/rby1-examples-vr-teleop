@@ -657,7 +657,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--body_tracking", action="store_true",
         help="With --webxr on a Quest 3 or 3S: the arms, torso, elbows and head follow the operator's body, and "
-             "while left X is held the base follows the operator's steps. Stretch both arms forward and press right A"
+             "left X switches on and off that the base follows the operator's steps (Model M). Stretch both arms "
+             "forward and press right A"
     )
     parser.add_argument(
         "--torso_max_pitch", type=parse_torso_pitch, metavar="DEGREES",

@@ -16,15 +16,22 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-22.04-arm] # x64 PC, and the UPC's Ubuntu release and CPU
         python: ["3.10", "3.12"]
+        # One after the other they take about 30 minutes, and they cannot share a machine: they use fixed ports.
+        part: [body_control, body_neck, body_teleoperation, others]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python }}
       - run: pip install -r python/requirements.txt pytest
-      - run: pytest -q tests
+      - if: matrix.part != 'others'
+        run: pytest -q tests/test_${{ matrix.part }}.py
+      - if: matrix.part == 'others'
+        run: >
+          pytest -q tests --ignore=tests/test_body_control.py --ignore=tests/test_body_neck.py
+          --ignore=tests/test_body_teleoperation.py
 
   browser: # the WebXR page on an emulated Quest 3
     runs-on: ubuntu-24.04
